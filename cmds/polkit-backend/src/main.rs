@@ -6,20 +6,21 @@ use std::sync::LazyLock;
 use anyhow::Context as _;
 use clap::Parser;
 use nix::unistd::{setuid, Uid, User};
-use pam_client::{Context, ConversationHandler, ErrorCode};
-use tokio::task::spawn_blocking;
-use zbus::blocking;
+use pam_client::{Context, ConversationHandler, ErrorCode, Flag};
+use polkit_shared::BackendRequest;
+use tokio::runtime::Handle;
+use tokio::task::{block_in_place, spawn_blocking};
+use tracing::trace;
+use ui_prompt::dbus::DbusPrompterProxyBlocking;
+use ui_prompt::{BlockingPrompter, Prompter};
+use zbus::fdo;
 use zbus::message::Header;
 use zbus::zvariant::OwnedValue;
-use zbus::{
-    blocking::Connection as BlockingConnection,
-    fdo::{Error as FdoError, Result as FdoResult},
-    interface, proxy, Connection,
-};
+use zbus::{blocking, interface, proxy, Connection};
 
 struct Helper {
     connection: Connection,
-    blocking_connection: BlockingConnection,
+    blocking_connection: blocking::Connection,
 }
 
 static ALLOWED_ENVIRONMENT: LazyLock<HashSet<&str>> = LazyLock::new(|| {
@@ -35,23 +36,31 @@ static ALLOWED_ENVIRONMENT: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     .collect()
 });
 
-struct Conversation {
-    responder: PolkitResponderProxyBlocking<'static>,
-}
-impl Conversation {
+struct Conversation<P>(P);
+impl<P: BlockingPrompter> Conversation<P> {
     fn prompt_inner(&self, echo: bool, prompt: &CStr) -> Result<CString, ErrorCode> {
+        trace!("do prompt");
         let out = self
-            .responder
-            .prompt(echo, &prompt.to_string_lossy())
-            .map_err(|_| ErrorCode::CONV_ERR)?;
-        Ok(CString::new(out).map_err(|_| ErrorCode::CONV_AGAIN)?)
+            .0
+            .prompt_text(
+                echo,
+                &prompt.to_string_lossy(),
+                "Polkit prompt request",
+                &[],
+            )
+            .map_err(|e| {
+                trace!("prompt error: {e}");
+                ErrorCode::CONV_ERR
+            })?;
+        CString::new(out).map_err(|_| ErrorCode::CONV_AGAIN)
     }
     fn text_inner(&self, error: bool, msg: &CStr) {
+        trace!("do text");
         let msg = msg.to_string_lossy();
-        let _ = self.responder.text(error, &msg);
+        let _ = self.0.display_text(error, &msg, &[]);
     }
 }
-impl ConversationHandler for Conversation {
+impl<P: BlockingPrompter> ConversationHandler for Conversation<P> {
     fn prompt_echo_on(&mut self, prompt: &CStr) -> Result<CString, ErrorCode> {
         self.prompt_inner(true, prompt)
     }
@@ -71,8 +80,8 @@ impl ConversationHandler for Conversation {
     fn radio_prompt(&mut self, prompt: &CStr) -> Result<bool, ErrorCode> {
         let prompt = prompt.to_string_lossy();
         let result = self
-            .responder
-            .radio(&prompt)
+            .0
+            .prompt_radio(&prompt, "Polkit prompt request", &[])
             .map_err(|_| ErrorCode::CONV_ERR)?;
         Ok(result)
     }
@@ -86,67 +95,92 @@ trait DBus {
     fn get_connection_credentials(&self, body: &str) -> zbus::Result<HashMap<String, OwnedValue>>;
 }
 
-#[proxy(default_path = "/lach/PolkitResponder")]
-trait PolkitResponder {
-    fn prompt(&self, echo: bool, prompt: &str) -> zbus::Result<String>;
-    fn text(&self, error: bool, msg: &str) -> zbus::Result<()>;
-    fn radio(&self, msg: &str) -> zbus::Result<bool>;
-}
-
 #[interface(name = "lach.PolkitHelper")]
 impl Helper {
     async fn init_conversation(
         &self,
-        environment: HashMap<String, String>,
+        request: BackendRequest,
         #[zbus(header)] hdr: Header<'_>,
-    ) -> zbus::fdo::Result<()> {
+    ) -> fdo::Result<()> {
         let Some(sender) = hdr.sender().map(|v| v.to_owned()) else {
-            return Err(zbus::fdo::Error::AuthFailed("missing sender".to_owned()));
+            trace!("missing sender");
+            return Err(fdo::Error::AuthFailed("missing sender".to_owned()));
         };
 
         let dbus = DBusProxy::new(&self.connection).await?;
 
-        let reply = dbus
-            .get_connection_credentials("org.freedesktop.DBus")
-            .await?;
+        // TOCTOU: sender might be already disconnected, and there might be another
+        // user with different user id here, but does it matters?
+        let reply = dbus.get_connection_credentials(&sender).await?;
         let uid: u32 = (&reply["UnixUserID"]).try_into().unwrap();
 
         let blocking_connection = self.blocking_connection.clone();
-        let thread_result: FdoResult<()> = spawn_blocking(move || {
+        let thread_result: fdo::Result<()> = block_in_place(move || {
+            trace!("find user");
             let user = User::from_uid(Uid::from_raw(uid))
-                .map_err(|_| zbus::fdo::Error::AuthFailed("error querying user".to_owned()))?
-                .ok_or_else(|| zbus::fdo::Error::AuthFailed("uid not found".to_owned()))?;
+                .map_err(|_| fdo::Error::AuthFailed("error querying user".to_owned()))?
+                .ok_or_else(|| fdo::Error::AuthFailed("uid not found".to_owned()))?;
 
-            let responder = PolkitResponderProxyBlocking::new(&blocking_connection, sender)?;
-            let conversation = Conversation { responder };
+            let responder = DbusPrompterProxyBlocking::new(
+                &blocking_connection,
+                sender,
+                request.prompter_path,
+            )?;
+            let conversation = Conversation(responder);
+            trace!("run context for {}", &user.name);
             let mut ctx = Context::new(
                 // TODO: Should another scope be used?
                 "login",
                 Some(&user.name),
                 conversation,
             )
-            .map_err(|_| FdoError::Failed("pam context init failed".to_owned()))?;
+            .map_err(|_| fdo::Error::Failed("pam context init failed".to_owned()))?;
 
-            for (k, v) in environment {
+            trace!("fill env");
+            for (k, v) in request.environment {
                 if k.contains('=') || !ALLOWED_ENVIRONMENT.contains(k.as_str()) {
                     continue;
                 }
                 let _ = ctx.putenv(format!("{k}={v}"));
             }
 
+            trace!("authenticate");
+            ctx.authenticate(Flag::NONE)
+                .map_err(|_| fdo::Error::AuthFailed("pam authentication failed".to_owned()))?;
+
+            trace!("acct mgmt");
+            ctx.acct_mgmt(Flag::NONE)
+                .map_err(|_| fdo::Error::AuthFailed("pam acct mgmt failed".to_owned()))?;
+
             Ok(())
-        })
-        .await
-        .map_err(|_| FdoError::Failed("thread spawn failed".to_owned()))?;
+        });
 
         thread_result?;
-        // Context::new(hdr.)
-        //
+
+        trace!("respond");
+        let proxy = zbus_polkit::policykit1::AuthorityProxy::new(&self.connection).await?;
+
+        let identity_details = request
+            .identity
+            .details
+            .iter()
+            .map(|(k, v)| (k.as_str(), (**v).try_clone().expect("success")))
+            .collect::<HashMap<_, _>>();
+        proxy
+            .authentication_agent_response2(
+                uid,
+                &request.cookie,
+                &zbus_polkit::policykit1::Identity {
+                    identity_kind: &request.identity.kind,
+                    identity_details: &identity_details,
+                },
+            )
+            .await?;
         Ok(())
     }
 }
 
-const OBJ_PATH: &str = "/lach/polkitHelper";
+const OBJ_PATH: &str = "/lach/PolkitHelper";
 
 #[derive(Parser)]
 struct Opts {
@@ -156,8 +190,9 @@ struct Opts {
     session: bool,
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt::init();
     let opts = Opts::parse();
     let connection = if opts.session {
         Connection::session().await
@@ -167,11 +202,11 @@ async fn main() -> anyhow::Result<()> {
     .context("failed to open connection")?;
 
     let session = opts.session;
-    let blocking_connection: anyhow::Result<BlockingConnection> = spawn_blocking(move || {
+    let blocking_connection: anyhow::Result<blocking::Connection> = spawn_blocking(move || {
         Ok(if session {
-            BlockingConnection::session()?
+            blocking::Connection::session()?
         } else {
-            BlockingConnection::system()?
+            blocking::Connection::system()?
         })
     })
     .await?;
@@ -179,7 +214,7 @@ async fn main() -> anyhow::Result<()> {
 
     if opts.session {
         setuid(Uid::from_raw(0))
-            .context("polkit-helper needs to be suid if run in session mode")?;
+            .context("polkit-backend needs to be suid if run in session mode")?;
     }
 
     connection
@@ -195,7 +230,7 @@ async fn main() -> anyhow::Result<()> {
         .context("failed listen path")?;
 
     connection
-        .request_name("lach.PolkitHelper")
+        .request_name("lach.polkit.helper1")
         .await
         .context("failed to request name")?;
 

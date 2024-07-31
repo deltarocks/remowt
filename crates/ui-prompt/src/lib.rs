@@ -1,0 +1,104 @@
+use core::fmt;
+use std::borrow::Cow;
+use std::future::Future;
+use std::result;
+
+pub mod dbus;
+pub mod rofi;
+
+#[derive(thiserror::Error, Debug)]
+pub enum Error {
+    #[error("user has cancelled input")]
+    Cancel,
+    #[error("input error: {0}")]
+    InputError(String),
+}
+
+pub type Result<T, E = Error> = result::Result<T, E>;
+
+#[cfg_attr(feature = "dbus", derive(zbus::zvariant::Type))]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub struct Source(Cow<'static, str>);
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<u>{}</u>", self.0)
+    }
+}
+
+pub trait Prompter {
+    fn prompt_radio(
+        &self,
+        prompt: &str,
+        description: &str,
+        source: &[Source],
+    ) -> impl Future<Output = Result<bool>> + Send;
+    fn prompt_text(
+        &self,
+        echo: bool,
+        prompt: &str,
+        description: &str,
+        source: &[Source],
+    ) -> impl Future<Output = Result<String>> + Send;
+    fn display_text(
+        &self,
+        error: bool,
+        description: &str,
+        source: &[Source],
+    ) -> impl Future<Output = Result<()>> + Send;
+}
+pub trait BlockingPrompter {
+    fn prompt_radio(&self, prompt: &str, description: &str, source: &[Source]) -> Result<bool>;
+    fn prompt_text(
+        &self,
+        echo: bool,
+        prompt: &str,
+        description: &str,
+        source: &[Source],
+    ) -> Result<String>;
+    fn display_text(&self, error: bool, description: &str, source: &[Source]) -> Result<()>;
+}
+
+pub struct PrependSourcePrompter<P> {
+    prompter: P,
+    source: Vec<Source>,
+}
+impl<P> PrependSourcePrompter<P> {
+    fn source(&self, input: &[Source]) -> Vec<Source> {
+        let mut out = self.source.clone();
+        out.extend(input.iter().cloned());
+        out
+    }
+}
+impl<P> Prompter for PrependSourcePrompter<P>
+where
+    P: Prompter + Sync,
+{
+    async fn prompt_radio(
+        &self,
+        prompt: &str,
+        description: &str,
+        source: &[Source],
+    ) -> Result<bool> {
+        self.prompter
+            .prompt_radio(prompt, description, &self.source(source))
+            .await
+    }
+
+    async fn prompt_text(
+        &self,
+        echo: bool,
+        prompt: &str,
+        description: &str,
+        source: &[Source],
+    ) -> Result<String> {
+        self.prompter
+            .prompt_text(echo, prompt, description, &self.source(source))
+            .await
+    }
+
+    async fn display_text(&self, error: bool, description: &str, source: &[Source]) -> Result<()> {
+        self.prompter
+            .display_text(error, description, &self.source(source))
+            .await
+    }
+}
