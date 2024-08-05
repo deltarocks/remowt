@@ -8,13 +8,19 @@ use crate::{Error, Prompter, Result, Source};
 
 pub struct RofiPrompter;
 
+fn fixup_prompt(prompt: &str) -> &str {
+    // Rofi always appends such suffix
+    prompt.strip_suffix(": ").unwrap_or(prompt)
+}
+
 impl Prompter for RofiPrompter {
-    async fn prompt_radio(
+    async fn prompt_enum(
         &self,
         prompt: &str,
         description: &str,
+        variants: &[&str],
         source: &[Source],
-    ) -> Result<bool> {
+    ) -> Result<u32> {
         trace!("rofi radio");
         let mut cmd = Command::new("rofi");
         let mesg = if source.is_empty() {
@@ -34,7 +40,9 @@ impl Prompter for RofiPrompter {
             "-sync",
             "-only-match",
             "-p",
-            prompt,
+            fixup_prompt(prompt),
+            "-format",
+            "i",
         ]);
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
@@ -43,13 +51,20 @@ impl Prompter for RofiPrompter {
             .spawn()
             .map_err(|e| Error::InputError(format!("failed to spawn rofi: {e}")))?;
 
-        child
-            .stdin
-            .take()
-            .expect("stdin is piped")
-            .write_all(b"Yes\nNo\n")
-            .await
-            .map_err(|e| Error::InputError(format!("failed to write rofi variants: {e}")))?;
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        for var in variants {
+            stdin
+                .write_all(var.replace('\n', " ").as_bytes())
+                .await
+                .map_err(|e| Error::InputError(format!("failed to write rofi variants: {e}")))?;
+            stdin
+                .write_all(b"\n")
+                .await
+                .map_err(|e| Error::InputError(format!("failed to write rofi variants: {e}")))?;
+        }
+        // write_all already flushes, just to be sure.
+        let _ = stdin.flush().await;
+        drop(stdin);
 
         let out = child
             .wait_with_output()
@@ -61,13 +76,15 @@ impl Prompter for RofiPrompter {
             .unwrap_or(&out.stdout)
             .to_owned();
 
-        if &stdout == b"Yes" {
-            Ok(true)
-        } else if &stdout == b"No" {
-            Ok(false)
-        } else {
-            Err(Error::InputError("bad rofi response".to_owned()))
+        let id: u32 = String::from_utf8(stdout)
+            .map_err(|e| Error::InputError(format!("rofi produced invalid output: {e}")))?
+            .parse()
+            .map_err(|e| Error::InputError(format!("rofi produced invalid output: {e}")))?;
+        if id as usize >= variants.len() {
+            return Err(Error::InputError("invalid rofi response".to_owned()));
         }
+
+        Ok(id)
     }
 
     async fn prompt_text(
@@ -89,7 +106,7 @@ impl Prompter for RofiPrompter {
             out.push_str("</b>");
             out
         };
-        cmd.args(["-dmenu", "-mesg", &mesg, "-p", prompt]);
+        cmd.args(["-dmenu", "-mesg", &mesg, "-p", fixup_prompt(prompt)]);
         if !echo {
             cmd.arg("-password");
         }

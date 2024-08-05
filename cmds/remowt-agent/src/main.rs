@@ -1,8 +1,10 @@
 use std::collections::HashMap;
-use std::future;
+use std::io::{stdout, Write};
 use std::marker::PhantomData;
 use std::sync::{Mutex, RwLock};
+use std::{future, process};
 
+use clap::Parser;
 use polkit_shared::{BackendRequest, Identity};
 use tokio::runtime::Handle;
 use tokio::task::{AbortHandle, JoinHandle, LocalSet};
@@ -134,38 +136,6 @@ impl Agent {
 }
 
 const OBJ_PATH: &str = "/0lach/polkitAgent";
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
-
-    trace!("started");
-    let conn = Connection::system().await?;
-
-    let proxy = zbus_polkit::policykit1::AuthorityProxy::new(&conn).await?;
-    conn.object_server()
-        .at(OBJ_PATH, Agent::new(conn.clone()).await?)
-        .await?;
-
-    let session_id = std::env::var("XDG_SESSION_ID")?;
-    let mut details = HashMap::new();
-    let val: OwnedValue = {
-        let wrapped: Str<'_> = session_id.into();
-        wrapped.into()
-    };
-    details.insert("session-id".to_string(), val);
-    proxy
-        .register_authentication_agent(
-            &Subject {
-                subject_kind: "unix-session".to_string(),
-                subject_details: details,
-            },
-            "C",
-            OBJ_PATH,
-        )
-        .await?;
-
-    future::pending().await
-}
 
 #[proxy(
     interface = "lach.PolkitHelper",
@@ -174,4 +144,54 @@ async fn main() -> anyhow::Result<()> {
 )]
 trait PolkitHelper {
     fn init_conversation(&self, request: BackendRequest) -> zbus::Result<()>;
+}
+
+#[derive(Parser)]
+enum Opts {
+    Agent,
+    AskPass { description: String },
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt::init();
+    let opts = Opts::parse();
+
+    match opts {
+        Opts::Agent => {
+            trace!("started");
+            let conn = Connection::system().await?;
+
+            let proxy = zbus_polkit::policykit1::AuthorityProxy::new(&conn).await?;
+            conn.object_server()
+                .at(OBJ_PATH, Agent::new(conn.clone()).await?)
+                .await?;
+
+            let session_id = std::env::var("XDG_SESSION_ID")?;
+            let mut details = HashMap::new();
+            let val: OwnedValue = {
+                let wrapped: Str<'_> = session_id.into();
+                wrapped.into()
+            };
+            details.insert("session-id".to_string(), val);
+            proxy
+                .register_authentication_agent(
+                    &Subject {
+                        subject_kind: "unix-session".to_string(),
+                        subject_details: details,
+                    },
+                    "C",
+                    OBJ_PATH,
+                )
+                .await?;
+        }
+        Opts::AskPass { description } => {
+            let password = RofiPrompter
+                .prompt_text(false, &description, "SSH password request", &[])
+                .await?;
+            stdout().lock().write_all(password.as_bytes())?;
+        }
+    }
+
+    future::pending().await
 }

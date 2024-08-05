@@ -40,12 +40,13 @@ impl<P: Prompter + Send + Sync + 'static> DbusPrompterInterface<P> {
 
 #[proxy(interface = "lach.PolkitInputHandler")]
 trait DbusPrompter {
-    async fn prompt_radio(
+    async fn prompt_enum(
         &self,
         prompt: &str,
         description: &str,
+        variants: &[&str],
         source: &[Source],
-    ) -> fdo::Result<bool>;
+    ) -> fdo::Result<u32>;
     async fn prompt_text(
         &self,
         echo: bool,
@@ -62,13 +63,16 @@ trait DbusPrompter {
 }
 
 impl Prompter for DbusPrompterProxy<'_> {
-    async fn prompt_radio(
+    async fn prompt_enum(
         &self,
         prompt: &str,
         description: &str,
+        variants: &[&str],
         source: &[Source],
-    ) -> Result<bool> {
-        Ok(self.prompt_radio(prompt, description, source).await?)
+    ) -> Result<u32> {
+        Ok(self
+            .prompt_enum(prompt, description, variants, source)
+            .await?)
     }
 
     async fn prompt_text(
@@ -86,8 +90,14 @@ impl Prompter for DbusPrompterProxy<'_> {
     }
 }
 impl BlockingPrompter for DbusPrompterProxyBlocking<'_> {
-    fn prompt_radio(&self, prompt: &str, description: &str, source: &[Source]) -> Result<bool> {
-        Ok(self.prompt_radio(prompt, description, source)?)
+    fn prompt_enum(
+        &self,
+        prompt: &str,
+        description: &str,
+        variants: &[&str],
+        source: &[Source],
+    ) -> Result<u32> {
+        Ok(self.prompt_enum(prompt, description, variants, source)?)
     }
 
     fn prompt_text(
