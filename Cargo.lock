@@ -883,6 +883,7 @@ dependencies = [
 name = "polkit-shared"
 version = "0.1.0"
 dependencies = [
+ "nix",
  "serde",
  "zbus",
 ]

@@ -1,19 +1,20 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{stdout, Write};
 use std::marker::PhantomData;
 use std::sync::{Mutex, RwLock};
 use std::{future, process};
 
 use clap::Parser;
-use polkit_shared::{BackendRequest, Identity};
+use polkit_shared::{emphasize, BackendRequest, Identity, PidDisplay};
 use tokio::runtime::Handle;
 use tokio::task::{AbortHandle, JoinHandle, LocalSet};
 use tracing::trace;
 use ui_prompt::dbus::DbusPrompterInterface;
 use ui_prompt::rofi::RofiPrompter;
-use ui_prompt::Prompter;
+use ui_prompt::{PrependSourcePrompter, Prompter, Source};
 use zbus::zvariant::{OwnedValue, Str};
-use zbus::ObjectServer;
+use zbus::{fdo, ObjectServer};
 use zbus::{interface, proxy, Connection};
 use zbus_polkit::policykit1::Subject;
 
@@ -81,10 +82,11 @@ impl Agent {
         action_id: String,
         message: String,
         icon_name: String,
-        details: HashMap<String, String>,
+        mut details: BTreeMap<String, String>,
         cookie: String,
         identities: Vec<Identity>,
     ) -> zbus::fdo::Result<()> {
+        use std::fmt::Write;
         trace!("begin auth");
         let task = {
             let connection = self.connection.clone();
@@ -92,7 +94,61 @@ impl Agent {
             let cookie = cookie.clone();
             tokio::task::spawn(async move {
                 trace!("conversation task");
-                let prompter = TemporaryPrompterInterface::new(connection, RofiPrompter).await;
+                let mut description = format!("{message}\n\n<b>Action id:</b> {action_id}",);
+                if let Some(subject) = details.remove("polkit.caller-pid") {
+                    let _ = write!(description, "\n<b>Caller:</b> ");
+                    if let Ok(pid) = subject.parse::<u32>() {
+                        let _ = write!(description, "{}", PidDisplay(pid));
+                    } else {
+                        let _ = write!(description, "{}", emphasize("invalid pid"));
+                    }
+                }
+                if let Some(subject) = details.remove("polkit.subject-pid") {
+                    let _ = write!(description, "\n<b>Subject:</b> ");
+                    if let Ok(pid) = subject.parse::<u32>() {
+                        let _ = write!(description, "{}", PidDisplay(pid));
+                    } else {
+                        let _ = write!(description, "{}", emphasize("invalid pid"));
+                    }
+                }
+                let mut prompter = PrependSourcePrompter {
+                    source: vec![Source(Cow::Borrowed("polkit agent"))],
+                    description: description.clone(),
+                    prompter: RofiPrompter,
+                };
+
+                let identity_displays: Vec<String> =
+                    identities.iter().map(|v| v.to_string()).collect();
+                let identity_displays: Vec<&str> =
+                    identity_displays.iter().map(|v| v.as_str()).collect();
+                let choosen_identity = match identity_displays.len() {
+                    0 => {
+                        return Err(fdo::Error::AuthFailed(
+                            "no identity to authenticate as".to_owned(),
+                        ))
+                    }
+                    1 => 0,
+                    _ => {
+                        prompter
+                            .prompt_enum(
+                                "Identity",
+                                "Select identity to use for polkit authorization",
+                                &identity_displays,
+                                &[],
+                            )
+                            .await?
+                    }
+                };
+
+                let _ = write!(
+                    description,
+                    "\n<b>Identity:</b> {}",
+                    identities[choosen_identity as usize]
+                );
+                prompter.description = description;
+
+                prompter.source.push(Source(Cow::Borrowed("polkit daemon")));
+                let prompter = TemporaryPrompterInterface::new(connection, prompter).await;
                 helper
                     .init_conversation(
                         BackendRequest {
@@ -100,7 +156,7 @@ impl Agent {
                             environment: HashMap::new(),
                             prompter_path: prompter.path.clone(),
                             // TODO: Let user choose
-                            identity: identities.get(0).expect("first always exists").clone(),
+                            identity: identities[choosen_identity as usize].clone(),
                         }, // cookie.to_owned(), HashMap::new(), prompter.path.clone()
                     )
                     .await?;
@@ -135,7 +191,7 @@ impl Agent {
     }
 }
 
-const OBJ_PATH: &str = "/0lach/polkitAgent";
+const OBJ_PATH: &str = "/org/freedesktop/PolicyKit1/AuthenticationAgent";
 
 #[proxy(
     interface = "lach.PolkitHelper",
