@@ -8,6 +8,9 @@
       systemd.packages = [
         config.flake.packages.${pkgs.stdenv.system}.polkit-backend
       ];
+      systemd.services.remowt-polkit-helper = {
+        aliases = ["dbus-lach.polkit.helper1.service"];
+      };
     };
   };
 }

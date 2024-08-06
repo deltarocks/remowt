@@ -4,7 +4,7 @@ Description=Remowt polkit helper service
 [Service]
 Type=dbus
 BusName=lach.polkit.helper1
-ExecStart=@libexecdir@/polkit-helper
+ExecStart=@libexecdir@/polkit-backend
 # TODO: Hardening
 
 [Install]
