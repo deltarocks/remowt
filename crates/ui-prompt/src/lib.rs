@@ -5,6 +5,7 @@ use std::result;
 
 pub mod dbus;
 pub mod rofi;
+pub mod bifrost;
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
@@ -25,7 +26,7 @@ impl fmt::Display for Source {
     }
 }
 
-pub trait Prompter {
+pub trait Prompter: Send + Sync {
     fn prompt_radio(
         &self,
         prompt: &str,
@@ -76,6 +77,48 @@ pub trait BlockingPrompter {
         source: &[Source],
     ) -> Result<String>;
     fn display_text(&self, error: bool, description: &str, source: &[Source]) -> Result<()>;
+}
+impl<P> Prompter for &P
+where
+    P: Prompter,
+{
+    fn prompt_radio(
+        &self,
+        prompt: &str,
+        description: &str,
+        source: &[Source],
+    ) -> impl Future<Output = Result<bool>> + Send {
+        (*self).prompt_radio(prompt, description, source)
+    }
+
+    fn prompt_enum(
+        &self,
+        prompt: &str,
+        description: &str,
+        variants: &[&str],
+        source: &[Source],
+    ) -> impl Future<Output = Result<u32>> + Send {
+        (*self).prompt_enum(prompt, description, variants, source)
+    }
+
+    fn prompt_text(
+        &self,
+        echo: bool,
+        prompt: &str,
+        description: &str,
+        source: &[Source],
+    ) -> impl Future<Output = Result<String>> + Send {
+        (*self).prompt_text(echo, prompt, description, source)
+    }
+
+    fn display_text(
+        &self,
+        error: bool,
+        description: &str,
+        source: &[Source],
+    ) -> impl Future<Output = Result<()>> + Send {
+        (*self).display_text(error, description, source)
+    }
 }
 
 pub struct PrependSourcePrompter<P> {

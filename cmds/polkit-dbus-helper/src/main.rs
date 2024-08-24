@@ -8,11 +8,10 @@ use clap::Parser;
 use nix::unistd::{setuid, Uid, User};
 use pam_client::{Context, ConversationHandler, ErrorCode, Flag};
 use polkit_shared::BackendRequest;
-use tokio::runtime::Handle;
 use tokio::task::{block_in_place, spawn_blocking};
 use tracing::trace;
 use ui_prompt::dbus::DbusPrompterProxyBlocking;
-use ui_prompt::{BlockingPrompter, Prompter};
+use ui_prompt::BlockingPrompter;
 use zbus::fdo;
 use zbus::message::Header;
 use zbus::zvariant::OwnedValue;
@@ -42,12 +41,7 @@ impl<P: BlockingPrompter> Conversation<P> {
         trace!("do prompt");
         let out = self
             .0
-            .prompt_text(
-                echo,
-                &prompt.to_string_lossy(),
-                "PAM prompt request",
-                &[],
-            )
+            .prompt_text(echo, &prompt.to_string_lossy(), "PAM prompt request", &[])
             .map_err(|e| {
                 trace!("prompt error: {e}");
                 ErrorCode::CONV_ERR
@@ -112,12 +106,16 @@ impl Helper {
         // TOCTOU: sender might be already disconnected, and there might be another
         // user with different user id here, but does it matters?
         let reply = dbus.get_connection_credentials(&sender).await?;
-        let uid: u32 = (&reply["UnixUserID"]).try_into().unwrap();
+        let connection_uid: u32 = (&reply["UnixUserID"]).try_into().unwrap();
 
+        let identity = request.identity.clone();
         let blocking_connection = self.blocking_connection.clone();
         let thread_result: fdo::Result<()> = block_in_place(move || {
             trace!("find user");
-            let user = User::from_uid(Uid::from_raw(uid))
+            let Some(identity_uid) = identity.uid() else {
+                return Err(fdo::Error::AuthFailed("can't process identity".to_owned()));
+            };
+            let user = User::from_uid(identity_uid)
                 .map_err(|_| fdo::Error::AuthFailed("error querying user".to_owned()))?
                 .ok_or_else(|| fdo::Error::AuthFailed("uid not found".to_owned()))?;
 
@@ -168,7 +166,7 @@ impl Helper {
             .collect::<HashMap<_, _>>();
         proxy
             .authentication_agent_response2(
-                uid,
+                connection_uid,
                 &request.cookie,
                 &zbus_polkit::policykit1::Identity {
                     identity_kind: &request.identity.kind,

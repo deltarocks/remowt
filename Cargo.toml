@@ -2,6 +2,6 @@
 members = ["cmds/*", "crates/*"]
 resolver = "2"
 
-[workspace.packages]
+[workspace.dependencies]
 bifrostlink = { path = "../bifrostlink/crates/bifrostlink" }
 bifrostlink-ports = { path = "../bifrostlink/crates/bifrostlink-ports" }

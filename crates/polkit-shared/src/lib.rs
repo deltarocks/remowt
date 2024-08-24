@@ -47,6 +47,19 @@ pub struct Identity {
     pub details: HashMap<String, OwnedValue>,
 }
 
+impl Identity {
+    pub fn uid(&self) -> Option<Uid> {
+        if self.kind != "unix-user" {
+            return None;
+        }
+        let uid = self.details.get("uid")?;
+        let Value::U32(uid) = &**uid else {
+            return None;
+        };
+        Some(Uid::from_raw(*uid))
+    }
+}
+
 impl fmt::Display for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind.as_str() {

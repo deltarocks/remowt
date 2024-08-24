@@ -62,6 +62,7 @@
             cargo-release
             rustPlatform.bindgenHook
             pam
+              just
           ];
         };
         formatter = pkgs.alejandra;
