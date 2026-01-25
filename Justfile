@@ -10,3 +10,6 @@ dev-build:
 dev-deploy: dev-build dev-install
 	ssh edgeworth2 mkdir -p /home/lach/.remowt
 	rsync -arv ./target/x86_64-unknown-linux-musl/release/remowt-agent edgeworth2:/home/lach/.remowt/remowt-agent
+
+dev-ssh: dev-deploy
+	cargo run -p remowt-ssh
