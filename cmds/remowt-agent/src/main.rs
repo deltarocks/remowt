@@ -1,29 +1,36 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::future;
-use std::io::{stdout, Write};
+use std::fs::Permissions;
+use std::future::pending;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use bifrostlink::{AddressT, Rpc};
+use bifrostlink::declarative::RemoteEndpoints;
+use bifrostlink::Rpc;
+use bifrostlink_ports::stdio::from_stdio;
 use bifrostlink_ports::unix_socket::from_socket;
 use clap::Parser;
 use polkit_shared::{emphasize, BackendRequest, Identity, PidDisplay};
-use remowt_link_shared::Address;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use remowt_link_shared::editor::EditorEndpointsClient;
+use remowt_link_shared::{Address, BifConfig, Fs, Pty, Systemd};
+use tokio::fs;
 use tokio::net::UnixStream;
-use tokio::runtime::Runtime;
+use tokio::runtime::Builder;
 use tokio::task::AbortHandle;
 use tracing::{info, trace};
-use ui_prompt::rofi::RofiPrompter;
+use ui_prompt::bifrost::PromptEndpointsClient;
 use ui_prompt::{PrependSourcePrompter, Prompter, Source};
 use zbus::fdo;
 use zbus::zvariant::{OwnedValue, Str};
 use zbus::{interface, proxy, Connection};
 use zbus_polkit::policykit1::Subject;
 
-use self::helper::{Helper, SuidHelper};
+use self::helper::{Helper, SocketHelper, SuidHelper};
 
+pub mod askpass;
+pub mod bus;
+pub mod editor;
 pub mod helper;
 
 struct CancelTaskOnDrop {
@@ -44,23 +51,26 @@ impl Drop for CancelTaskOnDrop {
 	}
 }
 
-struct Agent<H> {
+struct Agent<H, P> {
 	tasks: Arc<Mutex<HashMap<String, AbortHandle>>>,
 	helper: H,
+	prompter: P,
 }
-impl<H> Agent<H> {
-	fn new(helper: H) -> Self {
+impl<H, P> Agent<H, P> {
+	fn new(helper: H, prompter: P) -> Self {
 		Agent {
 			tasks: Arc::new(Mutex::new(HashMap::new())),
 			helper,
+			prompter,
 		}
 	}
 }
 
 #[interface(name = "org.freedesktop.PolicyKit1.AuthenticationAgent")]
-impl<H> Agent<H>
+impl<H, P> Agent<H, P>
 where
 	H: Helper + Clone + Send + Sync + 'static,
+	P: Prompter + Clone + Send + Sync + 'static,
 {
 	/// BeginAuthentication method
 	#[allow(clippy::too_many_arguments)]
@@ -68,7 +78,7 @@ where
 		&self,
 		action_id: String,
 		message: String,
-		icon_name: String,
+		_icon_name: String,
 		mut details: BTreeMap<String, String>,
 		cookie: String,
 		identities: Vec<Identity>,
@@ -78,6 +88,7 @@ where
 		let _cancel_guard = Arc::new(OnceLock::new());
 		let task = {
 			let helper = self.helper.clone();
+			let prompter = self.prompter.clone();
 			let cookie = cookie.clone();
 			let _cancel_guard = _cancel_guard.clone();
 			tokio::task::spawn(async move {
@@ -103,7 +114,7 @@ where
 				let mut prompter = PrependSourcePrompter {
 					source: vec![Source(Cow::Borrowed("polkit agent"))],
 					description: description.clone(),
-					prompter: RofiPrompter,
+					prompter,
 				};
 
 				let identity_displays: Vec<String> =
@@ -194,76 +205,171 @@ trait PolkitHelper {
 
 #[derive(Parser)]
 enum Opts {
-	Agent,
 	AskPass {
+		prompt: String,
 		description: String,
+	},
+	Editor {
+		/// Argument to nvim
+		path: String,
 	},
 	RealAgent {
 		#[arg(long)]
-		path: PathBuf,
+		path: Option<PathBuf>,
+		/// Expect own address to be AgentPrivileged, skip installing polkit agent
+		#[arg(long)]
+		privileged: bool,
 	},
 }
 
 fn main() -> anyhow::Result<()> {
-	tracing_subscriber::fmt::init();
+	// Log to stderr: `privileged-agent` uses stdout as the bifrost transport,
+	// so anything written there would corrupt the stream.
+	tracing_subscriber::fmt()
+		.with_writer(std::io::stderr)
+		.init();
 	let opts = Opts::parse();
 
-	let runtime = Runtime::new()?;
+	let runtime = Builder::new_current_thread().enable_all().build()?;
 
 	match opts {
-		Opts::Agent => {
-			// TODO: Setup env, directories with various things...
-			runtime.block_on(main_agent())
-		}
-		Opts::AskPass { description } => runtime.block_on(main_askpass(description)),
-		Opts::RealAgent { path } => runtime.block_on(main_real_agent(path)),
+		Opts::AskPass {
+			prompt,
+			description,
+		} => runtime.block_on(askpass::ask(&prompt, description)),
+		Opts::Editor { path } => runtime.block_on(editor::edit(path)),
+		Opts::RealAgent { path, privileged } => runtime.block_on(main_real_agent(path, privileged)),
 	}
 }
-async fn main_real_agent(path: PathBuf) -> anyhow::Result<()> {
-    let mut stream = UnixStream::connect(path).await?;
-    stream.write_all(b"REMOWT_HELLO\0").await?;
-    let mut buf = [0u8; 12];
-    stream.read_exact(&mut buf).await?;
-    assert_eq!(&buf, b"REMOWT_EHLO\0");
-    let port = from_socket(stream);
-    let rpc = Rpc::<Address, remowt_link_shared::Error>::new(Address::Agent);
-    rpc.add_direct(Address::User, port, bifrostlink::Rtt(0));
-    Ok(())
-}
-
-async fn main_agent() -> anyhow::Result<()> {
-	trace!("started");
-	let conn = Connection::system().await?;
-
-	let proxy = zbus_polkit::policykit1::AuthorityProxy::new(&conn).await?;
-	conn.object_server()
-		.at(OBJ_PATH, Agent::new(SuidHelper))
-		.await?;
-
-	let session_id = std::env::var("XDG_SESSION_ID")?;
-	let mut details = HashMap::new();
-	let val: OwnedValue = {
-		let wrapped: Str<'_> = session_id.into();
-		wrapped.into()
+async fn main_real_agent(path: Option<PathBuf>, privileged: bool) -> anyhow::Result<()> {
+	let address = if privileged {
+		Address::AgentPrivileged
+	} else {
+		Address::Agent
 	};
-	details.insert("session-id".to_string(), val);
-	proxy
-		.register_authentication_agent(
-			&Subject {
-				subject_kind: "unix-session".to_string(),
-				subject_details: details,
-			},
-			"C",
-			OBJ_PATH,
-		)
-		.await?;
-	future::pending().await
+	let mut rpc = Rpc::<BifConfig>::new(address);
+
+	Fs::new().register_endpoints(&mut rpc);
+	Systemd.register_endpoints(&mut rpc);
+	Pty::new().register_endpoints(&mut rpc);
+
+	let user_prompter = PromptEndpointsClient::wrap(rpc.remote(Address::User));
+	let editor_client = EditorEndpointsClient::wrap(rpc.remote(Address::User));
+
+	let bus = bus::spawn().await?;
+	askpass::serve(&bus.conn, user_prompter.clone()).await?;
+	editor::serve(&bus.conn, editor_client).await?;
+
+	let helpers = tempfile::Builder::new().prefix("remowt-path.").tempdir()?;
+	let exe = std::env::current_exe()?;
+	let askpass_helper = helpers.path().join("remowt-askpass");
+	let editor_helper = helpers.path().join("remowt-editor");
+	{
+		let script = format!(
+			"#!/bin/sh\nexec {} ask-pass \"password\" \"$1\"\n",
+			sh_quote(&exe.to_string_lossy())
+		);
+		fs::write(&askpass_helper, script).await?;
+		fs::set_permissions(&askpass_helper, Permissions::from_mode(0o755)).await?;
+	}
+	{
+		let script = format!(
+			"#!/bin/sh\nexec {} editor \"$1\"\n",
+			sh_quote(&exe.to_string_lossy())
+		);
+		fs::write(&editor_helper, script).await?;
+		fs::set_permissions(&editor_helper, Permissions::from_mode(0o755)).await?;
+	}
+
+	// Safety: Hoping tokio own threads won't read any of those...
+	unsafe {
+		prepend_path(helpers.path());
+		std::env::set_var("SUDO_ASKPASS", &askpass_helper);
+		std::env::set_var("SSH_ASKPASS", &askpass_helper);
+		std::env::set_var("SSH_ASKPASS_REQUIRE", "force");
+		std::env::set_var("EDITOR", &editor_helper);
+		std::env::set_var("VISUAL", &editor_helper);
+		std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &bus.address);
+	}
+
+	let port = match path {
+		Some(path) => from_socket(UnixStream::connect(path).await?),
+		None => from_stdio(),
+	};
+	rpc.add_direct(Address::User, port, bifrostlink::Rtt(0));
+
+	let polkit_conn = if !privileged {
+		// The unprivileged agent doubles as a polkit authentication agent so
+		// `run0` (e.g. our own elevation) routes its prompt to the User over
+		// bifrost instead of failing on a tty-less session.
+		let conn = Connection::system().await?;
+		let helper = SocketHelper {
+			fallback: SuidHelper,
+		};
+		register_auth_agent(&conn, Agent::new(helper, user_prompter)).await?;
+		Some(conn)
+	} else {
+		None
+	};
+
+	let _keep_alive = (bus, helpers, polkit_conn);
+	pending().await
 }
 
-async fn main_askpass(description: String) -> anyhow::Result<()> {
-	let password = RofiPrompter
-		.prompt_text(false, &description, "SSH password request", &[])
+async fn register_auth_agent<H, P>(conn: &Connection, agent: Agent<H, P>) -> anyhow::Result<()>
+where
+	H: Helper + Clone + Send + Sync + 'static,
+	P: Prompter + Clone + Send + Sync + 'static,
+{
+	let proxy = zbus_polkit::policykit1::AuthorityProxy::new(conn).await?;
+	conn.object_server().at(OBJ_PATH, agent).await?;
+
+	let subject = auth_agent_subject()?;
+	proxy
+		.register_authentication_agent(&subject, "C", OBJ_PATH)
 		.await?;
-	stdout().lock().write_all(password.as_bytes())?;
-	future::pending().await
+	info!(kind = subject.subject_kind, "registered polkit agent");
+	Ok(())
+}
+
+fn auth_agent_subject() -> anyhow::Result<Subject> {
+	let mut details = HashMap::new();
+	if let Ok(session_id) = std::env::var("XDG_SESSION_ID") {
+		let val: OwnedValue = Str::from(session_id).into();
+		details.insert("session-id".to_string(), val);
+		return Ok(Subject {
+			subject_kind: "unix-session".to_string(),
+			subject_details: details,
+		});
+	}
+
+	details.insert("pid".to_string(), OwnedValue::from(std::process::id()));
+	Ok(Subject {
+		subject_kind: "unix-process".to_string(),
+		subject_details: details,
+	})
+}
+
+fn sh_quote(s: &str) -> String {
+	format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Prepend `dir` to the process `PATH`.
+///
+/// # SAFETY
+///
+/// Same as `set_var`
+unsafe fn prepend_path(dir: &std::path::Path) {
+	let value = match std::env::var_os("PATH") {
+		Some(existing) => {
+			let mut v = dir.as_os_str().to_owned();
+			v.push(":");
+			v.push(existing);
+			v
+		}
+		None => dir.as_os_str().to_owned(),
+	};
+	unsafe {
+		std::env::set_var("PATH", value);
+	}
 }
