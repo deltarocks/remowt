@@ -1,72 +1,73 @@
-use bifrostlink::error::ErrorT;
-use bifrostlink::{request, AddressT, Rpc};
+use bifrostlink::{Config, Rpc};
+use bifrostlink_macros::endpoints;
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Prompter, Source};
 
-pub struct BifrostPrompter<A: AddressT, E: ErrorT> {
-	pub address: A,
-	pub rpc: Rpc<A, E>,
-}
+pub struct PromptEndpoints<P>(pub P);
 
-#[derive(Serialize, Deserialize)]
-struct EnumRequest {
-	prompt: String,
-	description: String,
-	variants: Vec<String>,
-	source: Vec<Source>,
-}
-#[derive(Serialize, Deserialize)]
-struct EnumResponse {
-	value: u32,
-}
-request!(EnumRequest => EnumResponse);
-
-#[derive(Serialize, Deserialize)]
-struct TextRequest {
-	echo: bool,
-	prompt: String,
-	description: String,
-	source: Vec<Source>,
-}
-#[derive(Serialize, Deserialize)]
-struct TextResponse {
-	value: String,
-}
-request!(TextRequest => TextResponse);
-
-#[derive(Serialize, Deserialize)]
-struct DisplayRequest {
-	error: bool,
-	description: String,
-	source: Vec<Source>,
-}
-request!(DisplayRequest => ());
-
-impl<A: AddressT, E: ErrorT> Prompter for BifrostPrompter<A, E>
+#[endpoints(ns = 2)]
+impl<P> PromptEndpoints<P>
 where
-	crate::Error: From<E>,
+	P: Prompter + Send + Sync + 'static,
+{
+	#[endpoints(id = 1, cancel)]
+	async fn prompt_enum(
+		&self,
+		prompt: String,
+		description: String,
+		variants: Vec<String>,
+		source: Vec<Source>,
+	) -> Result<u32, Error> {
+		let variants: Vec<&str> = variants.iter().map(|v| v.as_str()).collect();
+		self.0
+			.prompt_enum(&prompt, &description, &variants, &source)
+			.await
+	}
+
+	#[endpoints(id = 2, cancel)]
+	async fn prompt_text(
+		&self,
+		echo: bool,
+		prompt: String,
+		description: String,
+		source: Vec<Source>,
+	) -> Result<String, Error> {
+		self.0
+			.prompt_text(echo, &prompt, &description, &source)
+			.await
+	}
+
+	#[endpoints(id = 3, cancel)]
+	async fn display_text(
+		&self,
+		error: bool,
+		description: String,
+		source: Vec<Source>,
+	) -> Result<(), Error> {
+		self.0.display_text(error, &description, &source).await
+	}
+}
+
+impl<C: Config> Prompter for PromptEndpointsClient<C>
+where
+	Error: ToString,
 {
 	async fn prompt_enum(
 		&self,
 		prompt: &str,
 		description: &str,
 		variants: &[&str],
-		source: &[crate::Source],
+		source: &[Source],
 	) -> crate::Result<u32> {
-		let res = self
-			.rpc
-			.request(
-				self.address.clone(),
-				&EnumRequest {
-					prompt: prompt.to_owned(),
-					description: description.to_owned(),
-					variants: variants.into_iter().map(|v| (*v).to_owned()).collect(),
-					source: source.to_vec(),
-				},
-			)
-			.await?;
-		Ok(res.value)
+		self.prompt_enum(
+			prompt.to_owned(),
+			description.to_owned(),
+			variants.iter().map(|v| (*v).to_owned()).collect(),
+			source.to_vec(),
+		)
+		.await
+		.map_err(|e| Error::Remote(e.to_string()))?
 	}
 
 	async fn prompt_text(
@@ -74,93 +75,35 @@ where
 		echo: bool,
 		prompt: &str,
 		description: &str,
-		source: &[crate::Source],
+		source: &[Source],
 	) -> crate::Result<String> {
-		let res = self
-			.rpc
-			.request(
-				self.address.clone(),
-				&TextRequest {
-					echo,
-					prompt: prompt.to_owned(),
-					description: description.to_owned(),
-					source: source.to_vec(),
-				},
-			)
-			.await?;
-		Ok(res.value)
+		self.prompt_text(
+			echo,
+			prompt.to_owned(),
+			description.to_owned(),
+			source.to_vec(),
+		)
+		.await
+		.map_err(|e| Error::Remote(e.to_string()))?
 	}
 
 	async fn display_text(
 		&self,
 		error: bool,
 		description: &str,
-		source: &[crate::Source],
+		source: &[Source],
 	) -> crate::Result<()> {
-		self.rpc
-			.request(
-				self.address.clone(),
-				&DisplayRequest {
-					error,
-					description: description.to_owned(),
-					source: source.to_vec(),
-				},
-			)
-			.await?;
-		Ok(())
+		self.display_text(error, description.to_owned(), source.to_vec())
+			.await
+			.map_err(|e| Error::Remote(e.to_string()))?
 	}
 }
 
-pub fn handle_bifrost_prompts<
-	P: Prompter + Clone + 'static,
-	A: AddressT,
-	E: ErrorT + From<Error>,
->(
-	rpc: &Rpc<A, E>,
-	prompt: P,
-) {
-	rpc.register_request_handler(true, {
-		let prompt = prompt.clone();
-		move |_addr, req: EnumRequest| {
-			let prompt = prompt.clone();
-			async move {
-				let i = prompt
-					.prompt_enum(
-						&req.prompt,
-						&req.description,
-						&req.variants.iter().map(|v| v.as_str()).collect::<Vec<_>>(),
-						&req.source,
-					)
-					.await?;
-
-				Ok(EnumResponse { value: i })
-			}
-		}
-	});
-	rpc.register_request_handler(true, {
-		let prompt = prompt.clone();
-		move |_addr, req: TextRequest| {
-			let prompt = prompt.clone();
-			async move {
-				let i = prompt
-					.prompt_text(req.echo, &req.prompt, &req.description, &req.source)
-					.await?;
-
-				Ok(TextResponse { value: i })
-			}
-		}
-	});
-	rpc.register_request_handler(true, {
-		let prompt = prompt.clone();
-		move |_addr, req: DisplayRequest| {
-			let prompt = prompt.clone();
-			async move {
-				prompt
-					.display_text(req.error, &req.description, &req.source)
-					.await?;
-
-				Ok(())
-			}
-		}
-	});
+pub fn serve_prompts<P, C>(rpc: &mut Rpc<C>, prompt: P)
+where
+	P: Prompter + Send + Sync + 'static,
+	C: Config,
+	C::Error: From<Error>,
+{
+	PromptEndpoints(prompt).register_endpoints(rpc);
 }
