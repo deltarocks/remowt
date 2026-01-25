@@ -4,6 +4,6 @@ version.workspace = true
 edition = "2021"
 
 [dependencies]
-nix = "0.29.0"
-serde = { version = "1.0.204", features = ["derive"] }
-zbus = "4.4.0"
+nix.workspace = true
+serde = { workspace = true, features = ["derive"] }
+zbus.workspace = true
