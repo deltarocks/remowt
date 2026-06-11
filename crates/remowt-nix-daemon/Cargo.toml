@@ -3,6 +3,7 @@ name = "remowt-nix-daemon"
 description = "Nix daemon proxy"
 version.workspace = true
 edition = "2021"
+license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
