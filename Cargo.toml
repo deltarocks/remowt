@@ -29,10 +29,10 @@ bytes = "1.11.0"
 clap = "4.5.16"
 futures = "0.3.30"
 futures-util = "0.3.30"
-nix = "0.29.0"
+nix = "0.31.3"
 openssh = "0.11.0"
 pam-client = "0.5.0"
-rand = "0.8.5"
+rand = "0.10.1"
 russh = { version = "0.61.2", default-features = false, features = [
 	"ring",
 	"flate2",
@@ -49,8 +49,8 @@ tokio-util = "0.7.11"
 tracing = "0.1.40"
 tracing-subscriber = "0.3.18"
 uuid = "1.10.0"
-zbus = "4.4.0"
-zbus_polkit = "4.0.0"
+zbus = "5.16.0"
+zbus_polkit = "5.0.0"
 thiserror = "2.0.18"
 
 [profile.release]

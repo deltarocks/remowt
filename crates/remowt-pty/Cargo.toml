@@ -11,7 +11,7 @@ bifrostlink-macros.workspace = true
 camino = { workspace = true, features = ["serde1"] }
 nix = { workspace = true, features = ["process", "term"] }
 serde = { workspace = true, features = ["derive"] }
-thiserror = "1"
+thiserror.workspace = true
 tokio = { workspace = true, features = [
 	"net",
 	"io-util",

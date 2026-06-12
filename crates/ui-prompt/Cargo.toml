@@ -10,7 +10,7 @@ bifrostlink.workspace = true
 bifrostlink-macros.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror = "1.0.63"
+thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt"] }
 tracing.workspace = true
 zbus = { workspace = true, optional = true }

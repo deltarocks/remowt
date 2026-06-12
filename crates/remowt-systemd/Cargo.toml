@@ -9,5 +9,5 @@ license.workspace = true
 bifrostlink.workspace = true
 bifrostlink-macros.workspace = true
 serde = { workspace = true, features = ["derive"] }
-thiserror = "1"
+thiserror.workspace = true
 zbus = { workspace = true, features = ["tokio"] }

@@ -6,6 +6,6 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
-nix.workspace = true
+nix = { workspace = true, features = ["user"] }
 serde = { workspace = true, features = ["derive"] }
 zbus.workspace = true
