@@ -8,7 +8,7 @@ use tokio::runtime::Builder;
 pub mod host;
 
 pub use bifrostlink;
-pub use remowt_link_shared::{self, Address, BifConfig, Fs, Pty, Systemd};
+pub use remowt_link_shared::{self, Address, BifConfig};
 
 pub fn plugin_index() -> Result<u16> {
 	let arg = std::env::args()

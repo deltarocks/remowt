@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::{env, io};
 
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use bifrostlink::declarative::RemoteEndpoints;
@@ -9,11 +9,13 @@ use bifrostlink::{Port, Remote, Rpc, Rtt, WeakRpc};
 use bifrostlink_ports::unix_socket::from_socket;
 use bytes::{Bytes, BytesMut};
 use camino::{Utf8Path, Utf8PathBuf};
-use remowt_link_shared::plugin::PluginEndpointsClient;
-use remowt_link_shared::{
-	Address, BifConfig, ElevateEndpoints, ElevateError, Elevator, Fs, Pty, PtyClient, ShellId,
-	Systemd,
+use remowt_endpoints::{
+	fs::Fs,
+	pty::{Pty, PtyClient, ShellId},
+	systemd::Systemd,
 };
+use remowt_link_shared::plugin::PluginEndpointsClient;
+use remowt_link_shared::{Address, BifConfig, ElevateEndpoints, ElevateError, Elevator};
 use russh::client::{connect, Config, Handle, Handler, Msg, Session};
 use russh::keys::agent::client::AgentClient;
 use russh::keys::agent::AgentIdentity;
@@ -220,8 +222,8 @@ fn privileged_cmd(tool: &str, flags: &[&str], agent_path: &Utf8Path, path: Optio
 }
 
 fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
-	let path = std::env::var_os("PATH")?;
-	std::env::split_paths(&path)
+	let path = env::var_os("PATH")?;
+	env::split_paths(&path)
 		.map(|dir| dir.join(name))
 		.find(|p| p.is_file())
 }
@@ -383,7 +385,7 @@ fn loopback() -> (Port, Port) {
 impl Remowt {
 	pub async fn connect(host: &str, bundle: &AgentBundle) -> Result<Self> {
 		let conf = russh_config::parse_home(host)?;
-		let port = conf.host_config.port.unwrap_or(22);
+		let port = conf.host_config.port.or(conf.port).unwrap_or(22);
 		let hostname = conf
 			.host_config
 			.hostname
@@ -392,7 +394,7 @@ impl Remowt {
 		let user = conf
 			.user
 			.clone()
-			.unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "root".to_owned()));
+			.unwrap_or_else(|| env::var("USER").unwrap_or_else(|_| "root".to_owned()));
 
 		let subs: Subs = Arc::new(Mutex::new(HashMap::new()));
 		let mut sess = connect(
@@ -548,7 +550,7 @@ impl Remowt {
 						port_from_channel(ch)
 					}
 					Transport::Local { agent_path, .. } => {
-						let sock = std::env::temp_dir()
+						let sock = env::temp_dir()
 							.join(format!("remowt-priv-{}.sock", uuid::Uuid::new_v4()));
 						let _ = std::fs::remove_file(&sock);
 						let listener = UnixListener::bind(&sock)?;

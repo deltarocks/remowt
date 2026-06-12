@@ -2065,10 +2065,10 @@ dependencies = [
  "futures-util",
  "nix",
  "rand 0.10.1",
+ "remowt-endpoints",
  "remowt-link-shared",
  "remowt-plugin",
  "remowt-polkit-shared",
- "remowt-pty",
  "remowt-ui-prompt",
  "serde",
  "tempfile",
@@ -2090,6 +2090,7 @@ dependencies = [
  "bifrostlink-ports",
  "bytes",
  "camino",
+ "remowt-endpoints",
  "remowt-link-shared",
  "russh",
  "russh-config",
@@ -2101,16 +2102,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "remowt-fs"
+name = "remowt-endpoints"
 version = "0.1.1"
 dependencies = [
+ "anyhow",
  "bifrostlink",
  "bifrostlink-macros",
  "camino",
+ "nix",
  "serde",
  "tempfile",
  "thiserror",
  "tokio",
+ "tracing",
+ "uuid",
+ "zbus",
 ]
 
 [[package]]
@@ -2120,30 +2126,11 @@ dependencies = [
  "bifrostlink",
  "bytes",
  "camino",
- "remowt-fs",
- "remowt-pty",
- "remowt-systemd",
  "remowt-ui-prompt",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
-]
-
-[[package]]
-name = "remowt-nix-daemon"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "bifrostlink",
- "bifrostlink-macros",
- "camino",
- "remowt-client",
- "serde",
- "thiserror",
- "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -2168,20 +2155,6 @@ dependencies = [
  "nix",
  "serde",
  "zbus",
-]
-
-[[package]]
-name = "remowt-pty"
-version = "0.1.1"
-dependencies = [
- "bifrostlink",
- "bifrostlink-macros",
- "camino",
- "nix",
- "serde",
- "thiserror",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -2210,17 +2183,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
-]
-
-[[package]]
-name = "remowt-systemd"
-version = "0.1.1"
-dependencies = [
- "bifrostlink",
- "bifrostlink-macros",
- "serde",
- "thiserror",
- "zbus",
 ]
 
 [[package]]
