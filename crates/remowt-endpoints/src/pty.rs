@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 pub type ShellId = u64;
 
@@ -117,7 +117,7 @@ impl Pty {
 		};
 		let pty = AsyncPty::new(master)?;
 
-		info!(id, shell, "shell opened");
+		debug!(id, shell, "shell opened");
 		let shells = self.shells.clone();
 		tokio::spawn(async move {
 			let mut pty = pty;

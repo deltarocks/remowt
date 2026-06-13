@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use bifrostlink::declarative::RemoteEndpoints;
 use bifrostlink::{Remote, Rpc, Rtt};
-use bifrostlink_ports::unix_socket::from_socket;
 use camino::{Utf8Path, Utf8PathBuf};
 use remowt_link_shared::plugin::PluginEndpointsClient;
 use remowt_link_shared::port::child_port;
@@ -19,26 +18,23 @@ use russh::keys::ssh_key::PublicKey;
 use russh::Channel;
 use tempfile::TempDir;
 use tokio::net::UnixListener;
-use tokio::sync::oneshot::{self, channel};
+use tokio::sync::oneshot;
 use tokio::{
 	fs,
-	io::{AsyncReadExt as _, AsyncWriteExt as _},
+	io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream},
 };
-use tracing::{debug, error};
+use tracing::{debug, warn};
 use uuid::Uuid;
-
-use self::port::channel_port;
-use self::subprocess::RemowtChild;
 
 pub mod editor;
 mod forwarded;
-mod port;
-#[cfg(feature = "shell")]
 mod shell;
+mod ssh_exec;
 mod subprocess;
 
+use self::ssh_exec::SshExecChild;
+pub use self::subprocess::{RemowtChild, SpawnOptions, StderrMode, StdioMode};
 pub use forwarded::{RemowtListener, RemowtStream};
-#[cfg(feature = "shell")]
 pub use shell::{RemowtShell, RemowtShellResizer};
 
 type Subs = Arc<Mutex<HashMap<Utf8PathBuf, oneshot::Sender<Channel<Msg>>>>>;
@@ -99,18 +95,12 @@ async fn run(sess: &Handle<SshHandler>, cmd: &str) -> Result<(Option<u32>, Vec<u
 	let ch = sess.channel_open_session().await?;
 	ch.exec(true, cmd).await?;
 
-	let mut child = RemowtChild::from_exec(ch);
+	let mut child = SshExecChild::from_exec(ch);
 	drop(child.stdin);
+	drain_stderr(child.stderr, cmd.to_owned());
 
 	let mut out = Vec::new();
-	let mut err = Vec::new();
-	tokio::try_join!(
-		child.stdout.read_to_end(&mut out),
-		child.stderr.read_to_end(&mut err),
-	)?;
-	if !err.is_empty() {
-		error!("remote stderr: {}", String::from_utf8_lossy(&err).trim());
-	}
+	child.stdout.read_to_end(&mut out).await?;
 	let code = child.exit.await.ok().flatten();
 	Ok((code, out))
 }
@@ -140,9 +130,7 @@ async fn deploy_agent(sess: &Handle<SshHandler>, bundle: &AgentBundle) -> Result
 		.ok_or_else(|| anyhow!("no remowt-agent build for remote arch {arch:?}"))?;
 
 	debug!("get dir");
-	let cache = run_string_ok(sess, "echo \"$XDG_CACHE_HOME\"")
-		.await?
-		.to_owned();
+	let cache = run_string_ok(sess, "echo \"$XDG_CACHE_HOME\"").await?;
 	let dir = if cache.is_empty() {
 		let home = run_string_ok(sess, "echo \"$HOME\"").await?;
 		ensure!(
@@ -183,7 +171,7 @@ async fn upload_agent(
 	debug!("cat");
 	ch.exec(true, format!("cat > {}", sh_quote(&tmp))).await?;
 
-	let mut child = RemowtChild::from_exec(ch);
+	let mut child = SshExecChild::from_exec(ch);
 	child
 		.stdin
 		.write_all(&bytes)
@@ -205,39 +193,6 @@ async fn upload_agent(
 	)
 	.await?;
 	Ok(())
-}
-
-async fn detect_escalation(
-	sess: &Handle<SshHandler>,
-) -> Result<(&'static str, &'static [&'static str])> {
-	for (tool, flags) in ESCALATORS {
-		// `tool` is a fixed identifier (no metacharacters), safe to interpolate.
-		let (code, _) = run(sess, &format!("command -v {tool}")).await?;
-		if code == Some(0) {
-			return Ok((tool, flags));
-		}
-	}
-	bail!("no escalation tool found on remote")
-}
-
-fn privileged_cmd(tool: &str, flags: &[&str], agent_path: &Utf8Path, path: Option<&str>) -> String {
-	let mut parts = vec![tool.to_owned()];
-	parts.extend(flags.iter().map(|f| f.to_string()));
-	parts.push(sh_quote(agent_path));
-	parts.push("real-agent".to_owned());
-	parts.push("--privileged".to_owned());
-	if let Some(p) = path {
-		parts.push("--path".to_owned());
-		parts.push(sh_quote(p));
-	}
-	parts.join(" ")
-}
-
-fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
-	let path = env::var_os("PATH")?;
-	env::split_paths(&path)
-		.map(|dir| dir.join(name))
-		.find(|p| p.is_file())
 }
 
 pub struct SshHandler {
@@ -285,17 +240,23 @@ enum Transport {
 	},
 }
 
-pub struct Remowt {
+struct RemowtInner {
 	transport: Transport,
 	rpc: Rpc<BifConfig>,
 	elevated: tokio::sync::OnceCell<()>,
+	#[allow(dead_code)]
 	children: Mutex<Vec<tokio::process::Child>>,
 	_runtime_tmp: Option<TempDir>,
 }
 
+#[derive(Clone)]
+pub struct Remowt(Arc<RemowtInner>);
+
 pub type RemowtRemote = Remote<BifConfig>;
 
 impl Remowt {
+	/// Connect to the remote host over ssh, detect the architecture and deploy the required
+	/// agent binary.
 	pub async fn connect(host: &str, bundle: &AgentBundle) -> Result<Self> {
 		let conf = russh_config::parse_home(host)?;
 		let port = conf.host_config.port.or(conf.port).unwrap_or(22);
@@ -346,36 +307,24 @@ impl Remowt {
 
 		debug!("runtime dir");
 		let runtime_dir = remote_runtime_dir(&sess).await?;
-		let primary = runtime_dir.join(format!("remowt-{}.sock", Uuid::new_v4()));
-
-		let (onetx, onerx) = channel();
-		subs.lock().expect("lock").insert(primary.clone(), onetx);
-		sess.streamlocal_forward(primary.clone()).await?;
 
 		let rpc = Rpc::<BifConfig>::new(Address::User);
 
-		// TODO: ensure no injection is possible in the socket path.
 		let cmd_chan = sess.channel_open_session().await?;
 		debug!("starting agent");
 		cmd_chan
-			.exec(
-				true,
-				format!(
-					"{} real-agent --path={}",
-					sh_quote(&agent_path),
-					sh_quote(&primary)
-				),
-			)
+			.exec(true, format!("{} real-agent", sh_quote(&agent_path)))
 			.await?;
 
-		let port = channel_port(
-			onerx
-				.await
-				.map_err(|_| anyhow!("agent never opened its channel"))?,
+		let child = SshExecChild::from_exec(cmd_chan);
+		drain_stderr(child.stderr, "agent".to_owned());
+		rpc.add_direct(
+			Address::Agent,
+			child_port(child.stdout, child.stdin),
+			Rtt(0),
 		);
-		rpc.add_direct(Address::Agent, port, Rtt(0));
 
-		Ok(Self {
+		Ok(Self(Arc::new(RemowtInner {
 			transport: Transport::Ssh {
 				sess,
 				subs,
@@ -386,13 +335,15 @@ impl Remowt {
 			elevated: tokio::sync::OnceCell::new(),
 			children: Mutex::new(Vec::new()),
 			_runtime_tmp: None,
-		})
+		})))
 	}
 
+	/// "Connect" to the local machine's agent, by starting the agent binary locally.
 	pub async fn connect_local(bundle: &AgentBundle) -> Result<Self> {
 		let agent_path = bundle.local_binary()?;
 		let mut child = tokio::process::Command::new(&agent_path)
 			.arg("real-agent")
+			.arg("--local")
 			.stdin(std::process::Stdio::piped())
 			.stdout(std::process::Stdio::piped())
 			.kill_on_drop(true)
@@ -406,7 +357,7 @@ impl Remowt {
 
 		let (runtime_dir, runtime_tmp) = local_runtime_dir()?;
 
-		Ok(Self {
+		Ok(Self(Arc::new(RemowtInner {
 			transport: Transport::Local {
 				agent_path,
 				runtime_dir,
@@ -415,22 +366,19 @@ impl Remowt {
 			elevated: tokio::sync::OnceCell::new(),
 			children: Mutex::new(vec![child]),
 			_runtime_tmp: runtime_tmp,
-		})
+		})))
 	}
 
+	/// Get the handle to the underlying russh session handle.
 	pub fn ssh(&self) -> Option<Arc<Handle<SshHandler>>> {
-		match &self.transport {
+		match &self.0.transport {
 			Transport::Ssh { sess, .. } => Some(sess.clone()),
 			Transport::Local { .. } => None,
 		}
 	}
 
 	pub fn rpc(&self) -> Rpc<BifConfig> {
-		self.rpc.clone()
-	}
-
-	pub fn endpoints<R: RemoteEndpoints<BifConfig>>(&self) -> R {
-		R::wrap(self.rpc.remote(Address::Agent))
+		self.0.rpc.clone()
 	}
 
 	pub async fn load_plugin(&self, id: u16, name: &str) -> Result<()> {
@@ -441,85 +389,118 @@ impl Remowt {
 			.map_err(|e| anyhow!("agent failed to load plugin: {e}"))
 	}
 	pub async fn run0_load_plugin_path(&self, id: u16, path: &str) -> Result<()> {
-		self.ensure_elevated().await?;
+		self.ensure_escalated().await?;
 		let client: PluginEndpointsClient<BifConfig> =
-			PluginEndpointsClient::wrap(self.rpc.remote(Address::AgentPrivileged));
+			PluginEndpointsClient::wrap(self.0.rpc.remote(Address::AgentPrivileged));
 		client
 			.load_plugin_path(id, path.to_owned())
 			.await?
 			.map_err(|e| anyhow!("privileged agent failed to load plugin: {e}"))
 	}
 	pub fn plugin_endpoints<R: RemoteEndpoints<BifConfig>>(&self, id: u16) -> R {
-		R::wrap(self.rpc.remote(Address::Plugin(id)))
-	}
-	pub async fn run0_endpoints<R: RemoteEndpoints<BifConfig>>(&self) -> Result<R> {
-		self.ensure_elevated().await?;
-		Ok(R::wrap(self.rpc.remote(Address::AgentPrivileged)))
+		R::wrap(self.0.rpc.remote(Address::Plugin(id)))
 	}
 
-	async fn ensure_elevated(&self) -> Result<()> {
-		self.elevated
+	pub fn endpoints<R: RemoteEndpoints<BifConfig>>(&self) -> R {
+		R::wrap(self.0.rpc.remote(Address::Agent))
+	}
+	pub async fn run0_endpoints<R: RemoteEndpoints<BifConfig>>(&self) -> Result<R> {
+		self.ensure_escalated().await?;
+		Ok(R::wrap(self.0.rpc.remote(Address::AgentPrivileged)))
+	}
+
+	async fn ensure_escalated(&self) -> Result<()> {
+		self.0
+			.elevated
 			.get_or_try_init(|| async {
-				let port = match &self.transport {
-					Transport::Ssh {
-						sess, agent_path, ..
-					} => {
-						let (tool, flags) = detect_escalation(sess).await?;
-						let ch = sess.channel_open_session().await?;
-						ch.exec(true, privileged_cmd(tool, flags, agent_path, None))
-							.await?;
-						channel_port(ch)
-					}
-					Transport::Local { agent_path, .. } => {
-						let sock = self
-							.runtime_dir()
-							.join(format!("remowt-priv-{}.sock", Uuid::new_v4()));
-						let _ = std::fs::remove_file(&sock);
-						let listener = UnixListener::bind(&sock)?;
-						let (tool, flags) = ESCALATORS
-							.iter()
-							.find(|(t, _)| find_in_path(t).is_some())
-							.ok_or_else(|| anyhow!("no escalation tool found"))?;
-						let child = tokio::process::Command::new(tool)
-							.args(*flags)
-							.arg(agent_path)
-							.arg("real-agent")
-							.arg("--privileged")
-							.arg("--path")
-							.arg(sock.as_str())
-							.kill_on_drop(true)
-							.spawn()?;
-						self.children.lock().expect("lock").push(child);
-						let (stream, _) = listener.accept().await?;
-						let _ = std::fs::remove_file(&sock);
-						from_socket(stream)
-					}
+				let (agent_path, local) = match &self.0.transport {
+					Transport::Ssh { agent_path, .. } => (agent_path.as_str().to_owned(), false),
+					Transport::Local { agent_path, .. } => (
+						agent_path
+							.to_str()
+							.ok_or_else(|| anyhow!("local agent path is not utf-8"))?
+							.to_owned(),
+						true,
+					),
 				};
-				self.rpc.add_direct(Address::AgentPrivileged, port, Rtt(0));
+
+				let (tool, flags) = self.detect_escalation().await?;
+				let mut args: Vec<String> = flags.iter().map(|f| (*f).to_owned()).collect();
+				args.push(agent_path);
+				args.push("real-agent".to_owned());
+				args.push("--privileged".to_owned());
+				if local {
+					args.push("--local".to_owned());
+				}
+
+				let child = self
+					.spawn(SpawnOptions {
+						program: tool.to_owned(),
+						args,
+						stdin: StdioMode::Pipe,
+						stdout: StdioMode::Pipe,
+						stderr: StderrMode::Inherit,
+						..Default::default()
+					})
+					.await
+					.context("spawning privileged agent")?;
+
+				let stdin = child
+					.stdin
+					.ok_or_else(|| anyhow!("privileged agent stdin missing"))?;
+				let stdout = child
+					.stdout
+					.ok_or_else(|| anyhow!("privileged agent stdout missing"))?;
+
+				let port = child_port(stdout, stdin);
+				self.0
+					.rpc
+					.add_direct(Address::AgentPrivileged, port, Rtt(0));
 				anyhow::Ok(())
 			})
 			.await?;
 		Ok(())
 	}
 
-	pub async fn exec(&self, command: String) -> Result<RemowtChild> {
-		let Some(sess) = self.ssh() else {
-			bail!("exec should not be called on local")
-		};
-		let ch = sess.channel_open_session().await?;
-		ch.exec(true, command).await?;
-		Ok(RemowtChild::from_exec(ch))
+	async fn detect_escalation(&self) -> Result<(&'static str, &'static [&'static str])> {
+		for (tool, flags) in ESCALATORS {
+			let probe = self
+				.spawn(SpawnOptions {
+					program: (*tool).to_owned(),
+					args: vec!["--version".to_owned()],
+					stdout: StdioMode::Null,
+					stderr: StderrMode::Null,
+					..Default::default()
+				})
+				.await;
+			if let Ok(child) = probe {
+				let _ = child.wait().await;
+				return Ok((tool, flags));
+			}
+		}
+		bail!("no escalation tool found")
 	}
 
-	fn runtime_dir(&self) -> Utf8PathBuf {
-		match &self.transport {
+	/// XDG_RUNTIME_DIR on the remote machine.
+	pub fn runtime_dir(&self) -> Utf8PathBuf {
+		match &self.0.transport {
 			Transport::Ssh { runtime_dir, .. } => runtime_dir.clone(),
 			Transport::Local { runtime_dir, .. } => runtime_dir.clone(),
 		}
 	}
 
-	pub async fn forward_socket(&self, path: &Utf8Path) -> Result<RemowtListener> {
-		match &self.transport {
+	/// Bind unix listener socket on the remote machine with auto-generated path, returning the path.
+	pub async fn bind_runtime_unix(&self, hint: &str) -> Result<(RemowtListener, Utf8PathBuf)> {
+		let sock = self
+			.runtime_dir()
+			.join(format!("remowt-{hint}-{}.sock", Uuid::new_v4()));
+		let listener = self.bind_unix(&sock).await?;
+		Ok((listener, sock))
+	}
+
+	/// Bind unix listener socket on the remote machine on the specified path.
+	pub async fn bind_unix(&self, path: &Utf8Path) -> Result<RemowtListener> {
+		match &self.0.transport {
 			Transport::Ssh { sess, subs, .. } => {
 				let (tx, rx) = oneshot::channel();
 				subs.lock().expect("lock").insert(path.to_owned(), tx);
@@ -535,6 +516,22 @@ impl Remowt {
 			}
 		}
 	}
+}
+
+fn drain_stderr(stream: DuplexStream, context: String) {
+	tokio::spawn(async move {
+		let mut reader = BufReader::new(stream).lines();
+		loop {
+			match reader.next_line().await {
+				Ok(Some(line)) => warn!(context = %context, "{line}"),
+				Ok(None) => break,
+				Err(e) => {
+					warn!(context = %context, "stderr read failed: {e}");
+					break;
+				}
+			}
+		}
+	});
 }
 
 fn local_runtime_dir() -> Result<(Utf8PathBuf, Option<TempDir>)> {
@@ -556,34 +553,9 @@ async fn remote_runtime_dir(sess: &Handle<SshHandler>) -> Result<Utf8PathBuf> {
 	let dir = run_string_ok(sess, "echo \"$XDG_RUNTIME_DIR\"").await?;
 	let dir = dir.trim();
 	if dir.is_empty() {
-		remote_mktemp(sess).await
+		let tmp = run_string_ok(sess, "mktemp -d remowt.XXXXXXXXXXXX --tmpdir").await?;
+		Ok(Utf8PathBuf::from(tmp))
 	} else {
 		Ok(Utf8PathBuf::from(dir))
 	}
-}
-
-async fn remote_mktemp(sess: &Handle<SshHandler>) -> Result<Utf8PathBuf> {
-	let mut cmd_chan = sess.channel_open_session().await?;
-	cmd_chan
-		.exec(true, "mktemp -d remowt.XXXXXXXXXXXX --tmpdir")
-		.await?;
-	let mut stdout = vec![];
-	loop {
-		let Some(msg) = cmd_chan.wait().await else {
-			bail!("unexpected channel end");
-		};
-		match msg {
-			russh::ChannelMsg::Data { data } => stdout.extend(data.as_ref()),
-			russh::ChannelMsg::ExitStatus { exit_status } => {
-				if exit_status != 0 {
-					bail!("mktemp failed");
-				}
-				break;
-			}
-			_ => {}
-		}
-	}
-	ensure!(stdout.ends_with(b"\n"));
-	stdout.pop();
-	Ok(Utf8PathBuf::from(String::from_utf8(stdout)?))
 }
