@@ -308,9 +308,9 @@ dependencies = [
 
 [[package]]
 name = "bifrostlink"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "543bfa2ef5c739ddddbf60eaec3ab25c68d3cfa032ad58b66f948c5bc85a66e0"
+checksum = "4bd6d4c7cf73270cbf6846a42361d409df23262d276ff15110e787067d89ad1d"
 dependencies = [
  "async-trait",
  "async_fn_traits",
@@ -327,9 +327,9 @@ dependencies = [
 
 [[package]]
 name = "bifrostlink-macros"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68003ae545f31341d52409a6ac8ffdac6f41cf6c46d52be32ebe164b1693af03"
+checksum = "329813d3e34c7e65638480cefbb09d1e1dc47fa5dbf0f5f0cf8d9eee424f4f19"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -338,9 +338,9 @@ dependencies = [
 
 [[package]]
 name = "bifrostlink-ports"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eaf71f5292660b64d4d30f0f43d186b15c3648acceb4b4b5fcf5880554df503e"
+checksum = "d6683eb0d4366b762fc45c0eb14e384d3554a23bc1ba3f1246368900d41e3700"
 dependencies = [
  "bifrostlink",
  "bytes",
@@ -2126,7 +2126,6 @@ version = "0.1.1"
 dependencies = [
  "bifrostlink",
  "bytes",
- "camino",
  "remowt-ui-prompt",
  "serde",
  "serde_json",

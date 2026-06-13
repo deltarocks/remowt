@@ -14,4 +14,3 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros"] }
 tracing.workspace = true
 remowt-ui-prompt.workspace = true
-camino = { workspace = true, features = ["serde1"] }
