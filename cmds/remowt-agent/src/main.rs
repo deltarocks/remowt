@@ -225,8 +225,6 @@ enum Opts {
 }
 
 fn main() -> anyhow::Result<()> {
-	// Log to stderr: `privileged-agent` uses stdout as the bifrost transport,
-	// so anything written there would corrupt the stream.
 	tracing_subscriber::fmt()
 		.with_writer(std::io::stderr)
 		.without_time()
