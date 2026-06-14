@@ -13,8 +13,8 @@ use nix::sys::termios::{self, SetArg, Termios};
 use remowt_client::editor::SshEditor;
 use remowt_client::{AgentBundle, Remowt};
 use remowt_link_shared::editor::serve_editor;
+use remowt_ui_prompt::auto::AutoPrompter;
 use remowt_ui_prompt::bifrost::serve_prompts;
-use remowt_ui_prompt::rofi::RofiPrompter;
 use remowt_ui_prompt::{PrependSourcePrompter, Source};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, ReadBuf};
@@ -61,7 +61,7 @@ async fn main() -> anyhow::Result<()> {
 	serve_prompts(
 		&mut rpc,
 		PrependSourcePrompter {
-			prompter: RofiPrompter,
+			prompter: AutoPrompter::new().await,
 			source: match opts {
 				Opts::Ssh { host, .. } => vec![Source(Cow::Owned(format!("ssh host: {}", host)))],
 				Opts::Local { .. } => vec![],

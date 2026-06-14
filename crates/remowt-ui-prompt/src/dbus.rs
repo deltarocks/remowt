@@ -5,17 +5,25 @@ use crate::Source;
 use crate::{BlockingPrompter, Result};
 use crate::{Error, Prompter};
 
+pub const BUS_NAME: &str = "lach.RemowtAskpass";
+pub const PROMPTER_PATH: &str = "/lach/Askpass";
+
 pub struct DbusPrompterInterface<P>(pub P);
 
 #[interface(name = "lach.PolkitInputHandler")]
 impl<P: Prompter + Send + Sync + 'static> DbusPrompterInterface<P> {
-	async fn prompt_radio(
+	async fn prompt_enum(
 		&self,
 		prompt: &str,
 		description: &str,
+		variants: Vec<String>,
 		source: Vec<Source>,
-	) -> fdo::Result<bool> {
-		Ok(self.0.prompt_radio(prompt, description, &source).await?)
+	) -> fdo::Result<u32> {
+		let variants: Vec<&str> = variants.iter().map(|v| v.as_str()).collect();
+		Ok(self
+			.0
+			.prompt_enum(prompt, description, &variants, &source)
+			.await?)
 	}
 	async fn prompt_text(
 		&self,

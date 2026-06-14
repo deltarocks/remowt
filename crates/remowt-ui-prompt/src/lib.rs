@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use std::future::Future;
 use std::result;
 
+pub mod auto;
 pub mod bifrost;
 pub mod dbus;
 pub mod rofi;
