@@ -64,12 +64,12 @@ impl RemowtChild {
 		drop(stdin);
 		let drain_out = async move {
 			if let Some(s) = stdout {
-				drain_to_tracing(s, "<child stdout>".to_owned(), false).await;
+				let _ = drain_to_tracing(s, "<child stdout>".to_owned(), false).await;
 			}
 		};
 		let drain_err = async move {
 			if let Some(s) = stderr {
-				drain_to_tracing(s, "<child stderr>".to_owned(), true).await;
+				let _ = drain_to_tracing(s, "<child stderr>".to_owned(), true).await;
 			}
 		};
 		let wait = async move {

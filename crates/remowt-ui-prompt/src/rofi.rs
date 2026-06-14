@@ -46,7 +46,7 @@ impl Prompter for RofiPrompter {
 			"-mesg",
 			&mesg,
 			"-sync",
-			"-only-match",
+			"-no-custom",
 			"-p",
 			fixup_prompt(prompt),
 			"-format",
@@ -79,6 +79,15 @@ impl Prompter for RofiPrompter {
 			.wait_with_output()
 			.await
 			.map_err(|e| Error::InputError(format!("failed to wait for rofi: {e}")))?;
+		match out.status.code() {
+			Some(0) => {}
+			Some(1) => return Err(Error::Cancel),
+			other => {
+				return Err(Error::InputError(format!(
+					"rofi exited with status {other:?}"
+				)));
+			}
+		}
 		let stdout = out
 			.stdout
 			.strip_suffix(b"\n")
@@ -133,6 +142,15 @@ impl Prompter for RofiPrompter {
 			.wait_with_output()
 			.await
 			.map_err(|e| Error::InputError(format!("failed to wait for rofi: {e}")))?;
+		match out.status.code() {
+			Some(0) => {}
+			Some(1) => return Err(Error::Cancel),
+			other => {
+				return Err(Error::InputError(format!(
+					"rofi exited with status {other:?}"
+				)));
+			}
+		}
 		let stdout = out
 			.stdout
 			.strip_suffix(b"\n")
