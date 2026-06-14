@@ -11,13 +11,10 @@ bifrostlink.workspace = true
 bifrostlink-ports.workspace = true
 clap = { workspace = true, features = ["derive"] }
 futures.workspace = true
-futures-util.workspace = true
 nix.workspace = true
 remowt-polkit-shared.workspace = true
-rand.workspace = true
 remowt-link-shared.workspace = true
 remowt-plugin.workspace = true
-serde = { workspace = true, features = ["derive"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = [
 	"rt",

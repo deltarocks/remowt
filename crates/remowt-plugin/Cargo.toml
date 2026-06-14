@@ -20,5 +20,4 @@ tokio = { workspace = true, features = [
 	"time",
 	"process",
 ] }
-tracing.workspace = true
 tracing-subscriber.workspace = true

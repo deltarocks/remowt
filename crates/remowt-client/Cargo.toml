@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 bifrostlink.workspace = true
-bifrostlink-ports.workspace = true
 bytes.workspace = true
 camino.workspace = true
 serde.workspace = true
