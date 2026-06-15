@@ -436,10 +436,9 @@ impl Remowt {
 				args.extend(flags.iter().copied().map(str::to_owned));
 				if tool == "run0" {
 					args.push(format!(
-						"--unit={}-{}-{}.scope",
+						"--unit={}-{}.service",
 						self.0.user,
-						std::process::id(),
-						Uuid::new_v4()
+						Uuid::new_v4().simple()
 					));
 				}
 				args.push(agent_path);
