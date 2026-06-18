@@ -39,7 +39,8 @@ impl Host {
 		let stdin = child.stdin.take().expect("stdin piped");
 		let stdout = child.stdout.take().expect("stdout piped");
 
-		rpc.add_direct(Address::Plugin(id), child_port(stdout, stdin), Rtt(0));
+		let addr = Address::Plugin(id);
+		rpc.add_direct(addr, child_port(stdout, stdin), Rtt(0));
 		self.children.lock().expect("not poisoned").push(child);
 		Ok(())
 	}

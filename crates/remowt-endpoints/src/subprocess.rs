@@ -9,9 +9,9 @@ use bifrostlink::Config;
 use camino::Utf8PathBuf;
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
+use remowt_link_shared::iroh_tunnel::{TunnelAddr, TunnelDialer, TunnelStream};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::UnixStream;
 use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
@@ -21,13 +21,13 @@ pub type ProcId = u64;
 #[derive(Serialize, Deserialize, Debug)]
 pub enum StdioSpec {
 	Null,
-	Socket(Utf8PathBuf),
+	Tunnel(TunnelAddr),
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum StderrSpec {
 	Null,
-	Socket(Utf8PathBuf),
+	Tunnel(TunnelAddr),
 	MergeWithStdout,
 }
 
@@ -72,15 +72,20 @@ struct ChildState {
 	exit_rx: watch::Receiver<Option<Option<i32>>>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Subprocess {
 	children: Arc<Mutex<HashMap<ProcId, ChildState>>>,
 	next_id: Arc<AtomicU64>,
+	dialer: Arc<TunnelDialer>,
 }
 
 impl Subprocess {
-	pub fn new() -> Self {
-		Self::default()
+	pub fn new(dialer: Arc<TunnelDialer>) -> Self {
+		Self {
+			children: Default::default(),
+			next_id: Default::default(),
+			dialer,
+		}
 	}
 }
 
@@ -99,7 +104,7 @@ impl Subprocess {
 			stderr,
 		} = spec;
 
-		if matches!(stderr, StderrSpec::MergeWithStdout) && !matches!(stdout, StdioSpec::Socket(_))
+		if matches!(stderr, StderrSpec::MergeWithStdout) && !matches!(stdout, StdioSpec::Tunnel(_))
 		{
 			return Err(Error::BadMerge);
 		}
@@ -116,15 +121,15 @@ impl Subprocess {
 			cmd.current_dir(cwd);
 		}
 		cmd.stdin(match &stdin {
-			StdioSpec::Socket(_) => Stdio::piped(),
+			StdioSpec::Tunnel(_) => Stdio::piped(),
 			StdioSpec::Null => Stdio::null(),
 		});
 		cmd.stdout(match &stdout {
-			StdioSpec::Socket(_) => Stdio::piped(),
+			StdioSpec::Tunnel(_) => Stdio::piped(),
 			StdioSpec::Null => Stdio::null(),
 		});
 		cmd.stderr(match &stderr {
-			StderrSpec::Socket(_) | StderrSpec::MergeWithStdout => Stdio::piped(),
+			StderrSpec::Tunnel(_) | StderrSpec::MergeWithStdout => Stdio::piped(),
 			StderrSpec::Null => Stdio::null(),
 		});
 		cmd.kill_on_drop(false);
@@ -134,8 +139,10 @@ impl Subprocess {
 			.id()
 			.ok_or_else(|| Error::Spawn("child exited before pid available".to_owned()))?;
 
-		if let StdioSpec::Socket(path) = &stdin {
-			let sock = UnixStream::connect(path)
+		if let StdioSpec::Tunnel(addr) = &stdin {
+			let sock = self
+				.dialer
+				.connect_tunnel(addr)
 				.await
 				.map_err(|e| Error::Connect(e.to_string()))?;
 			let mut stdin_w = child.stdin.take().expect("piped");
@@ -150,26 +157,34 @@ impl Subprocess {
 		let stderr_handle = child.stderr.take();
 
 		match (&stdout, &stderr, stdout_handle, stderr_handle) {
-			(StdioSpec::Socket(out_path), StderrSpec::MergeWithStdout, Some(out), Some(err)) => {
-				let sock = UnixStream::connect(out_path)
+			(StdioSpec::Tunnel(out_addr), StderrSpec::MergeWithStdout, Some(out), Some(err)) => {
+				let sock = self
+					.dialer
+					.connect_tunnel(out_addr)
 					.await
 					.map_err(|e| Error::Connect(e.to_string()))?;
 				tokio::spawn(merge_to_sock(out, err, sock));
 			}
-			(StdioSpec::Socket(out_path), _, Some(out), err_opt) => {
-				let sock = UnixStream::connect(out_path)
+			(StdioSpec::Tunnel(out_addr), _, Some(out), err_opt) => {
+				let sock = self
+					.dialer
+					.connect_tunnel(out_addr)
 					.await
 					.map_err(|e| Error::Connect(e.to_string()))?;
 				tokio::spawn(pump_to_sock(out, sock));
-				if let (StderrSpec::Socket(err_path), Some(err)) = (&stderr, err_opt) {
-					let err_sock = UnixStream::connect(err_path)
+				if let (StderrSpec::Tunnel(err_addr), Some(err)) = (&stderr, err_opt) {
+					let err_sock = self
+						.dialer
+						.connect_tunnel(err_addr)
 						.await
 						.map_err(|e| Error::Connect(e.to_string()))?;
 					tokio::spawn(pump_to_sock(err, err_sock));
 				}
 			}
-			(StdioSpec::Null, StderrSpec::Socket(err_path), _, Some(err)) => {
-				let sock = UnixStream::connect(err_path)
+			(StdioSpec::Null, StderrSpec::Tunnel(err_addr), _, Some(err)) => {
+				let sock = self
+					.dialer
+					.connect_tunnel(err_addr)
 					.await
 					.map_err(|e| Error::Connect(e.to_string()))?;
 				tokio::spawn(pump_to_sock(err, sock));
@@ -228,7 +243,7 @@ impl Subprocess {
 	}
 }
 
-async fn pump_to_sock<R>(mut from: R, sock: UnixStream)
+async fn pump_to_sock<R>(mut from: R, sock: TunnelStream)
 where
 	R: tokio::io::AsyncRead + Unpin,
 {
@@ -237,7 +252,7 @@ where
 	let _ = sw.shutdown().await;
 }
 
-async fn merge_to_sock(mut stdout: ChildStdout, mut stderr: ChildStderr, sock: UnixStream) {
+async fn merge_to_sock(mut stdout: ChildStdout, mut stderr: ChildStderr, sock: TunnelStream) {
 	let (_, mut sw) = tokio::io::split(sock);
 	let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
 	let tx_out = tx.clone();

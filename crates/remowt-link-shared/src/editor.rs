@@ -12,6 +12,8 @@ pub enum Error {
 
 pub trait EditorBackend: Send + Sync {
 	fn open_editor(&self, socket_path: String) -> impl Future<Output = Result<(), Error>> + Send;
+	fn expose_tcp(&self, addr: String) -> impl Future<Output = Result<u16, Error>> + Send;
+	fn expose_udp(&self, addr: String) -> impl Future<Output = Result<u16, Error>> + Send;
 }
 
 pub struct EditorEndpoints<E>(pub E);
@@ -21,6 +23,16 @@ impl<E: EditorBackend + 'static> EditorEndpoints<E> {
 	#[endpoints(id = 1)]
 	async fn open_editor(&self, socket_path: String) -> Result<(), Error> {
 		self.0.open_editor(socket_path).await
+	}
+
+	#[endpoints(id = 2)]
+	async fn expose_tcp(&self, addr: String) -> Result<u16, Error> {
+		self.0.expose_tcp(addr).await
+	}
+
+	#[endpoints(id = 3)]
+	async fn expose_udp(&self, addr: String) -> Result<u16, Error> {
+		self.0.expose_udp(addr).await
 	}
 }
 

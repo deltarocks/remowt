@@ -9,13 +9,12 @@ use std::task::{Context, Poll};
 
 use bifrostlink::declarative::endpoints;
 use bifrostlink::Config;
-use camino::Utf8PathBuf;
 use nix::libc;
 use nix::pty::{openpty, OpenptyResult, Winsize};
+use remowt_link_shared::iroh_tunnel::{TunnelAddr, TunnelDialer};
 use serde::{Deserialize, Serialize};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::UnixStream;
 use tracing::{debug, info, warn};
 
 pub type ShellId = u64;
@@ -42,15 +41,20 @@ impl From<io::Error> for Error {
 	}
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Pty {
 	shells: Arc<Mutex<HashMap<ShellId, OwnedFd>>>,
 	next_id: Arc<AtomicU64>,
+	dialer: Arc<TunnelDialer>,
 }
 
 impl Pty {
-	pub fn new() -> Self {
-		Self::default()
+	pub fn new(dialer: Arc<TunnelDialer>) -> Self {
+		Self {
+			shells: Default::default(),
+			next_id: Default::default(),
+			dialer,
+		}
 	}
 }
 
@@ -59,7 +63,7 @@ impl Pty {
 	#[endpoints(id = 1)]
 	async fn open_shell(
 		&self,
-		socket_path: Utf8PathBuf,
+		tunnel: TunnelAddr,
 		term: String,
 		cols: u16,
 		rows: u16,
@@ -107,7 +111,7 @@ impl Pty {
 			.expect("not poisoned")
 			.insert(id, resize_fd);
 
-		let sock = match UnixStream::connect(&socket_path).await {
+		let sock = match self.dialer.connect_tunnel(&tunnel).await {
 			Ok(s) => s,
 			Err(e) => {
 				self.shells.lock().expect("not poisoned").remove(&id);

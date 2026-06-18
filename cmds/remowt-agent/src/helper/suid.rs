@@ -1,14 +1,14 @@
 use std::process::Stdio;
 
-use anyhow::{anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use nix::unistd::User;
 use remowt_polkit_shared::Identity;
 use remowt_ui_prompt::Prompter;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 
-use super::protocol::run_conversation;
 use super::Helper;
+use super::protocol::run_conversation;
 
 #[derive(Clone)]
 pub struct SuidHelper;
@@ -18,7 +18,7 @@ impl Helper for SuidHelper {
 		cookie: &str,
 		prompt: P,
 		identity: Identity,
-	) -> anyhow::Result<()> {
+	) -> Result<()> {
 		let Some(uid) = identity.uid() else {
 			bail!("can't process identity");
 		};
@@ -35,7 +35,7 @@ impl Helper for SuidHelper {
 		let mut stdin = child.stdin.take().expect("piped");
 		let stdout = child.stdout.take().expect("piped");
 
-		assert!(!cookie.contains('\n'));
+		ensure!(!cookie.contains('\n'), "invalid cookie format");
 		stdin.write_all(cookie.as_bytes()).await?;
 		stdin.write_all(b"\n").await?;
 

@@ -30,6 +30,26 @@ impl EditorService {
 			.map_err(|e| fdo::Error::Failed(format!("editor failed: {e}")))?;
 		Ok(())
 	}
+
+	async fn forward_tcp(&self, addr: String) -> fdo::Result<u16> {
+		let local = self
+			.editor
+			.expose_tcp(addr)
+			.await
+			.map_err(|e| fdo::Error::Failed(format!("requesting tcp forward on the User: {e}")))?
+			.map_err(|e| fdo::Error::Failed(format!("tcp forward failed: {e}")))?;
+		Ok(local)
+	}
+
+	async fn forward_udp(&self, addr: String) -> fdo::Result<u16> {
+		let local = self
+			.editor
+			.expose_udp(addr)
+			.await
+			.map_err(|e| fdo::Error::Failed(format!("requesting udp forward on the User: {e}")))?
+			.map_err(|e| fdo::Error::Failed(format!("udp forward failed: {e}")))?;
+		Ok(local)
+	}
 }
 
 pub async fn serve(
@@ -46,6 +66,26 @@ pub async fn serve(
 #[proxy(interface = "lach.RemowtEditor")]
 trait RemowtEditor {
 	async fn edit(&self, socket_path: &str) -> fdo::Result<()>;
+	async fn forward_tcp(&self, addr: &str) -> fdo::Result<u16>;
+	async fn forward_udp(&self, addr: &str) -> fdo::Result<u16>;
+}
+
+pub async fn forward(udp: bool, addr: String) -> anyhow::Result<()> {
+	let conn = Connection::session()
+		.await
+		.context("connecting to the session bus (DBUS_SESSION_BUS_ADDRESS)")?;
+	let proxy = RemowtEditorProxy::builder(&conn)
+		.destination(BUS_NAME)?
+		.path(SERVICE_PATH)?
+		.build()
+		.await?;
+	let local = if udp {
+		proxy.forward_udp(&addr).await?
+	} else {
+		proxy.forward_tcp(&addr).await?
+	};
+	println!("{local}");
+	Ok(())
 }
 
 pub async fn edit(path: String) -> anyhow::Result<()> {
@@ -107,7 +147,6 @@ pub async fn edit(path: String) -> anyhow::Result<()> {
 	Ok(())
 }
 
-/// Poll for `path` to appear (nvim creating its listen socket), up to ~10s.
 async fn wait_for_socket(path: &Path) -> anyhow::Result<()> {
 	for _ in 0..200 {
 		if tokio::fs::try_exists(path).await.unwrap_or(false) {

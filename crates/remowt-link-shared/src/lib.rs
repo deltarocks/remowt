@@ -2,10 +2,12 @@ use bifrostlink::error::{ErrorT, ListenerForYourRequestHasBeenDeadError, Respons
 use bifrostlink::notification;
 use bifrostlink::packet::OpaquePacketWrapper;
 use bifrostlink::AddressT;
+use bytes::Bytes;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub mod editor;
+pub mod iroh_tunnel;
 pub mod port;
 
 #[derive(Clone, Serialize, Hash, Eq, Debug, PartialEq, Deserialize)]
@@ -67,7 +69,7 @@ impl bifrostlink::Config for BifConfig {
 	type EncodedData = Vec<u8>;
 
 	fn decode_headers(
-		data_with_headers: bytes::Bytes,
+		data_with_headers: Bytes,
 	) -> Result<(OpaquePacketWrapper<Self::Address>, Self::EncodedData), Self::Error> {
 		let (header, data): (OpaquePacketWrapper<Self::Address>, Vec<u8>) =
 			serde_json::from_slice(&data_with_headers)?;
@@ -79,10 +81,7 @@ impl bifrostlink::Config for BifConfig {
 		Ok(v)
 	}
 
-	fn encode_data<T: Serialize>(
-		headers: OpaquePacketWrapper<Self::Address>,
-		data: T,
-	) -> bytes::Bytes {
+	fn encode_data<T: Serialize>(headers: OpaquePacketWrapper<Self::Address>, data: T) -> Bytes {
 		let data = serde_json::to_vec(&data).expect("serialization shouldn't fail");
 		let o = serde_json::to_vec(&(headers, data)).expect("serialization shouldn't fail");
 		o.into()

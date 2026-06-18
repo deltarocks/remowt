@@ -21,3 +21,5 @@ tokio = { workspace = true, features = [
 tracing.workspace = true
 nix = { workspace = true, features = ["process", "signal", "term"] }
 zbus.workspace = true
+remowt-link-shared.workspace = true
+iroh.workspace = true

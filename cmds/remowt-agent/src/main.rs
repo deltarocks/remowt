@@ -13,8 +13,10 @@ use bifrostlink_ports::stdio::from_stdio;
 use bifrostlink_ports::unix_socket::from_socket;
 use clap::Parser;
 use remowt_endpoints::{
-	fs::Fs, nix_daemon::NixDaemon, pty::Pty, subprocess::Subprocess, systemd::Systemd,
+	forward::Forward, fs::Fs, iroh_tunnel::IrohTunnel, nix_daemon::NixDaemon, pty::Pty,
+	subprocess::Subprocess, systemd::Systemd,
 };
+use remowt_link_shared::iroh_tunnel::TunnelDialer;
 use remowt_link_shared::{editor::EditorEndpointsClient, Address, BifConfig};
 use remowt_polkit_shared::{emphasize, BackendRequest, Identity, PidDisplay};
 use remowt_ui_prompt::bifrost::PromptEndpointsClient;
@@ -217,6 +219,13 @@ enum Opts {
 		/// Argument to nvim
 		path: String,
 	},
+	/// Expose a remote TCP/UDP address on the local (User) machine, printing the local port.
+	Forward {
+		/// Protocol: `tcp` (ssh or iroh) or `udp` (iroh-only).
+		proto: ForwardProto,
+		/// Remote socket address to expose locally, e.g. `127.0.0.1:8080`.
+		addr: String,
+	},
 	RealAgent {
 		#[arg(long)]
 		path: Option<PathBuf>,
@@ -227,6 +236,12 @@ enum Opts {
 		local: bool,
 	},
 	LocalAgent,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ForwardProto {
+	Tcp,
+	Udp,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -245,6 +260,9 @@ fn main() -> anyhow::Result<()> {
 		} => runtime.block_on(askpass::ask(&prompt, description)),
 		Opts::LocalAgent => runtime.block_on(main_real()),
 		Opts::Editor { path } => runtime.block_on(editor::edit(path)),
+		Opts::Forward { proto, addr } => {
+			runtime.block_on(editor::forward(matches!(proto, ForwardProto::Udp), addr))
+		}
 		Opts::RealAgent {
 			path,
 			privileged,
@@ -277,11 +295,14 @@ async fn main_real_agent(
 	};
 	let mut rpc = Rpc::<BifConfig>::new(address);
 
+	let dialer = Arc::new(TunnelDialer::new());
 	Fs::new().register_endpoints(&mut rpc);
 	Systemd.register_endpoints(&mut rpc);
-	Pty::new().register_endpoints(&mut rpc);
-	Subprocess::new().register_endpoints(&mut rpc);
-	NixDaemon.register_endpoints(&mut rpc);
+	Pty::new(dialer.clone()).register_endpoints(&mut rpc);
+	Subprocess::new(dialer.clone()).register_endpoints(&mut rpc);
+	NixDaemon::new(dialer.clone()).register_endpoints(&mut rpc);
+	IrohTunnel::new(dialer.clone()).register_endpoints(&mut rpc);
+	Forward::new(dialer.clone()).register_endpoints(&mut rpc);
 
 	remowt_plugin::host::serve(&mut rpc);
 
@@ -296,6 +317,7 @@ async fn main_real_agent(
 	let exe = std::env::current_exe()?;
 	let askpass_helper = helpers.path().join("remowt-askpass");
 	let editor_helper = helpers.path().join("remowt-editor");
+	let forward_helper = helpers.path().join("remowt-forward");
 	{
 		let script = format!(
 			"#!/bin/sh\nexec {} ask-pass \"password\" \"$1\"\n",
@@ -311,6 +333,14 @@ async fn main_real_agent(
 		);
 		fs::write(&editor_helper, script).await?;
 		fs::set_permissions(&editor_helper, Permissions::from_mode(0o755)).await?;
+	}
+	{
+		let script = format!(
+			"#!/bin/sh\nexec {} forward \"$@\"\n",
+			sh_quote(&exe.to_string_lossy())
+		);
+		fs::write(&forward_helper, script).await?;
+		fs::set_permissions(&forward_helper, Permissions::from_mode(0o755)).await?;
 	}
 
 	// Safety: Hoping tokio own threads won't read any of those...

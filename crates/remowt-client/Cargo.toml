@@ -29,3 +29,4 @@ uuid = { workspace = true, features = ["v4"] }
 remowt-endpoints.workspace = true
 tokio-util = { workspace = true, features = ["codec"] }
 futures.workspace = true
+iroh.workspace = true

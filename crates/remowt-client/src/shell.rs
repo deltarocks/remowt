@@ -44,14 +44,14 @@ impl Remowt {
 		rows: u16,
 		escalate: bool,
 	) -> Result<RemowtShell> {
-		let (forwarded, path) = self.bind_runtime_unix("shell").await?;
+		let (forwarded, tunnel) = self.bind_fast_tunnel("shell", escalate).await?;
 		let client: PtyClient<BifConfig> = if escalate {
 			self.run0_endpoints().await?
 		} else {
 			self.endpoints()
 		};
 		let id = client
-			.open_shell(path, term.to_owned(), cols, rows)
+			.open_shell(tunnel, term.to_owned(), cols, rows)
 			.await?
 			.map_err(|e| anyhow!("agent failed to open shell: {e}"))?;
 		let stream = forwarded.accept().await?;

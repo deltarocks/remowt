@@ -4,6 +4,7 @@ use anyhow::{anyhow, bail, Result};
 use camino::Utf8PathBuf;
 use futures::StreamExt as _;
 use remowt_endpoints::subprocess::{ProcId, SpawnSpec, StderrSpec, StdioSpec, SubprocessClient};
+use remowt_link_shared::iroh_tunnel::TunnelAddr;
 use remowt_link_shared::BifConfig;
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncWriteExt as _;
@@ -117,31 +118,31 @@ impl Remowt {
 		}
 
 		let stdin_bound = if needs_socket(stdin) {
-			Some(self.bind_runtime_unix("proc-stdin").await?)
+			Some(self.bind_fast_tunnel("proc-stdin", escalated).await?)
 		} else {
 			None
 		};
 		let stdout_bound = if needs_socket(stdout) {
-			Some(self.bind_runtime_unix("proc-stdout").await?)
+			Some(self.bind_fast_tunnel("proc-stdout", escalated).await?)
 		} else {
 			None
 		};
 		let stderr_bound = if stderr_needs_socket(stderr) {
-			Some(self.bind_runtime_unix("proc-stderr").await?)
+			Some(self.bind_fast_tunnel("proc-stderr", escalated).await?)
 		} else {
 			None
 		};
 
 		let stdin_spec = match &stdin_bound {
-			Some((_, p)) => StdioSpec::Socket(p.clone()),
+			Some((_, t)) => StdioSpec::Tunnel(t.clone()),
 			None => StdioSpec::Null,
 		};
 		let stdout_spec = match &stdout_bound {
-			Some((_, p)) => StdioSpec::Socket(p.clone()),
+			Some((_, t)) => StdioSpec::Tunnel(t.clone()),
 			None => StdioSpec::Null,
 		};
 		let stderr_spec = match (&stderr, &stderr_bound) {
-			(StderrMode::Pipe | StderrMode::Inherit, Some((_, p))) => StderrSpec::Socket(p.clone()),
+			(StderrMode::Pipe | StderrMode::Inherit, Some((_, t))) => StderrSpec::Tunnel(t.clone()),
 			(StderrMode::MergeWithStdout, _) => StderrSpec::MergeWithStdout,
 			_ => StderrSpec::Null,
 		};
@@ -199,7 +200,7 @@ impl Remowt {
 	}
 }
 
-async fn accept(b: Option<(RemowtListener, Utf8PathBuf)>) -> Result<Option<RemowtStream>> {
+async fn accept(b: Option<(RemowtListener, TunnelAddr)>) -> Result<Option<RemowtStream>> {
 	match b {
 		Some((l, _)) => Ok(Some(l.accept().await?)),
 		None => Ok(None),

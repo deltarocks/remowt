@@ -76,7 +76,13 @@ async fn main() -> anyhow::Result<()> {
 		},
 	);
 	if let Some(sess) = conn.ssh() {
-		serve_editor(&mut rpc, SshEditor { sess });
+		serve_editor(
+			&mut rpc,
+			SshEditor {
+				sess,
+				conn: conn.clone(),
+			},
+		);
 	}
 
 	debug!("entering shell");
