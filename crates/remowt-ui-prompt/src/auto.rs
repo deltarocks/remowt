@@ -24,7 +24,7 @@ impl AutoPrompter {
 		};
 		Self {
 			remote,
-			fallback: RofiPrompter,
+			fallback: RofiPrompter::default(),
 		}
 	}
 
