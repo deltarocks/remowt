@@ -49,6 +49,8 @@ fn sh_quote(s: impl AsRef<str>) -> String {
 
 const ESCALATORS: [(&str, &[&str]); 2] = [("run0", &["--background=", "--pipe"]), ("sudo", &[])];
 
+const IROH_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 pub struct AgentBundle {
 	dir: PathBuf,
 	hashes: HashMap<String, String>,
@@ -567,8 +569,10 @@ impl Remowt {
 				.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 			let (tx, rx) = oneshot::channel();
 			self.0.iroh.subs.lock().expect("lock").insert(token, tx);
+			debug!(hint, token, "fast tunnel over iroh");
 			return Ok((RemowtListener::Iroh(rx), TunnelAddr::Iroh { token }));
 		}
+		debug!(hint, escalated, "fast tunnel over ssh forwarding");
 		let (listener, path) = self.bind_runtime_unix(hint).await?;
 		Ok((listener, TunnelAddr::Unix(path)))
 	}
@@ -581,8 +585,12 @@ impl Remowt {
 		if !matches!(self.0.transport, Transport::Ssh { .. }) {
 			return;
 		}
-		if let Err(e) = self.try_setup_iroh().await {
-			warn!("iroh fast tunnel unavailable, using ssh: {e}");
+		match tokio::time::timeout(IROH_SETUP_TIMEOUT, self.try_setup_iroh()).await {
+			Ok(Ok(())) => {}
+			Ok(Err(e)) => warn!("iroh fast tunnel unavailable, using ssh: {e}"),
+			Err(_) => warn!(
+				"iroh fast tunnel setup timed out after {IROH_SETUP_TIMEOUT:?}, using ssh"
+			),
 		}
 	}
 
@@ -599,8 +607,10 @@ impl Remowt {
 		let (accepted, agent_id) = tokio::join!(listener.accept(), client.setup(client_id, sock));
 		let stream = accepted?;
 		let agent_id = agent_id?.map_err(|e| anyhow!("agent iroh setup failed: {e}"))?;
+		debug!(%agent_id, "iroh transport pipe connected");
 
 		let ep = build_endpoint(secret, stream, agent_id, false).await?;
+		debug!(id = %ep.id(), "iroh endpoint bound, connecting to agent");
 		let addr = iroh::EndpointAddr::from_parts(
 			agent_id,
 			[iroh::TransportAddr::Custom(ssh_custom_addr(agent_id))],

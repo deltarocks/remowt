@@ -10,7 +10,8 @@ use bytes::{Bytes, BytesMut};
 use camino::Utf8PathBuf;
 use futures::{SinkExt as _, Stream};
 use iroh::endpoint::transports::{
-	CustomEndpoint, CustomSender, CustomTransport, RecvInfo, Transmit,
+	CustomEndpoint, CustomSender, CustomTransport, PathSelection, PathSelectionContext,
+	PathSelector, RecvInfo, Transmit,
 };
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointId, SecretKey};
@@ -37,6 +38,63 @@ pub fn ssh_custom_addr(id: EndpointId) -> CustomAddr {
 	CustomAddr::from((REMOWT_SSH_TRANSPORT_ID, &id.as_bytes()[..]))
 }
 
+const RTT_SWITCHING_MIN: Duration = Duration::from_millis(5);
+
+fn rtt_switch_threshold(current: Duration) -> Duration {
+	RTT_SWITCHING_MIN.max(current / 7)
+}
+
+#[derive(Debug)]
+struct FastestPathSelector;
+
+impl PathSelector for FastestPathSelector {
+	fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
+		let current = ctx.current();
+		let mut best = None;
+		let mut current_rtt: Option<Duration> = None;
+		for psd in ctx.paths() {
+			let Some(stats) = psd.stats() else {
+				continue;
+			};
+			if stats.udp_rx.datagrams == 0 {
+				continue;
+			}
+			let rtt = stats.rtt;
+			if Some(psd.network_path()) == current && current_rtt.is_none_or(|c| rtt < c) {
+				current_rtt = Some(rtt);
+			}
+			if best
+				.as_ref()
+				.is_none_or(|&(_, best_rtt)| rtt < best_rtt)
+			{
+				best = Some((psd, rtt));
+			}
+		}
+
+		let mut selection = PathSelection::none();
+		let Some((best_psd, best_rtt)) = best else {
+			return selection;
+		};
+		match current_rtt {
+			None => {
+				debug!(path = %best_psd.network_path(), rtt = ?best_rtt, "iroh path selected");
+				selection.set(&best_psd)
+			}
+			Some(current_rtt) if best_rtt + rtt_switch_threshold(current_rtt) <= current_rtt => {
+				debug!(
+					path = %best_psd.network_path(),
+					rtt = ?best_rtt,
+					previous_rtt = ?current_rtt,
+					"iroh path switched"
+				);
+				selection.set(&best_psd)
+			}
+			Some(_) => {}
+		}
+		selection
+	}
+}
+
 pub async fn build_endpoint<S>(
 	secret: SecretKey,
 	stream: S,
@@ -50,6 +108,7 @@ where
 	let transport = Arc::new(SshTransport::new(stream, local, remote));
 	let mut builder = Endpoint::builder(presets::N0)
 		.secret_key(secret)
+		.path_selector(Arc::new(FastestPathSelector))
 		.add_custom_transport(transport);
 	if accept {
 		builder = builder.alpns(vec![REMOWT_ALPN.to_vec()]);
@@ -350,8 +409,12 @@ impl TunnelDialer {
 
 	pub async fn connect_tunnel(&self, addr: &TunnelAddr) -> io::Result<TunnelStream> {
 		match addr {
-			TunnelAddr::Unix(path) => Ok(TunnelStream::Unix(UnixStream::connect(path).await?)),
+			TunnelAddr::Unix(path) => {
+				debug!(%path, "tunnel over forwarded unix socket");
+				Ok(TunnelStream::Unix(UnixStream::connect(path).await?))
+			}
 			TunnelAddr::Iroh { token } => {
+				debug!(token, "tunnel over iroh");
 				let mut rx = self.conn.subscribe();
 				let conn =
 					tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|c| c.is_some()))
