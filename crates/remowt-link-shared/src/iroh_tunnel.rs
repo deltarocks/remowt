@@ -8,7 +8,7 @@ use std::{fmt, io};
 use anyhow::Result;
 use bytes::{Bytes, BytesMut};
 use camino::Utf8PathBuf;
-use futures::{SinkExt as _, Stream};
+use futures::{SinkExt as _, StreamExt as _};
 use iroh::endpoint::transports::{
 	CustomEndpoint, CustomSender, CustomTransport, PathSelection, PathSelectionContext,
 	PathSelector, RecvInfo, Transmit,
@@ -17,7 +17,7 @@ use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_base::CustomAddr;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
@@ -95,41 +95,39 @@ impl PathSelector for FastestPathSelector {
 	}
 }
 
-pub async fn build_endpoint<S>(
+pub async fn build_endpoint(
 	secret: SecretKey,
-	stream: S,
+	stream: impl TunnelPipe,
 	remote: EndpointId,
 	accept: bool,
-) -> Result<Endpoint>
-where
-	S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
-{
+) -> Result<(Endpoint, Arc<SshTransport>)> {
 	let local = secret.public();
 	let transport = Arc::new(SshTransport::new(stream, local, remote));
 	let mut builder = Endpoint::builder(presets::N0)
 		.secret_key(secret)
 		.path_selector(Arc::new(FastestPathSelector))
-		.add_custom_transport(transport);
+		.add_custom_transport(transport.clone());
 	if accept {
 		builder = builder.alpns(vec![REMOWT_ALPN.to_vec()]);
 	}
-	Ok(builder.bind().await?)
+	Ok((builder.bind().await?, transport))
 }
 
-struct SshTransport {
+pub trait TunnelPipe: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> TunnelPipe for T {}
+
+pub struct SshTransport {
 	local: CustomAddr,
 	remote: CustomAddr,
 	addrs: n0_watcher::Watchable<Vec<CustomAddr>>,
 	endpoint: Mutex<Option<SshEndpointParts>>,
 	sender: Arc<SshSender>,
+	swap: mpsc::UnboundedSender<Box<dyn TunnelPipe>>,
 }
 
 struct SshEndpointParts {
-	reader: Pin<Box<dyn FramedDatagrams>>,
+	incoming: mpsc::UnboundedReceiver<BytesMut>,
 }
-
-trait FramedDatagrams: Stream<Item = io::Result<BytesMut>> + Send + Sync {}
-impl<T: Stream<Item = io::Result<BytesMut>> + Send + Sync> FramedDatagrams for T {}
 
 impl fmt::Debug for SshTransport {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -138,36 +136,98 @@ impl fmt::Debug for SshTransport {
 }
 
 impl SshTransport {
-	fn new<S>(stream: S, local: EndpointId, remote: EndpointId) -> Self
-	where
-		S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
-	{
-		let (read, write): (ReadHalf<S>, WriteHalf<S>) = tokio::io::split(stream);
-		let reader = FramedRead::new(read, LengthDelimitedCodec::new());
-
-		let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
-		tokio::spawn(writer_task(rx, write));
+	fn new(stream: impl TunnelPipe, local: EndpointId, remote: EndpointId) -> Self {
+		let (out_tx, out_rx) = mpsc::unbounded_channel::<Bytes>();
+		let (in_tx, in_rx) = mpsc::unbounded_channel::<BytesMut>();
+		let (swap_tx, swap_rx) = mpsc::unbounded_channel::<Box<dyn TunnelPipe>>();
+		let _ = swap_tx.send(Box::new(stream));
+		tokio::spawn(io_task(swap_rx, out_rx, in_tx));
 
 		let local = ssh_custom_addr(local);
 		Self {
 			addrs: n0_watcher::Watchable::new(vec![local.clone()]),
 			local,
 			remote: ssh_custom_addr(remote),
-			endpoint: Mutex::new(Some(SshEndpointParts {
-				reader: Box::pin(reader),
-			})),
-			sender: Arc::new(SshSender { tx }),
+			endpoint: Mutex::new(Some(SshEndpointParts { incoming: in_rx })),
+			sender: Arc::new(SshSender { tx: out_tx }),
+			swap: swap_tx,
+		}
+	}
+
+	pub fn swap_stream(&self, stream: impl TunnelPipe) {
+		if self.swap.send(Box::new(stream)).is_err() {
+			warn!("ssh transport io task gone, cannot swap stream");
 		}
 	}
 }
 
-async fn writer_task<W: AsyncWrite + Unpin>(mut rx: mpsc::UnboundedReceiver<Bytes>, write: W) {
-	let mut framed = FramedWrite::new(write, LengthDelimitedCodec::new());
-	while let Some(datagram) = rx.recv().await {
-		if let Err(e) = framed.send(datagram).await {
-			debug!("ssh transport writer ended: {e}");
-			break;
+async fn io_task(
+	mut swap: mpsc::UnboundedReceiver<Box<dyn TunnelPipe>>,
+	mut out: mpsc::UnboundedReceiver<Bytes>,
+	in_tx: mpsc::UnboundedSender<BytesMut>,
+) {
+	let mut swap_open = true;
+	let mut next = swap.recv().await;
+	while let Some(stream) = next {
+		next = pump_stream(stream, &mut swap, &mut swap_open, &mut out, &in_tx).await;
+	}
+	debug!("ssh transport io task ended");
+}
+
+async fn pump_stream(
+	stream: Box<dyn TunnelPipe>,
+	swap: &mut mpsc::UnboundedReceiver<Box<dyn TunnelPipe>>,
+	swap_open: &mut bool,
+	out: &mut mpsc::UnboundedReceiver<Bytes>,
+	in_tx: &mpsc::UnboundedSender<BytesMut>,
+) -> Option<Box<dyn TunnelPipe>> {
+	let (read, write) = tokio::io::split(stream);
+	let mut reader = FramedRead::new(read, LengthDelimitedCodec::new());
+	let mut writer = FramedWrite::new(write, LengthDelimitedCodec::new());
+	loop {
+		tokio::select! {
+			replacement = swap.recv(), if *swap_open => {
+				match replacement {
+					Some(replacement) => {
+						debug!("ssh transport stream swapped");
+						return Some(replacement);
+					}
+					None => *swap_open = false,
+				}
+			}
+			datagram = out.recv() => {
+				let Some(datagram) = datagram else {
+					return None;
+				};
+				if let Err(e) = writer.send(datagram).await {
+					debug!("ssh transport write ended: {e}");
+					break;
+				}
+			}
+			frame = reader.next() => {
+				match frame {
+					Some(Ok(frame)) => {
+						if in_tx.send(frame).is_err() {
+							return None;
+						}
+					}
+					Some(Err(e)) => {
+						debug!("ssh transport read ended: {e}");
+						break;
+					}
+					None => {
+						debug!("ssh transport stream closed");
+						break;
+					}
+				}
+			}
 		}
+	}
+	if *swap_open {
+		debug!("ssh transport stream broken, waiting for replacement");
+		swap.recv().await
+	} else {
+		None
 	}
 }
 
@@ -184,7 +244,7 @@ impl CustomTransport for SshTransport {
 			remote: self.remote.clone(),
 			addrs: self.addrs.clone(),
 			sender: self.sender.clone(),
-			reader: parts.reader,
+			incoming: parts.incoming,
 		}))
 	}
 }
@@ -194,7 +254,7 @@ struct SshEndpoint {
 	remote: CustomAddr,
 	addrs: n0_watcher::Watchable<Vec<CustomAddr>>,
 	sender: Arc<SshSender>,
-	reader: Pin<Box<dyn FramedDatagrams>>,
+	incoming: mpsc::UnboundedReceiver<BytesMut>,
 }
 
 impl fmt::Debug for SshEndpoint {
@@ -226,8 +286,8 @@ impl CustomEndpoint for SshEndpoint {
 		}
 		let mut count = 0;
 		while count < bufs.len() {
-			match self.reader.as_mut().poll_next(cx) {
-				Poll::Ready(Some(Ok(frame))) => {
+			match self.incoming.poll_recv(cx) {
+				Poll::Ready(Some(frame)) => {
 					let buf = &mut bufs[count];
 					if buf.len() < frame.len() {
 						warn!("ssh transport datagram {} > buf {}", frame.len(), buf.len());
@@ -242,12 +302,6 @@ impl CustomEndpoint for SshEndpoint {
 					recv_infos[count] =
 						RecvInfo::new(self.remote.clone(), Some(self.local.clone()));
 					count += 1;
-				}
-				Poll::Ready(Some(Err(e))) => {
-					if count > 0 {
-						break;
-					}
-					return Poll::Ready(Err(e));
 				}
 				Poll::Ready(None) => {
 					if count > 0 {
@@ -497,21 +551,23 @@ mod tests {
 	use iroh::endpoint::presets;
 	use iroh::{EndpointAddr, RelayMode, TransportAddr};
 
-	async fn endpoint<S>(secret: SecretKey, stream: S, remote: EndpointId, accept: bool) -> Endpoint
-	where
-		S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
-	{
+	async fn endpoint(
+		secret: SecretKey,
+		stream: impl TunnelPipe,
+		remote: EndpointId,
+		accept: bool,
+	) -> (Endpoint, Arc<SshTransport>) {
 		let local = secret.public();
 		let transport = Arc::new(SshTransport::new(stream, local, remote));
 		let mut builder = Endpoint::builder(presets::N0)
 			.secret_key(secret)
 			.relay_mode(RelayMode::Disabled)
 			.clear_ip_transports()
-			.add_custom_transport(transport);
+			.add_custom_transport(transport.clone());
 		if accept {
 			builder = builder.alpns(vec![REMOWT_ALPN.to_vec()]);
 		}
-		builder.bind().await.expect("bind")
+		(builder.bind().await.expect("bind"), transport)
 	}
 
 	#[tokio::test]
@@ -522,8 +578,8 @@ mod tests {
 		let client_id = client_secret.public();
 		let agent_id = agent_secret.public();
 
-		let client = endpoint(client_secret, client_pipe, agent_id, false).await;
-		let agent = endpoint(agent_secret, agent_pipe, client_id, true).await;
+		let (client, _) = endpoint(client_secret, client_pipe, agent_id, false).await;
+		let (agent, _) = endpoint(agent_secret, agent_pipe, client_id, true).await;
 
 		let server = tokio::spawn(async move {
 			let incoming = agent.accept().await.expect("incoming");
@@ -557,6 +613,64 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn echo_survives_stream_swap() {
+		let (client_pipe, agent_pipe) = tokio::io::duplex(256 * 1024);
+		let client_secret = SecretKey::generate();
+		let agent_secret = SecretKey::generate();
+		let client_id = client_secret.public();
+		let agent_id = agent_secret.public();
+
+		let (client, client_transport) = endpoint(client_secret, client_pipe, agent_id, false).await;
+		let (agent, agent_transport) = endpoint(agent_secret, agent_pipe, client_id, true).await;
+
+		let server = tokio::spawn(async move {
+			let incoming = agent.accept().await.expect("incoming");
+			let conn = incoming
+				.accept()
+				.expect("accept")
+				.await
+				.expect("connecting");
+			for _ in 0..2 {
+				let (mut send, mut recv) = conn.accept_bi().await.expect("accept_bi");
+				let mut buf = [0u8; 5];
+				recv.read_exact(&mut buf).await.expect("read");
+				send.write_all(&buf).await.expect("write");
+				send.finish().expect("finish");
+			}
+			conn.closed().await;
+		});
+
+		let addr =
+			EndpointAddr::from_parts(agent_id, [TransportAddr::Custom(ssh_custom_addr(agent_id))]);
+		let conn = client.connect(addr, REMOWT_ALPN).await.expect("connect");
+
+		let echo = async |payload: &[u8; 5]| {
+			let (mut send, mut recv) = conn.open_bi().await.expect("open_bi");
+			send.write_all(payload).await.expect("write");
+			send.finish().expect("finish");
+			let mut buf = [0u8; 5];
+			recv.read_exact(&mut buf).await.expect("read");
+			buf
+		};
+
+		assert_eq!(&echo(b"hello").await, b"hello");
+
+		let (new_client_pipe, new_agent_pipe) = tokio::io::duplex(256 * 1024);
+		client_transport.swap_stream(new_client_pipe);
+		agent_transport.swap_stream(new_agent_pipe);
+
+		assert_eq!(
+			&tokio::time::timeout(Duration::from_secs(10), echo(b"world"))
+				.await
+				.expect("echo after swap timed out"),
+			b"world"
+		);
+
+		conn.close(0u32.into(), b"done");
+		let _ = server.await;
+	}
+
+	#[tokio::test]
 	async fn dgram_round_trip() {
 		let (client_pipe, agent_pipe) = tokio::io::duplex(256 * 1024);
 		let client_secret = SecretKey::generate();
@@ -564,8 +678,8 @@ mod tests {
 		let client_id = client_secret.public();
 		let agent_id = agent_secret.public();
 
-		let client = endpoint(client_secret, client_pipe, agent_id, false).await;
-		let agent = endpoint(agent_secret, agent_pipe, client_id, true).await;
+		let (client, _) = endpoint(client_secret, client_pipe, agent_id, false).await;
+		let (agent, _) = endpoint(agent_secret, agent_pipe, client_id, true).await;
 
 		let server = tokio::spawn(async move {
 			let incoming = agent.accept().await.expect("incoming");

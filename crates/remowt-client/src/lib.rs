@@ -2,15 +2,16 @@ use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use bifrostlink::declarative::RemoteEndpoints;
 use bifrostlink::{Remote, Rpc, Rtt};
 use camino::{Utf8Path, Utf8PathBuf};
-use remowt_link_shared::iroh_tunnel::{DatagramRouter, IrohBiStream, TunnelAddr};
+use remowt_link_shared::iroh_tunnel::{DatagramRouter, IrohBiStream, SshTransport, TunnelAddr};
 use remowt_link_shared::plugin::PluginEndpointsClient;
-use remowt_link_shared::port::child_port;
+use remowt_link_shared::port::{child_port, watched_port};
 use remowt_link_shared::{Address, BifConfig};
 use russh::Channel;
 use russh::client::{Config, Handle, Handler, Msg, Session, connect};
@@ -49,7 +50,9 @@ fn sh_quote(s: impl AsRef<str>) -> String {
 
 const ESCALATORS: [(&str, &[&str]); 2] = [("run0", &["--background=", "--pipe"]), ("sudo", &[])];
 
-const IROH_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const IROH_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+const AGENT_SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 pub struct AgentBundle {
 	dir: PathBuf,
@@ -233,9 +236,109 @@ impl Handler for SshHandler {
 	}
 }
 
+#[derive(Clone)]
+struct SshSession(Arc<RwLock<Arc<Handle<SshHandler>>>>);
+
+impl SshSession {
+	fn new(handle: Arc<Handle<SshHandler>>) -> Self {
+		Self(Arc::new(RwLock::new(handle)))
+	}
+	fn get(&self) -> Arc<Handle<SshHandler>> {
+		self.0.read().expect("lock").clone()
+	}
+	fn set(&self, handle: Arc<Handle<SshHandler>>) {
+		*self.0.write().expect("lock") = handle;
+	}
+}
+
+struct SshTarget {
+	hostname: String,
+	port: u16,
+	user: String,
+}
+
+struct ReconnectCtx {
+	target: SshTarget,
+	sock: Utf8PathBuf,
+}
+
+async fn dial_ssh(target: &SshTarget, subs: Subs) -> Result<Handle<SshHandler>> {
+	let config = Config {
+		nodelay: true,
+		..Config::default()
+	};
+	let mut sess = connect(
+		Arc::new(config),
+		(target.hostname.clone(), target.port),
+		SshHandler {
+			host: target.hostname.clone(),
+			port: target.port,
+			subs,
+		},
+	)
+	.await?;
+
+	let mut agent = AgentClient::connect_env().await?;
+	let rsa_hash = sess.best_supported_rsa_hash().await?.flatten();
+	let mut authenticated = false;
+	for ident in agent.request_identities().await? {
+		let AgentIdentity::PublicKey { key, .. } = ident else {
+			continue;
+		};
+		if sess
+			.authenticate_publickey_with(target.user.clone(), key, rsa_hash, &mut agent)
+			.await?
+			.success()
+		{
+			authenticated = true;
+			break;
+		}
+	}
+	ensure!(authenticated, "ssh authentication failed");
+	Ok(sess)
+}
+
+async fn spawn_listen_agent(
+	sess: &Handle<SshHandler>,
+	agent_path: &Utf8Path,
+	sock: &Utf8Path,
+) -> Result<()> {
+	let ch = sess.channel_open_session().await?;
+	ch.exec(
+		true,
+		format!(
+			"setsid {} real-agent --listen {}",
+			sh_quote(agent_path),
+			sh_quote(sock)
+		),
+	)
+	.await?;
+	let child = SshExecChild::from_exec(ch);
+	drop(child.stdin);
+	drain_to_tracing(child.stderr, "agent".to_owned(), true);
+	drain_to_tracing(child.stdout, "agent".to_owned(), false);
+	Ok(())
+}
+
+async fn connect_agent_socket(
+	sess: &Handle<SshHandler>,
+	sock: &Utf8Path,
+) -> Result<Channel<Msg>> {
+	let deadline = tokio::time::Instant::now() + AGENT_SOCKET_CONNECT_TIMEOUT;
+	loop {
+		match sess.channel_open_direct_streamlocal(sock.as_str()).await {
+			Ok(ch) => return Ok(ch),
+			Err(e) if tokio::time::Instant::now() >= deadline => {
+				return Err(anyhow!(e).context("connecting to agent socket"));
+			}
+			Err(_) => tokio::time::sleep(Duration::from_millis(150)).await,
+		}
+	}
+}
+
 enum Transport {
 	Ssh {
-		sess: Arc<Handle<SshHandler>>,
+		sess: SshSession,
 		subs: Subs,
 		runtime_dir: Utf8PathBuf,
 		agent_path: Utf8PathBuf,
@@ -255,6 +358,7 @@ struct RemowtInner {
 	_runtime_tmp: Option<TempDir>,
 	user: String,
 	iroh: IrohState,
+	reconnect: Option<ReconnectCtx>,
 }
 
 #[derive(Default)]
@@ -265,6 +369,7 @@ struct IrohState {
 	subs: Arc<Mutex<HashMap<u64, oneshot::Sender<RemowtStream>>>>,
 	next_token: AtomicU64,
 	router: Mutex<Option<Arc<DatagramRouter>>>,
+	transport: Mutex<Option<Arc<SshTransport>>>,
 }
 
 #[derive(Clone)]
@@ -287,42 +392,14 @@ impl Remowt {
 			.user
 			.clone()
 			.unwrap_or_else(|| env::var("USER").unwrap_or_else(|_| "root".to_owned()));
+		let target = SshTarget {
+			hostname,
+			port,
+			user,
+		};
 
 		let subs: Subs = Arc::new(Mutex::new(HashMap::new()));
-		let config = Config {
-			nodelay: true,
-			..Config::default()
-		};
-		let mut sess = connect(
-			Arc::new(config),
-			(hostname.clone(), port),
-			SshHandler {
-				host: hostname,
-				port,
-				subs: subs.clone(),
-			},
-		)
-		.await?;
-
-		let mut agent = AgentClient::connect_env().await?;
-		let rsa_hash = sess.best_supported_rsa_hash().await?.flatten();
-		let mut authenticated = false;
-		for ident in agent.request_identities().await? {
-			let AgentIdentity::PublicKey { key, .. } = ident else {
-				continue;
-			};
-			if sess
-				.authenticate_publickey_with(user.clone(), key, rsa_hash, &mut agent)
-				.await?
-				.success()
-			{
-				authenticated = true;
-				break;
-			}
-		}
-		ensure!(authenticated, "ssh authentication failed");
-
-		let sess = Arc::new(sess);
+		let sess = Arc::new(dial_ssh(&target, subs.clone()).await?);
 
 		debug!("deploying agent");
 		let agent_path = deploy_agent(&sess, bundle).await?;
@@ -332,23 +409,37 @@ impl Remowt {
 
 		let rpc = Rpc::<BifConfig>::new(Address::User);
 
-		let cmd_chan = sess.channel_open_session().await?;
-		debug!("starting agent");
-		cmd_chan
-			.exec(true, format!("{} real-agent", sh_quote(&agent_path)))
-			.await?;
+		let mut agent_closed = None;
+		let mut reconnect = None;
+		if env::var_os("REMOWT_RECONNECT").is_some() {
+			let sock = runtime_dir.join(format!("remowt-agent-{}.sock", Uuid::new_v4()));
+			debug!("starting listening agent");
+			spawn_listen_agent(&sess, &agent_path, &sock).await?;
+			let ch = connect_agent_socket(&sess, &sock).await?;
+			let (reader, writer) = tokio::io::split(ch.into_stream());
+			let (port, closed) = watched_port(reader, writer);
+			rpc.add_direct(Address::Agent, port, Rtt(0));
+			agent_closed = Some(closed);
+			reconnect = Some(ReconnectCtx { target, sock });
+		} else {
+			let cmd_chan = sess.channel_open_session().await?;
+			debug!("starting agent");
+			cmd_chan
+				.exec(true, format!("{} real-agent", sh_quote(&agent_path)))
+				.await?;
 
-		let child = SshExecChild::from_exec(cmd_chan);
-		drain_to_tracing(child.stderr, "agent".to_owned(), true);
-		rpc.add_direct(
-			Address::Agent,
-			child_port(child.stdout, child.stdin),
-			Rtt(0),
-		);
+			let child = SshExecChild::from_exec(cmd_chan);
+			drain_to_tracing(child.stderr, "agent".to_owned(), true);
+			rpc.add_direct(
+				Address::Agent,
+				child_port(child.stdout, child.stdin),
+				Rtt(0),
+			);
+		}
 
 		let remowt = Self(Arc::new(RemowtInner {
 			transport: Transport::Ssh {
-				sess,
+				sess: SshSession::new(sess),
 				subs,
 				runtime_dir,
 				agent_path,
@@ -359,8 +450,12 @@ impl Remowt {
 			_runtime_tmp: None,
 			user: remowt_user,
 			iroh: IrohState::default(),
+			reconnect,
 		}));
 		remowt.setup_iroh().await;
+		if let Some(closed) = agent_closed {
+			spawn_reconnect_supervisor(&remowt, closed);
+		}
 		Ok(remowt)
 	}
 
@@ -394,13 +489,14 @@ impl Remowt {
 			_runtime_tmp: runtime_tmp,
 			user,
 			iroh: IrohState::default(),
+			reconnect: None,
 		})))
 	}
 
 	/// Get the handle to the underlying russh session handle.
 	pub fn ssh(&self) -> Option<Arc<Handle<SshHandler>>> {
 		match &self.0.transport {
-			Transport::Ssh { sess, .. } => Some(sess.clone()),
+			Transport::Ssh { sess, .. } => Some(sess.get()),
 			Transport::Local { .. } => None,
 		}
 	}
@@ -542,7 +638,7 @@ impl Remowt {
 			Transport::Ssh { sess, subs, .. } => {
 				let (tx, rx) = oneshot::channel();
 				subs.lock().expect("lock").insert(path.to_owned(), tx);
-				sess.streamlocal_forward(path.to_owned()).await?;
+				sess.get().streamlocal_forward(path.to_owned()).await?;
 				Ok(RemowtListener::Ssh(rx))
 			}
 			Transport::Local { .. } => {
@@ -609,7 +705,8 @@ impl Remowt {
 		let agent_id = agent_id?.map_err(|e| anyhow!("agent iroh setup failed: {e}"))?;
 		debug!(%agent_id, "iroh transport pipe connected");
 
-		let ep = build_endpoint(secret, stream, agent_id, false).await?;
+		let (ep, transport) = build_endpoint(secret, stream, agent_id, false).await?;
+		*self.0.iroh.transport.lock().expect("lock") = Some(transport);
 		debug!(id = %ep.id(), "iroh endpoint bound, connecting to agent");
 		let addr = iroh::EndpointAddr::from_parts(
 			agent_id,
@@ -658,6 +755,93 @@ impl Remowt {
 	pub fn datagram_router(&self) -> Option<Arc<DatagramRouter>> {
 		self.0.iroh.router.lock().expect("lock").clone()
 	}
+
+	async fn reconnect_once(&self) -> Result<oneshot::Receiver<()>> {
+		let Transport::Ssh {
+			sess,
+			subs,
+			agent_path,
+			..
+		} = &self.0.transport
+		else {
+			bail!("reconnect requires the ssh transport");
+		};
+		let ctx = self
+			.0
+			.reconnect
+			.as_ref()
+			.ok_or_else(|| anyhow!("reconnect is not enabled"))?;
+
+		debug!("redialing ssh");
+		let new_sess = Arc::new(dial_ssh(&ctx.target, subs.clone()).await?);
+		let ch = match new_sess
+			.channel_open_direct_streamlocal(ctx.sock.as_str())
+			.await
+		{
+			Ok(ch) => ch,
+			Err(e) => {
+				debug!("agent socket unavailable ({e}), respawning agent");
+				spawn_listen_agent(&new_sess, agent_path, &ctx.sock).await?;
+				connect_agent_socket(&new_sess, &ctx.sock).await?
+			}
+		};
+		let (reader, writer) = tokio::io::split(ch.into_stream());
+		let (port, closed) = watched_port(reader, writer);
+		sess.set(new_sess);
+		self.0.rpc.remove_direct(Address::Agent);
+		self.0.rpc.add_direct(Address::Agent, port, Rtt(0));
+		info!("agent link reconnected");
+
+		if let Err(e) = self.reattach_iroh().await {
+			warn!("iroh ssh transport reattach failed: {e:#}");
+		}
+		Ok(closed)
+	}
+
+	async fn reattach_iroh(&self) -> Result<()> {
+		use remowt_endpoints::iroh_tunnel::IrohTunnelClient;
+
+		let transport = self.0.iroh.transport.lock().expect("lock").clone();
+		let Some(transport) = transport else {
+			return Ok(());
+		};
+		let (listener, sock) = self.bind_runtime_unix("iroh-xport").await?;
+		let client: IrohTunnelClient<BifConfig> =
+			IrohTunnelClient::wrap(self.0.rpc.remote(Address::Agent));
+		let (accepted, reattached) = tokio::join!(listener.accept(), client.reattach(sock));
+		reattached?.map_err(|e| anyhow!("agent iroh reattach failed: {e}"))?;
+		let stream = accepted?;
+		transport.swap_stream(stream);
+		debug!("iroh ssh transport reattached");
+		Ok(())
+	}
+}
+
+fn spawn_reconnect_supervisor(remowt: &Remowt, closed: oneshot::Receiver<()>) {
+	let weak = Arc::downgrade(&remowt.0);
+	tokio::spawn(async move {
+		let mut closed = closed;
+		loop {
+			let _ = closed.await;
+			warn!("agent link lost, reconnecting");
+			let mut delay = Duration::from_secs(1);
+			closed = loop {
+				let Some(inner) = weak.upgrade() else {
+					return;
+				};
+				let remowt = Remowt(inner);
+				match remowt.reconnect_once().await {
+					Ok(closed) => break closed,
+					Err(e) => {
+						warn!("reconnect failed: {e:#}, retrying in {delay:?}");
+					}
+				}
+				drop(remowt);
+				tokio::time::sleep(delay).await;
+				delay = (delay * 2).min(RECONNECT_MAX_BACKOFF);
+			};
+		}
+	});
 }
 
 pub(crate) fn drain_to_tracing(

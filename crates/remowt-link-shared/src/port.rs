@@ -4,8 +4,26 @@ use bifrostlink::Port;
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::select;
+use tokio::sync::oneshot;
 
-pub fn child_port<R, W>(mut reader: R, mut writer: W) -> Port
+pub fn child_port<R, W>(reader: R, writer: W) -> Port
+where
+	R: AsyncRead + Unpin + Send + 'static,
+	W: AsyncWrite + Unpin + Send + 'static,
+{
+	stream_port(reader, writer, None)
+}
+
+pub fn watched_port<R, W>(reader: R, writer: W) -> (Port, oneshot::Receiver<()>)
+where
+	R: AsyncRead + Unpin + Send + 'static,
+	W: AsyncWrite + Unpin + Send + 'static,
+{
+	let (closed_tx, closed_rx) = oneshot::channel();
+	(stream_port(reader, writer, Some(closed_tx)), closed_rx)
+}
+
+fn stream_port<R, W>(mut reader: R, mut writer: W, closed: Option<oneshot::Sender<()>>) -> Port
 where
 	R: AsyncRead + Unpin + Send + 'static,
 	W: AsyncWrite + Unpin + Send + 'static,
@@ -41,6 +59,9 @@ where
 		select! {
 			_ = read_task => {},
 			_ = write_task => {},
+		}
+		if let Some(closed) = closed {
+			let _ = closed.send(());
 		}
 	})
 }

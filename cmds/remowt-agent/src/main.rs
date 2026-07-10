@@ -6,6 +6,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use bifrostlink::Rpc;
 use bifrostlink::declarative::RemoteEndpoints;
@@ -17,13 +18,14 @@ use remowt_endpoints::{
 	subprocess::Subprocess, systemd::Systemd,
 };
 use remowt_link_shared::iroh_tunnel::TunnelDialer;
+use remowt_link_shared::port::watched_port;
 use remowt_link_shared::{Address, BifConfig, gateway};
 use remowt_polkit_shared::{Identity, PidDisplay, emphasize};
 use remowt_ui_prompt::bifrost::{PromptEndpointsClient, serve_prompts};
 use remowt_ui_prompt::rofi::RofiPrompter;
 use remowt_ui_prompt::{PrependSourcePrompter, Prompter, Source};
 use tokio::fs;
-use tokio::net::UnixStream;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::Builder;
 use tokio::task::AbortHandle;
 use tracing::{debug, trace};
@@ -227,6 +229,10 @@ enum Opts {
 	RealAgent {
 		#[arg(long)]
 		path: Option<PathBuf>,
+		/// Listen for the client on a unix socket instead of serving stdio,
+		/// surviving client disconnects.
+		#[arg(long, conflicts_with = "path")]
+		listen: Option<PathBuf>,
 		/// Expect own address to be AgentPrivileged, skip installing polkit agent
 		#[arg(long)]
 		privileged: bool,
@@ -263,9 +269,10 @@ fn main() -> anyhow::Result<()> {
 		}
 		Opts::RealAgent {
 			path,
+			listen,
 			privileged,
 			local,
-		} => runtime.block_on(main_real_agent(path, privileged, local)),
+		} => runtime.block_on(main_real_agent(path, listen, privileged, local)),
 	}
 }
 async fn main_real() -> anyhow::Result<()> {
@@ -286,6 +293,7 @@ async fn main_real() -> anyhow::Result<()> {
 }
 async fn main_real_agent(
 	path: Option<PathBuf>,
+	listen: Option<PathBuf>,
 	privileged: bool,
 	local: bool,
 ) -> anyhow::Result<()> {
@@ -351,11 +359,13 @@ async fn main_real_agent(
 		std::env::set_var(gateway::SOCKET_ENV, &gateway_socket);
 	}
 
-	let port = match path {
-		Some(path) => from_socket(UnixStream::connect(path).await?),
-		None => from_stdio(),
-	};
-	rpc.add_direct(Address::User, port, bifrostlink::Rtt(0));
+	if listen.is_none() {
+		let port = match path {
+			Some(path) => from_socket(UnixStream::connect(path).await?),
+			None => from_stdio(),
+		};
+		rpc.add_direct(Address::User, port, bifrostlink::Rtt(0));
+	}
 
 	gateway::serve(rpc.clone(), &gateway_socket).await?;
 
@@ -371,7 +381,55 @@ async fn main_real_agent(
 	};
 
 	let _keep_alive = (helpers, polkit_conn);
-	pending().await
+	match listen {
+		Some(listen) => serve_client_socket(rpc, listen).await,
+		None => pending().await,
+	}
+}
+
+const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+async fn serve_client_socket(rpc: Rpc<BifConfig>, path: PathBuf) -> anyhow::Result<()> {
+	if let Some(parent) = path.parent() {
+		fs::create_dir_all(parent).await?;
+	}
+	let _ = std::fs::remove_file(&path);
+	let listener = UnixListener::bind(&path)?;
+	let result = client_accept_loop(&rpc, &listener).await;
+	let _ = std::fs::remove_file(&path);
+	result
+}
+
+async fn client_accept_loop(rpc: &Rpc<BifConfig>, listener: &UnixListener) -> anyhow::Result<()> {
+	loop {
+		let (stream, _) =
+			match tokio::time::timeout(CLIENT_IDLE_TIMEOUT, listener.accept()).await {
+				Ok(accepted) => accepted?,
+				Err(_) => {
+					debug!("no client for {CLIENT_IDLE_TIMEOUT:?}, exiting");
+					return Ok(());
+				}
+			};
+		debug!("client connected");
+		let (reader, writer) = stream.into_split();
+		let (port, mut closed) = watched_port(reader, writer);
+		rpc.remove_direct(Address::User);
+		rpc.add_direct(Address::User, port, bifrostlink::Rtt(0));
+		loop {
+			tokio::select! {
+				_ = &mut closed => {
+					debug!("client disconnected");
+					break;
+				}
+				extra = listener.accept() => {
+					if let Ok((stream, _)) = extra {
+						drop(stream);
+						debug!("rejected concurrent client connection");
+					}
+				}
+			}
+		}
+	}
 }
 
 async fn register_auth_agent<H, P>(conn: &Connection, agent: Agent<H, P>) -> anyhow::Result<()>

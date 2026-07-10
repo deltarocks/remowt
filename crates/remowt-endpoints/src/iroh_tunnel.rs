@@ -4,7 +4,7 @@ use bifrostlink::declarative::endpoints;
 use bifrostlink::Config;
 use camino::Utf8PathBuf;
 use iroh::{Endpoint, EndpointId, SecretKey};
-use remowt_link_shared::iroh_tunnel::{build_endpoint, TunnelDialer};
+use remowt_link_shared::iroh_tunnel::{build_endpoint, SshTransport, TunnelDialer};
 use serde::{Deserialize, Serialize};
 use std::result::Result;
 use tokio::net::UnixStream;
@@ -22,6 +22,7 @@ pub enum Error {
 pub struct IrohTunnel {
 	dialer: Arc<TunnelDialer>,
 	endpoint: Arc<Mutex<Option<Endpoint>>>,
+	transport: Arc<Mutex<Option<Arc<SshTransport>>>>,
 }
 
 impl IrohTunnel {
@@ -29,6 +30,7 @@ impl IrohTunnel {
 		Self {
 			dialer,
 			endpoint: Arc::new(Mutex::new(None)),
+			transport: Arc::new(Mutex::new(None)),
 		}
 	}
 }
@@ -47,9 +49,10 @@ impl IrohTunnel {
 
 		let secret = SecretKey::generate();
 		let agent_id = secret.public();
-		let ep = build_endpoint(secret, stream, client_id, true)
+		let (ep, transport) = build_endpoint(secret, stream, client_id, true)
 			.await
 			.map_err(|e| Error::Iroh(e.to_string()))?;
+		*self.transport.lock().expect("not poisoned") = Some(transport);
 
 		let dialer = self.dialer.clone();
 		let accept_ep = ep.clone();
@@ -81,5 +84,21 @@ impl IrohTunnel {
 		*self.endpoint.lock().expect("not poisoned") = Some(ep);
 
 		Ok(agent_id)
+	}
+
+	#[endpoints(id = 2)]
+	async fn reattach(&self, xport_socket: Utf8PathBuf) -> Result<(), Error> {
+		let transport = self
+			.transport
+			.lock()
+			.expect("not poisoned")
+			.clone()
+			.ok_or_else(|| Error::Iroh("iroh endpoint is not set up".to_owned()))?;
+		let stream = UnixStream::connect(&xport_socket)
+			.await
+			.map_err(|e| Error::Pipe(e.to_string()))?;
+		transport.swap_stream(stream);
+		debug!("iroh ssh transport reattached");
+		Ok(())
 	}
 }
