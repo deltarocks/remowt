@@ -21,7 +21,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 // "rmwtssh"
 pub const REMOWT_SSH_TRANSPORT_ID: u64 = 0x_72_6d_77_74_73_73_68;
@@ -74,11 +74,11 @@ impl PathSelector for FastestPathSelector {
 		};
 		match current_rtt {
 			None => {
-				debug!(path = %best_psd.network_path(), rtt = ?best_rtt, "iroh path selected");
+				info!(path = %best_psd.network_path(), rtt = ?best_rtt, "iroh path selected");
 				selection.set(&best_psd)
 			}
 			Some(current_rtt) if best_rtt + rtt_switch_threshold(current_rtt) <= current_rtt => {
-				debug!(
+				info!(
 					path = %best_psd.network_path(),
 					rtt = ?best_rtt,
 					previous_rtt = ?current_rtt,
@@ -90,6 +90,76 @@ impl PathSelector for FastestPathSelector {
 		}
 		selection
 	}
+}
+
+const PATH_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+pub fn spawn_path_logger(conn: Connection, side: &'static str) {
+	tokio::spawn(async move {
+		let mut previous = None;
+		loop {
+			let (report, selected) = {
+				let paths = conn.paths();
+				let mut entries: Vec<_> = paths
+					.iter()
+					.map(|p| (p.remote_addr().to_string(), p.rtt(), p.is_selected()))
+					.collect();
+				if entries.is_empty() {
+					break;
+				}
+				entries.sort_by_key(|(_, rtt, _)| *rtt);
+				let selected = entries
+					.iter()
+					.find(|(_, _, sel)| *sel)
+					.map(|(addr, rtt, _)| (addr.clone(), *rtt));
+				let report = entries
+					.iter()
+					.map(|(addr, rtt, sel)| {
+						format!("{}{addr} rtt={rtt:?}", if *sel { "*" } else { "" })
+					})
+					.collect::<Vec<_>>()
+					.join(" ");
+				(report, selected)
+			};
+
+			match (&previous, &selected) {
+				(Some(before), Some((now, _))) if before != now => {
+					info!(side, %report, "iroh path selection changed")
+				}
+				_ => debug!(side, %report, "iroh paths"),
+			}
+
+			if let Some((sel_addr, sel_rtt)) = &selected {
+				let paths = conn.paths();
+				let best_other = paths
+					.iter()
+					.filter(|p| !p.is_selected())
+					.map(|p| (p.remote_addr().to_string(), p.rtt()))
+					.min_by_key(|(_, rtt)| *rtt);
+				if let Some((other_addr, other_rtt)) = best_other {
+					let threshold = rtt_switch_threshold(*sel_rtt);
+					debug!(
+						side,
+						selected = %sel_addr,
+						selected_rtt = ?sel_rtt,
+						candidate = %other_addr,
+						candidate_rtt = ?other_rtt,
+						required_margin = ?threshold,
+						actual_margin = ?sel_rtt.checked_sub(other_rtt),
+						switches = other_rtt + threshold <= *sel_rtt,
+						"iroh path switch margin"
+					);
+				}
+			}
+			previous = selected.map(|(addr, _)| addr);
+
+			tokio::select! {
+				_ = tokio::time::sleep(PATH_LOG_INTERVAL) => {}
+				_ = conn.closed() => break,
+			}
+		}
+		debug!(side, "iroh path logger ended");
+	});
 }
 
 pub async fn build_endpoint(

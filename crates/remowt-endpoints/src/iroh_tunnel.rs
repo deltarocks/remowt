@@ -70,6 +70,10 @@ impl IrohTunnel {
 										return;
 									}
 									debug!("iroh tunnel connection accepted");
+									remowt_link_shared::iroh_tunnel::spawn_path_logger(
+										conn.clone(),
+										"agent",
+									);
 									dialer.set_conn(conn);
 								}
 								Err(e) => warn!("iroh accept failed: {e}"),

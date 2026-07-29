@@ -712,6 +712,7 @@ impl Remowt {
 		let conn = ep.connect(addr, REMOWT_ALPN).await?;
 		ensure!(conn.remote_id() == agent_id, "iroh peer identity mismatch");
 		debug!("iroh fast tunnel established");
+		remowt_link_shared::iroh_tunnel::spawn_path_logger(conn.clone(), "client");
 
 		let subs = self.0.iroh.subs.clone();
 		let accept_conn = conn.clone();
