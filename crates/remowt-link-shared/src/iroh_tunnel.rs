@@ -10,10 +10,12 @@ use bytes::{Bytes, BytesMut};
 use camino::Utf8PathBuf;
 use futures::{SinkExt as _, StreamExt as _};
 use iroh::endpoint::transports::{
-	CustomEndpoint, CustomSender, CustomTransport, PathSelection, PathSelectionContext,
+	AddrKind, CustomEndpoint, CustomSender, CustomTransport, PathSelection, PathSelectionContext,
 	PathSelector, RecvInfo, Transmit,
 };
-use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
+use iroh::endpoint::{
+	Connection, PathEvent, QuicTransportConfig, RecvStream, SendStream, presets,
+};
 use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_base::CustomAddr;
 use serde::{Deserialize, Serialize};
@@ -40,8 +42,27 @@ pub fn ssh_custom_addr(id: EndpointId) -> CustomAddr {
 
 const RTT_SWITCHING_MIN: Duration = Duration::from_millis(5);
 
+const PATH_KEEP_ALIVE: Duration = Duration::from_secs(2);
+const PATH_MAX_IDLE: Duration = Duration::from_secs(15);
+
 fn rtt_switch_threshold(current: Duration) -> Duration {
 	RTT_SWITCHING_MIN.max(current / 7)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PathTier {
+	Direct,
+	Relay,
+	Tunnel,
+}
+
+fn path_tier(kind: &AddrKind) -> PathTier {
+	match kind {
+		AddrKind::IpV4 | AddrKind::IpV6 => PathTier::Direct,
+		AddrKind::Relay => PathTier::Relay,
+		AddrKind::Custom(REMOWT_SSH_TRANSPORT_ID) => PathTier::Tunnel,
+		_ => PathTier::Relay,
+	}
 }
 
 #[derive(Debug)]
@@ -51,42 +72,48 @@ impl PathSelector for FastestPathSelector {
 	fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
 		let current = ctx.current();
 		let mut best = None;
-		let mut current_rtt: Option<Duration> = None;
+		let mut current_key: Option<(PathTier, Duration)> = None;
 		for psd in ctx.paths() {
+			let network_path = psd.network_path();
 			let Some(stats) = psd.stats() else {
 				continue;
 			};
 			if stats.udp_rx.datagrams == 0 {
 				continue;
 			}
-			let rtt = stats.rtt;
-			if Some(psd.network_path()) == current && current_rtt.is_none_or(|c| rtt < c) {
-				current_rtt = Some(rtt);
+			let key = (path_tier(&network_path.addr_kind()), stats.rtt);
+			if Some(network_path) == current && current_key.is_none_or(|c| key < c) {
+				current_key = Some(key);
 			}
-			if best.as_ref().is_none_or(|&(_, best_rtt)| rtt < best_rtt) {
-				best = Some((psd, rtt));
+			if best.as_ref().is_none_or(|&(_, best_key)| key < best_key) {
+				best = Some((psd, key));
 			}
 		}
 
 		let mut selection = PathSelection::none();
-		let Some((best_psd, best_rtt)) = best else {
+		let Some((best_psd, (best_tier, best_rtt))) = best else {
 			return selection;
 		};
-		match current_rtt {
-			None => {
-				info!(path = %best_psd.network_path(), rtt = ?best_rtt, "iroh path selected");
-				selection.set(&best_psd)
-			}
-			Some(current_rtt) if best_rtt + rtt_switch_threshold(current_rtt) <= current_rtt => {
-				info!(
-					path = %best_psd.network_path(),
-					rtt = ?best_rtt,
-					previous_rtt = ?current_rtt,
-					"iroh path switched"
-				);
-				selection.set(&best_psd)
-			}
-			Some(_) => {}
+		let Some((current_tier, current_rtt)) = current_key else {
+			info!(
+				path = %best_psd.network_path(),
+				tier = ?best_tier,
+				rtt = ?best_rtt,
+				"iroh path selected"
+			);
+			selection.set(&best_psd);
+			return selection;
+		};
+		if best_tier < current_tier || best_rtt + rtt_switch_threshold(current_rtt) <= current_rtt {
+			info!(
+				path = %best_psd.network_path(),
+				tier = ?best_tier,
+				rtt = ?best_rtt,
+				previous_tier = ?current_tier,
+				previous_rtt = ?current_rtt,
+				"iroh path switched"
+			);
+			selection.set(&best_psd)
 		}
 		selection
 	}
@@ -95,6 +122,38 @@ impl PathSelector for FastestPathSelector {
 const PATH_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 pub fn spawn_path_logger(conn: Connection, side: &'static str) {
+	let events_conn = conn.clone();
+	tokio::spawn(async move {
+		let mut events = events_conn.path_events();
+		while let Some(event) = events.next().await {
+			match event {
+				PathEvent::Opened { id, .. } => debug!(side, ?id, "iroh path opened"),
+				PathEvent::Selected { id, .. } => debug!(side, ?id, "iroh path selected by transport"),
+				PathEvent::Closed { id, last_stats, .. } => info!(
+					side,
+					?id,
+					rtt = ?last_stats.rtt,
+					tx_datagrams = last_stats.udp_tx.datagrams,
+					rx_datagrams = last_stats.udp_rx.datagrams,
+					tx_bytes = last_stats.udp_tx.bytes,
+					rx_bytes = last_stats.udp_rx.bytes,
+					lost_packets = last_stats.lost_packets,
+					lost_bytes = last_stats.lost_bytes,
+					congestion_events = last_stats.congestion_events,
+					current_mtu = last_stats.current_mtu,
+					sent_plpmtud_probes = last_stats.sent_plpmtud_probes,
+					lost_plpmtud_probes = last_stats.lost_plpmtud_probes,
+					black_holes_detected = last_stats.black_holes_detected,
+					"iroh path closed"
+				),
+				PathEvent::Lagged { missed, .. } => {
+					warn!(side, missed, "iroh path event stream lagged")
+				}
+				_ => {}
+			}
+		}
+		debug!(side, "iroh path event stream ended");
+	});
 	tokio::spawn(async move {
 		let mut previous = None;
 		loop {
@@ -173,6 +232,12 @@ pub async fn build_endpoint(
 	let mut builder = Endpoint::builder(presets::N0)
 		.secret_key(secret)
 		.path_selector(Arc::new(FastestPathSelector))
+		.transport_config(
+			QuicTransportConfig::builder()
+				.default_path_keep_alive_interval(PATH_KEEP_ALIVE)
+				.default_path_max_idle_timeout(PATH_MAX_IDLE)
+				.build(),
+		)
 		.add_custom_transport(transport.clone());
 	if accept {
 		builder = builder.alpns(vec![REMOWT_ALPN.to_vec()]);
@@ -635,6 +700,20 @@ mod tests {
 			builder = builder.alpns(vec![REMOWT_ALPN.to_vec()]);
 		}
 		(builder.bind().await.expect("bind"), transport)
+	}
+
+	#[test]
+	fn ssh_transport_is_last_resort() {
+		assert_eq!(path_tier(&AddrKind::IpV4), PathTier::Direct);
+		assert_eq!(path_tier(&AddrKind::IpV6), PathTier::Direct);
+		assert_eq!(path_tier(&AddrKind::Relay), PathTier::Relay);
+		assert_eq!(
+			path_tier(&AddrKind::Custom(REMOWT_SSH_TRANSPORT_ID)),
+			PathTier::Tunnel
+		);
+		assert_eq!(path_tier(&AddrKind::Custom(0xdead)), PathTier::Relay);
+		assert!(PathTier::Direct < PathTier::Relay);
+		assert!(PathTier::Relay < PathTier::Tunnel);
 	}
 
 	#[tokio::test]
