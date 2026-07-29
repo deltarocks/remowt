@@ -1,11 +1,11 @@
 use std::pin::pin;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use camino::Utf8PathBuf;
 use futures::StreamExt as _;
 use remowt_endpoints::subprocess::{ProcId, SpawnSpec, StderrSpec, StdioSpec, SubprocessClient};
-use remowt_link_shared::iroh_tunnel::TunnelAddr;
 use remowt_link_shared::BifConfig;
+use remowt_link_shared::iroh_tunnel::TunnelAddr;
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncWriteExt as _;
 use tokio::select;
@@ -13,7 +13,7 @@ use tokio_util::codec::{BytesCodec, FramedRead, LinesCodec};
 use tracing::{debug, info, warn};
 
 use crate::forwarded::{RemowtListener, RemowtStream};
-use crate::{drain_to_tracing, Remowt};
+use crate::{Remowt, drain_to_tracing};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StdioMode {

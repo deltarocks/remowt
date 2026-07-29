@@ -3,11 +3,11 @@ use std::path::Path;
 use std::time::Duration;
 use std::{fs, io};
 
-use anyhow::{anyhow, bail, Context as _};
+use anyhow::{Context as _, anyhow, bail};
 use bifrostlink::declarative::RemoteEndpoints as _;
 use nix::libc;
 use remowt_link_shared::editor::EditorEndpointsClient;
-use remowt_link_shared::{gateway, Address, BifConfig};
+use remowt_link_shared::{Address, BifConfig, gateway};
 use tokio::process::Command;
 
 pub async fn forward(udp: bool, addr: String) -> anyhow::Result<()> {

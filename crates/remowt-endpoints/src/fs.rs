@@ -2,8 +2,8 @@ use std::io::ErrorKind;
 use std::str::FromStr;
 use std::sync::Mutex;
 
-use bifrostlink::declarative::endpoints;
 use bifrostlink::Config;
+use bifrostlink::declarative::endpoints;
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;

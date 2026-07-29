@@ -320,10 +320,7 @@ async fn spawn_listen_agent(
 	Ok(())
 }
 
-async fn connect_agent_socket(
-	sess: &Handle<SshHandler>,
-	sock: &Utf8Path,
-) -> Result<Channel<Msg>> {
+async fn connect_agent_socket(sess: &Handle<SshHandler>, sock: &Utf8Path) -> Result<Channel<Msg>> {
 	let deadline = tokio::time::Instant::now() + AGENT_SOCKET_CONNECT_TIMEOUT;
 	loop {
 		match sess.channel_open_direct_streamlocal(sock.as_str()).await {
@@ -684,9 +681,9 @@ impl Remowt {
 		match tokio::time::timeout(IROH_SETUP_TIMEOUT, self.try_setup_iroh()).await {
 			Ok(Ok(())) => {}
 			Ok(Err(e)) => warn!("iroh fast tunnel unavailable, using ssh: {e}"),
-			Err(_) => warn!(
-				"iroh fast tunnel setup timed out after {IROH_SETUP_TIMEOUT:?}, using ssh"
-			),
+			Err(_) => {
+				warn!("iroh fast tunnel setup timed out after {IROH_SETUP_TIMEOUT:?}, using ssh")
+			}
 		}
 	}
 

@@ -1,11 +1,11 @@
-use anyhow::{anyhow, Result};
-use bifrostlink::declarative::RemoteEndpoints as _;
+use anyhow::{Result, anyhow};
 use bifrostlink::Remote;
+use bifrostlink::declarative::RemoteEndpoints as _;
 use remowt_endpoints::pty::{PtyClient, ShellId};
 use remowt_link_shared::{Address, BifConfig};
 
-use crate::forwarded::RemowtStream;
 use crate::Remowt;
+use crate::forwarded::RemowtStream;
 
 pub struct RemowtShell {
 	pub id: ShellId,

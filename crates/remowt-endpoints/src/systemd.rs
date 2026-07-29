@@ -1,5 +1,5 @@
-use bifrostlink::declarative::endpoints;
 use bifrostlink::Config;
+use bifrostlink::declarative::endpoints;
 use serde::{Deserialize, Serialize};
 use zbus::proxy;
 use zbus::zvariant::OwnedObjectPath;

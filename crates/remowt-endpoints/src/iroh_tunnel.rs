@@ -1,10 +1,10 @@
 use std::sync::{Arc, Mutex};
 
-use bifrostlink::declarative::endpoints;
 use bifrostlink::Config;
+use bifrostlink::declarative::endpoints;
 use camino::Utf8PathBuf;
 use iroh::{Endpoint, EndpointId, SecretKey};
-use remowt_link_shared::iroh_tunnel::{build_endpoint, SshTransport, TunnelDialer};
+use remowt_link_shared::iroh_tunnel::{SshTransport, TunnelDialer, build_endpoint};
 use serde::{Deserialize, Serialize};
 use std::result::Result;
 use tokio::net::UnixStream;

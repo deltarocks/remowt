@@ -4,8 +4,8 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bifrostlink::declarative::endpoints;
 use bifrostlink::Config;
+use bifrostlink::declarative::endpoints;
 use camino::Utf8PathBuf;
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;

@@ -402,14 +402,13 @@ async fn serve_client_socket(rpc: Rpc<BifConfig>, path: PathBuf) -> anyhow::Resu
 
 async fn client_accept_loop(rpc: &Rpc<BifConfig>, listener: &UnixListener) -> anyhow::Result<()> {
 	loop {
-		let (stream, _) =
-			match tokio::time::timeout(CLIENT_IDLE_TIMEOUT, listener.accept()).await {
-				Ok(accepted) => accepted?,
-				Err(_) => {
-					debug!("no client for {CLIENT_IDLE_TIMEOUT:?}, exiting");
-					return Ok(());
-				}
-			};
+		let (stream, _) = match tokio::time::timeout(CLIENT_IDLE_TIMEOUT, listener.accept()).await {
+			Ok(accepted) => accepted?,
+			Err(_) => {
+				debug!("no client for {CLIENT_IDLE_TIMEOUT:?}, exiting");
+				return Ok(());
+			}
+		};
 		debug!("client connected");
 		let (reader, writer) = stream.into_split();
 		let (port, mut closed) = watched_port(reader, writer);

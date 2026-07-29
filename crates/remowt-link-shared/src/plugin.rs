@@ -1,7 +1,7 @@
 use std::future::Future;
 
-use bifrostlink::declarative::endpoints;
 use bifrostlink::Config;
+use bifrostlink::declarative::endpoints;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Debug, thiserror::Error)]

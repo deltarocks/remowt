@@ -1,8 +1,8 @@
 use std::pin::pin;
 
 use anyhow::bail;
-use futures::stream::Peekable;
 use futures::StreamExt as _;
+use futures::stream::Peekable;
 use remowt_ui_prompt::Prompter;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::select;

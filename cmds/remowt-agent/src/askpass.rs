@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::io::Write as _;
 
 use bifrostlink::declarative::RemoteEndpoints as _;
-use remowt_link_shared::{gateway, Address, BifConfig};
+use remowt_link_shared::{Address, BifConfig, gateway};
 use remowt_ui_prompt::bifrost::PromptEndpointsClient;
 use remowt_ui_prompt::{Prompter, Source};
 

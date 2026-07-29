@@ -6,8 +6,8 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::UnixStream;
 use tracing::debug;
 
-use super::protocol::run_conversation;
 use super::Helper;
+use super::protocol::run_conversation;
 
 /// Polkit 127 introduced an alternative backend similar to `lach.PolkitHelper`
 const SOCKET_PATH: &str = "/run/polkit/agent-helper.socket";

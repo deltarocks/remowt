@@ -13,7 +13,7 @@ use iroh::endpoint::transports::{
 	CustomEndpoint, CustomSender, CustomTransport, PathSelection, PathSelectionContext,
 	PathSelector, RecvInfo, Transmit,
 };
-use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
+use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_base::CustomAddr;
 use serde::{Deserialize, Serialize};
@@ -63,10 +63,7 @@ impl PathSelector for FastestPathSelector {
 			if Some(psd.network_path()) == current && current_rtt.is_none_or(|c| rtt < c) {
 				current_rtt = Some(rtt);
 			}
-			if best
-				.as_ref()
-				.is_none_or(|&(_, best_rtt)| rtt < best_rtt)
-			{
+			if best.as_ref().is_none_or(|&(_, best_rtt)| rtt < best_rtt) {
 				best = Some((psd, rtt));
 			}
 		}
@@ -620,7 +617,8 @@ mod tests {
 		let client_id = client_secret.public();
 		let agent_id = agent_secret.public();
 
-		let (client, client_transport) = endpoint(client_secret, client_pipe, agent_id, false).await;
+		let (client, client_transport) =
+			endpoint(client_secret, client_pipe, agent_id, false).await;
 		let (agent, agent_transport) = endpoint(agent_secret, agent_pipe, client_id, true).await;
 
 		let server = tokio::spawn(async move {
