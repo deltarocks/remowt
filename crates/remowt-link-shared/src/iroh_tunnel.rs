@@ -45,6 +45,14 @@ const RTT_SWITCHING_MIN: Duration = Duration::from_millis(5);
 const PATH_KEEP_ALIVE: Duration = Duration::from_secs(2);
 const PATH_MAX_IDLE: Duration = Duration::from_secs(15);
 
+/// How many bidirectional streams a peer may have open on one connection. Each nix daemon connection
+/// is one, and a run copying closures between machines wants dozens per host at once.
+const MAX_STREAMS: u32 = 1024;
+
+/// How long to wait for stream credit before calling the link full. Opening is meant to be immediate,
+/// so anything approaching this is the peer's limit rather than a slow network.
+const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn rtt_switch_threshold(current: Duration) -> Duration {
 	RTT_SWITCHING_MIN.max(current / 7)
 }
@@ -236,6 +244,11 @@ pub async fn build_endpoint(
 			QuicTransportConfig::builder()
 				.default_path_keep_alive_interval(PATH_KEEP_ALIVE)
 				.default_path_max_idle_timeout(PATH_MAX_IDLE)
+				// Every nix daemon connection to a host is one bidirectional stream on this single link,
+				// and the default allows a hundred. A build that copies closures between machines opens
+				// far more than that - a copy alone wants one per worker on each side - so the limit is
+				// reached in normal use, where it presents as an open that never returns.
+				.max_concurrent_bidi_streams(MAX_STREAMS.into())
 				.build(),
 		)
 		.add_custom_transport(transport.clone());
@@ -609,7 +622,19 @@ impl TunnelDialer {
 						.map_err(|_| io::Error::other("iroh connection channel closed"))?
 						.clone()
 						.expect("is_some");
-				let (mut send, recv) = conn.open_bi().await.map_err(io::Error::other)?;
+				// `open_bi` is documented as instantaneous "unless blocked by flow control", and that
+				// exception is the whole problem: past the peer's concurrent stream limit it simply waits
+				// for credit, with nothing to say why and no bound on how long. A caller cannot tell that
+				// apart from a slow host, so it waits forever on what is really a full link.
+				let (mut send, recv) = tokio::time::timeout(OPEN_STREAM_TIMEOUT, conn.open_bi())
+					.await
+					.map_err(|_| {
+						io::Error::other(format!(
+							"no stream to the peer within {OPEN_STREAM_TIMEOUT:?}; its concurrent \
+							 stream limit is reached and nothing is releasing one"
+						))
+					})?
+					.map_err(io::Error::other)?;
 				send.write_all(&token.to_be_bytes())
 					.await
 					.map_err(io::Error::other)?;

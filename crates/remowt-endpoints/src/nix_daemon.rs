@@ -32,19 +32,26 @@ pub enum Error {
 impl NixDaemon {
 	#[endpoints(id = 2)]
 	async fn serve_store(&self, store: String, tunnel: TunnelAddr) -> Result<(), Error> {
+		// Dial before spawning. The tunnel is the part that can fail or block - it needs a stream on a
+		// link with a finite budget - and a daemon spawned first is a daemon left behind when it does.
+		// A caller that gives up and retries then adds one process per attempt, which is how a busy
+		// host ends up with hundreds of them and no way to recover.
+		let tunnel = self
+			.dialer
+			.connect_tunnel(&tunnel)
+			.await
+			.map_err(|e| Error::Tunnel(e.to_string()))?;
 		let mut child = Command::new("nix-daemon")
 			.arg("--stdio")
 			.arg("--store")
 			.arg(&store)
 			.stdin(Stdio::piped())
 			.stdout(Stdio::piped())
+			// Dropping a `Child` does not stop the process by default, so anything that unwinds past
+			// here without this leaves the daemon running for good.
+			.kill_on_drop(true)
 			.spawn()
 			.map_err(|e| Error::DaemonUnavailable(e.to_string()))?;
-		let tunnel = self
-			.dialer
-			.connect_tunnel(&tunnel)
-			.await
-			.map_err(|e| Error::Tunnel(e.to_string()))?;
 		let mut stdin = child.stdin.take().expect("piped");
 		let mut stdout = child.stdout.take().expect("piped");
 		tokio::spawn(async move {
