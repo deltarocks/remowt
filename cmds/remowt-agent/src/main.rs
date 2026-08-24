@@ -28,7 +28,7 @@ use tokio::fs;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::Builder;
 use tokio::task::AbortHandle;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 use zbus::fdo;
 use zbus::zvariant::{OwnedValue, Str};
 use zbus::{Connection, interface};
@@ -370,12 +370,22 @@ async fn main_real_agent(
 	gateway::serve(rpc.clone(), &gateway_socket).await?;
 
 	let polkit_conn = if !privileged && !local {
-		let conn = Connection::system().await?;
-		let helper = SocketHelper {
-			fallback: SuidHelper,
-		};
-		register_auth_agent(&conn, Agent::new(helper, user_prompter)).await?;
-		Some(conn)
+		let registered = async {
+			let conn = Connection::system().await?;
+			let helper = SocketHelper {
+				fallback: SuidHelper,
+			};
+			register_auth_agent(&conn, Agent::new(helper, user_prompter)).await?;
+			anyhow::Ok(conn)
+		}
+		.await;
+		match registered {
+			Ok(conn) => Some(conn),
+			Err(e) => {
+				warn!("polkit agent unavailable, continuing without it: {e}");
+				None
+			}
+		}
 	} else {
 		None
 	};

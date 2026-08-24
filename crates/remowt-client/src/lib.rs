@@ -378,6 +378,10 @@ impl Remowt {
 	/// Connect to the remote host over ssh, detect the architecture and deploy the required
 	/// agent binary.
 	pub async fn connect(host: &str, bundle: &AgentBundle, remowt_user: String) -> Result<Self> {
+		let (user_override, host) = match host.split_once('@') {
+			Some((user, host)) => (Some(user.to_owned()), host),
+			None => (None, host),
+		};
 		let conf = russh_config::parse_home(host)?;
 		let port = conf.host_config.port.or(conf.port).unwrap_or(22);
 		let hostname = conf
@@ -385,9 +389,9 @@ impl Remowt {
 			.hostname
 			.clone()
 			.unwrap_or_else(|| conf.host_name.clone());
-		let user = conf
-			.user
-			.clone()
+		let user = user_override
+			.or_else(|| conf.host_config.user.clone())
+			.or_else(|| conf.user.clone())
 			.unwrap_or_else(|| env::var("USER").unwrap_or_else(|_| "root".to_owned()));
 		let target = SshTarget {
 			hostname,
@@ -408,7 +412,7 @@ impl Remowt {
 
 		let mut agent_closed = None;
 		let mut reconnect = None;
-		if env::var_os("REMOWT_RECONNECT").is_some() {
+		if env::var_os("REMOWT_NO_RECONNECT").is_none() {
 			let sock = runtime_dir.join(format!("remowt-agent-{}.sock", Uuid::new_v4()));
 			debug!("starting listening agent");
 			spawn_listen_agent(&sess, &agent_path, &sock).await?;
@@ -545,17 +549,19 @@ impl Remowt {
 					),
 				};
 
-				let (tool, flags) = self.detect_escalation().await?;
 				let mut args: Vec<String> = Vec::new();
 				args.push("-w".to_owned());
-				args.push(tool.to_owned());
-				args.extend(flags.iter().copied().map(str::to_owned));
-				if tool == "run0" {
-					args.push(format!(
-						"--unit={}-{}.service",
-						self.0.user,
-						Uuid::new_v4().simple()
-					));
+				if !self.is_root().await {
+					let (tool, flags) = self.detect_escalation().await?;
+					args.push(tool.to_owned());
+					args.extend(flags.iter().copied().map(str::to_owned));
+					if tool == "run0" {
+						args.push(format!(
+							"--unit={}-{}.service",
+							self.0.user,
+							Uuid::new_v4().simple()
+						));
+					}
 				}
 				args.push(agent_path);
 				args.push("real-agent".to_owned());
@@ -591,6 +597,13 @@ impl Remowt {
 			})
 			.await?;
 		Ok(())
+	}
+
+	async fn is_root(&self) -> bool {
+		let mut cmd = self.cmd("id");
+		cmd.arg("-u");
+		let uid = cmd.run_string().await;
+		matches!(uid.as_deref().map(str::trim), Ok("0"))
 	}
 
 	async fn detect_escalation(&self) -> Result<(&'static str, &'static [&'static str])> {
