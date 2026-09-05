@@ -11,7 +11,7 @@ bifrostlink.workspace = true
 bifrostlink-ports.workspace = true
 clap = { workspace = true, features = ["derive"] }
 futures.workspace = true
-nix.workspace = true
+nix = { workspace = true, features = ["resource"] }
 remowt-endpoints.workspace = true
 remowt-link-shared.workspace = true
 remowt-plugin.workspace = true

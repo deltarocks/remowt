@@ -248,12 +248,26 @@ enum ForwardProto {
 	Udp,
 }
 
+fn raise_nofile_limit() {
+	use nix::sys::resource::{Resource, getrlimit, setrlimit};
+	match getrlimit(Resource::RLIMIT_NOFILE) {
+		Ok((soft, hard)) if soft < hard => {
+			if let Err(e) = setrlimit(Resource::RLIMIT_NOFILE, hard, hard) {
+				warn!("failed to raise the open file limit from {soft} to {hard}: {e}");
+			}
+		}
+		Ok(_) => {}
+		Err(e) => warn!("failed to read the open file limit: {e}"),
+	}
+}
+
 fn main() -> anyhow::Result<()> {
 	tracing_subscriber::fmt()
 		.with_writer(io::stderr)
 		.without_time()
 		.init();
 	let opts = Opts::parse();
+	raise_nofile_limit();
 
 	let runtime = Builder::new_current_thread().enable_all().build()?;
 
