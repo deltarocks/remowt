@@ -74,10 +74,15 @@ impl RemowtChild {
 			}
 		};
 		let wait = async move {
-			client
-				.wait(id)
-				.await?
-				.map_err(|e| anyhow!("agent wait failed: {e}"))
+			loop {
+				match client.wait(id).await {
+					Err(remowt_link_shared::Error::ListenerDead) => {
+						warn!(id, "lost the agent link while waiting for a process, asking again");
+					}
+					Err(e) => return Err(e.into()),
+					Ok(result) => return result.map_err(|e| anyhow!("agent wait failed: {e}")),
+				}
+			}
 		};
 		let (code, _, _) = tokio::join!(wait, drain_out, drain_err);
 		code

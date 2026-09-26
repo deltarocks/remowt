@@ -10,6 +10,7 @@ pub mod editor;
 pub mod gateway;
 pub mod iroh_tunnel;
 pub mod port;
+pub mod session_cookie;
 pub mod stream_ledger;
 
 #[derive(Clone, Serialize, Hash, Eq, Debug, PartialEq, Deserialize)]

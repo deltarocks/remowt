@@ -3,8 +3,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::Permissions;
 use std::future::pending;
 use std::io;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+
+use anyhow::Context as _;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -19,6 +21,7 @@ use remowt_endpoints::{
 };
 use remowt_link_shared::iroh_tunnel::TunnelDialer;
 use remowt_link_shared::port::watched_port;
+use remowt_link_shared::session_cookie::{self, CookieHash};
 use remowt_link_shared::{Address, BifConfig, gateway};
 use remowt_polkit_shared::{Identity, PidDisplay, emphasize};
 use remowt_ui_prompt::bifrost::{PromptEndpointsClient, serve_prompts};
@@ -231,8 +234,10 @@ enum Opts {
 		path: Option<PathBuf>,
 		/// Listen for the client on a unix socket instead of serving stdio,
 		/// surviving client disconnects.
-		#[arg(long, conflicts_with = "path")]
+		#[arg(long, conflicts_with = "path", requires = "cookie_hash")]
 		listen: Option<PathBuf>,
+		#[arg(long)]
+		cookie_hash: Option<String>,
 		/// Expect own address to be AgentPrivileged, skip installing polkit agent
 		#[arg(long)]
 		privileged: bool,
@@ -284,9 +289,16 @@ fn main() -> anyhow::Result<()> {
 		Opts::RealAgent {
 			path,
 			listen,
+			cookie_hash,
 			privileged,
 			local,
-		} => runtime.block_on(main_real_agent(path, listen, privileged, local)),
+		} => runtime.block_on(main_real_agent(
+			path,
+			listen,
+			cookie_hash,
+			privileged,
+			local,
+		)),
 	}
 }
 async fn main_real() -> anyhow::Result<()> {
@@ -308,9 +320,14 @@ async fn main_real() -> anyhow::Result<()> {
 async fn main_real_agent(
 	path: Option<PathBuf>,
 	listen: Option<PathBuf>,
+	cookie_hash: Option<String>,
 	privileged: bool,
 	local: bool,
 ) -> anyhow::Result<()> {
+	let cookie_hash = cookie_hash
+		.as_deref()
+		.map(session_cookie::parse_hash)
+		.transpose()?;
 	let address = if privileged {
 		Address::AgentPrivileged
 	} else {
@@ -406,52 +423,98 @@ async fn main_real_agent(
 
 	let _keep_alive = (helpers, polkit_conn);
 	match listen {
-		Some(listen) => serve_client_socket(rpc, listen).await,
+		Some(listen) => {
+			let cookie_hash = cookie_hash.context("--listen needs --cookie-hash")?;
+			serve_client_socket(rpc, listen, cookie_hash).await
+		}
 		None => pending().await,
 	}
 }
 
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
-async fn serve_client_socket(rpc: Rpc<BifConfig>, path: PathBuf) -> anyhow::Result<()> {
+async fn serve_client_socket(
+	rpc: Rpc<BifConfig>,
+	path: PathBuf,
+	cookie_hash: CookieHash,
+) -> anyhow::Result<()> {
 	if let Some(parent) = path.parent() {
 		fs::create_dir_all(parent).await?;
 	}
 	let _ = std::fs::remove_file(&path);
 	let listener = UnixListener::bind(&path)?;
-	let result = client_accept_loop(&rpc, &listener).await;
+	adopt_parent_owner(&path).context("handing the client socket to its directory's owner")?;
+	let result = client_accept_loop(&rpc, &listener, &cookie_hash).await;
 	let _ = std::fs::remove_file(&path);
 	result
 }
 
-async fn client_accept_loop(rpc: &Rpc<BifConfig>, listener: &UnixListener) -> anyhow::Result<()> {
+fn adopt_parent_owner(path: &Path) -> io::Result<()> {
+	let Some(parent) = path.parent() else {
+		return Ok(());
+	};
+	let parent = std::fs::metadata(parent)?;
+	let socket = std::fs::symlink_metadata(path)?;
+	if socket.uid() != parent.uid() {
+		std::os::unix::fs::lchown(path, Some(parent.uid()), Some(parent.gid()))?;
+	}
+	Ok(())
+}
+
+async fn client_accept_loop(
+	rpc: &Rpc<BifConfig>,
+	listener: &UnixListener,
+	cookie_hash: &CookieHash,
+) -> anyhow::Result<()> {
+	let mut current: Option<tokio::sync::oneshot::Receiver<()>> = None;
 	loop {
-		let (stream, _) = match tokio::time::timeout(CLIENT_IDLE_TIMEOUT, listener.accept()).await {
-			Ok(accepted) => accepted?,
-			Err(_) => {
-				debug!("no client for {CLIENT_IDLE_TIMEOUT:?}, exiting");
-				return Ok(());
-			}
+		let accepted = match current.as_mut() {
+			Some(closed) => tokio::select! {
+				_ = closed => None,
+				accepted = listener.accept() => Some(accepted),
+			},
+			None => match tokio::time::timeout(CLIENT_IDLE_TIMEOUT, listener.accept()).await {
+				Ok(accepted) => Some(accepted),
+				Err(_) => {
+					debug!("no client for {CLIENT_IDLE_TIMEOUT:?}, exiting");
+					return Ok(());
+				}
+			},
 		};
-		debug!("client connected");
-		let (reader, writer) = stream.into_split();
-		let (port, mut closed) = watched_port(reader, writer);
-		rpc.remove_direct(Address::User);
-		rpc.add_direct(Address::User, port, bifrostlink::Rtt(0));
-		loop {
-			tokio::select! {
-				_ = &mut closed => {
-					debug!("client disconnected");
-					break;
-				}
-				extra = listener.accept() => {
-					if let Ok((stream, _)) = extra {
-						drop(stream);
-						debug!("rejected concurrent client connection");
-					}
-				}
+		let Some(accepted) = accepted else {
+			debug!("client disconnected");
+			current = None;
+			continue;
+		};
+		let (mut stream, _) = match accepted {
+			Ok(accepted) => accepted,
+			Err(e) if current.is_some() => {
+				warn!("accepting a client connection failed: {e}");
+				continue;
+			}
+			Err(e) => return Err(e.into()),
+		};
+		match session_cookie::admit(&mut stream, cookie_hash).await {
+			Ok(true) => {}
+			Ok(false) => {
+				warn!("rejected a client connection with a wrong session cookie");
+				continue;
+			}
+			Err(e) => {
+				warn!("client connection handshake failed: {e}");
+				continue;
 			}
 		}
+		if current.is_some() {
+			debug!("client reconnected, replacing the previous link");
+		} else {
+			debug!("client connected");
+		}
+		let (reader, writer) = stream.into_split();
+		let (port, closed) = watched_port(reader, writer);
+		rpc.remove_direct(Address::User);
+		rpc.add_direct(Address::User, port, bifrostlink::Rtt(0));
+		current = Some(closed);
 	}
 }
 

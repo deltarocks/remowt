@@ -63,7 +63,7 @@ impl NixDaemon {
 			let (mut tr, mut tw) = io::split(tunnel);
 			let to_child = async {
 				let _ = io::copy(&mut tr, &mut stdin).await;
-				let _ = stdin.shutdown().await;
+				drop(stdin);
 			};
 			let from_child = async {
 				let _ = io::copy(&mut stdout, &mut tw).await;

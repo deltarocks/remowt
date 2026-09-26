@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::env;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -12,18 +14,19 @@ use camino::{Utf8Path, Utf8PathBuf};
 use remowt_link_shared::iroh_tunnel::{DatagramRouter, IrohBiStream, SshTransport, TunnelAddr};
 use remowt_link_shared::plugin::PluginEndpointsClient;
 use remowt_link_shared::port::{child_port, watched_port};
+use remowt_link_shared::session_cookie::SessionCookie;
 use remowt_link_shared::stream_ledger::Ledger;
 use remowt_link_shared::{Address, BifConfig};
-use russh::Channel;
 use russh::client::{Config, Handle, Handler, Msg, Session, connect};
+use russh::{Channel, ChannelStream};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::check_known_hosts;
 use russh::keys::ssh_key::PublicKey;
 use tempfile::TempDir;
-use tokio::io::AsyncRead;
-use tokio::net::UnixListener;
-use tokio::sync::oneshot;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::{
 	fs,
@@ -53,6 +56,7 @@ const ESCALATORS: [(&str, &[&str]); 2] = [("run0", &["--background=", "--pipe"])
 
 const IROH_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 const AGENT_SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const PRIVILEGED_POLL: Duration = Duration::from_millis(150);
 const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 pub struct AgentBundle {
@@ -261,6 +265,48 @@ struct SshTarget {
 struct ReconnectCtx {
 	target: SshTarget,
 	sock: Utf8PathBuf,
+	cookie: SessionCookie,
+}
+
+#[derive(Clone)]
+struct PrivilegedLink {
+	sock: Utf8PathBuf,
+	cookie: SessionCookie,
+}
+
+struct ExitWatch {
+	exited: watch::Receiver<bool>,
+	task: JoinHandle<()>,
+}
+
+impl ExitWatch {
+	fn new(child: RemowtChild) -> Self {
+		let (tx, exited) = watch::channel(false);
+		let task = tokio::spawn(async move {
+			match child.wait().await {
+				Ok(code) => debug!(?code, "privileged agent exited"),
+				Err(e) => debug!("lost track of the privileged agent: {e:#}"),
+			}
+			let _ = tx.send(true);
+		});
+		Self { exited, task }
+	}
+
+	fn gone(&self) -> bool {
+		*self.exited.borrow()
+	}
+}
+
+impl Drop for ExitWatch {
+	fn drop(&mut self) {
+		self.task.abort();
+	}
+}
+
+struct StartedPrivileged {
+	link: PrivilegedLink,
+	closed: oneshot::Receiver<()>,
+	exit: ExitWatch,
 }
 
 async fn dial_ssh(target: &SshTarget, subs: Subs) -> Result<Handle<SshHandler>> {
@@ -303,14 +349,16 @@ async fn spawn_listen_agent(
 	sess: &Handle<SshHandler>,
 	agent_path: &Utf8Path,
 	sock: &Utf8Path,
+	cookie: &SessionCookie,
 ) -> Result<()> {
 	let ch = sess.channel_open_session().await?;
 	ch.exec(
 		true,
 		format!(
-			"setsid {} real-agent --listen {}",
+			"setsid {} real-agent --listen {} --cookie-hash {}",
 			sh_quote(agent_path),
-			sh_quote(sock)
+			sh_quote(sock),
+			cookie.hash_hex()
 		),
 	)
 	.await?;
@@ -321,11 +369,38 @@ async fn spawn_listen_agent(
 	Ok(())
 }
 
-async fn connect_agent_socket(sess: &Handle<SshHandler>, sock: &Utf8Path) -> Result<Channel<Msg>> {
+async fn present_cookie<S: AsyncRead + AsyncWrite + Unpin>(
+	mut stream: S,
+	cookie: &SessionCookie,
+) -> Result<S> {
+	cookie
+		.present(&mut stream)
+		.await
+		.context("presenting the session cookie to the agent")?;
+	Ok(stream)
+}
+
+async fn open_agent_socket(
+	sess: &Handle<SshHandler>,
+	sock: &Utf8Path,
+	cookie: &SessionCookie,
+) -> Result<ChannelStream<Msg>> {
+	let ch = sess
+		.channel_open_direct_streamlocal(sock.as_str())
+		.await
+		.context("connecting to agent socket")?;
+	present_cookie(ch.into_stream(), cookie).await
+}
+
+async fn connect_agent_socket(
+	sess: &Handle<SshHandler>,
+	sock: &Utf8Path,
+	cookie: &SessionCookie,
+) -> Result<ChannelStream<Msg>> {
 	let deadline = tokio::time::Instant::now() + AGENT_SOCKET_CONNECT_TIMEOUT;
 	loop {
 		match sess.channel_open_direct_streamlocal(sock.as_str()).await {
-			Ok(ch) => return Ok(ch),
+			Ok(ch) => return present_cookie(ch.into_stream(), cookie).await,
 			Err(e) if tokio::time::Instant::now() >= deadline => {
 				return Err(anyhow!(e).context("connecting to agent socket"));
 			}
@@ -350,7 +425,8 @@ enum Transport {
 struct RemowtInner {
 	transport: Transport,
 	rpc: Rpc<BifConfig>,
-	elevated: tokio::sync::OnceCell<()>,
+	elevated: tokio::sync::Mutex<Option<PrivilegedLink>>,
+	epoch: watch::Sender<u64>,
 	#[allow(dead_code)]
 	children: Mutex<Vec<tokio::process::Child>>,
 	_runtime_tmp: Option<TempDir>,
@@ -416,14 +492,19 @@ impl Remowt {
 		let mut reconnect = None;
 		if env::var_os("REMOWT_NO_RECONNECT").is_none() {
 			let sock = runtime_dir.join(format!("remowt-agent-{}.sock", Uuid::new_v4()));
+			let cookie = SessionCookie::generate();
 			debug!("starting listening agent");
-			spawn_listen_agent(&sess, &agent_path, &sock).await?;
-			let ch = connect_agent_socket(&sess, &sock).await?;
-			let (reader, writer) = tokio::io::split(ch.into_stream());
+			spawn_listen_agent(&sess, &agent_path, &sock, &cookie).await?;
+			let stream = connect_agent_socket(&sess, &sock, &cookie).await?;
+			let (reader, writer) = tokio::io::split(stream);
 			let (port, closed) = watched_port(reader, writer);
 			rpc.add_direct(Address::Agent, port, Rtt(0));
 			agent_closed = Some(closed);
-			reconnect = Some(ReconnectCtx { target, sock });
+			reconnect = Some(ReconnectCtx {
+				target,
+				sock,
+				cookie,
+			});
 		} else {
 			let cmd_chan = sess.channel_open_session().await?;
 			debug!("starting agent");
@@ -448,7 +529,8 @@ impl Remowt {
 				agent_path,
 			},
 			rpc,
-			elevated: tokio::sync::OnceCell::new(),
+			elevated: tokio::sync::Mutex::new(None),
+			epoch: watch::Sender::new(0),
 			children: Mutex::new(Vec::new()),
 			_runtime_tmp: None,
 			user: remowt_user,
@@ -487,7 +569,8 @@ impl Remowt {
 				runtime_dir,
 			},
 			rpc,
-			elevated: tokio::sync::OnceCell::new(),
+			elevated: tokio::sync::Mutex::new(None),
+			epoch: watch::Sender::new(0),
 			children: Mutex::new(vec![child]),
 			_runtime_tmp: runtime_tmp,
 			user,
@@ -536,69 +619,117 @@ impl Remowt {
 		Ok(R::wrap(self.0.rpc.remote(Address::AgentPrivileged)))
 	}
 
-	async fn ensure_escalated(&self) -> Result<()> {
-		self.0
-			.elevated
-			.get_or_try_init(|| async {
-				let (agent_path, local) = match &self.0.transport {
-					Transport::Ssh { agent_path, .. } => (agent_path.as_str().to_owned(), false),
-					Transport::Local { agent_path, .. } => (
-						agent_path
-							.to_str()
-							.ok_or_else(|| anyhow!("local agent path is not utf-8"))?
-							.to_owned(),
-						true,
-					),
-				};
+	fn ensure_escalated(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+		Box::pin(async move {
+			let mut elevated = self.0.elevated.lock().await;
+			if elevated.is_some() {
+				return Ok(());
+			}
+			let started = self.start_privileged().await?;
+			*elevated = Some(started.link.clone());
+			spawn_privileged_supervisor(self, started);
+			Ok(())
+		})
+	}
 
-				let mut args: Vec<String> = Vec::new();
-				args.push("-w".to_owned());
-				if !self.is_root().await {
-					let (tool, flags) = self.detect_escalation().await?;
-					args.push(tool.to_owned());
-					args.extend(flags.iter().copied().map(str::to_owned));
-					if tool == "run0" {
-						args.push(format!(
-							"--unit={}-{}.service",
-							self.0.user,
-							Uuid::new_v4().simple()
-						));
-					}
-				}
-				args.push(agent_path);
-				args.push("real-agent".to_owned());
-				args.push("--privileged".to_owned());
-				if local {
-					args.push("--local".to_owned());
-				}
+	async fn start_privileged(&self) -> Result<StartedPrivileged> {
+		let (agent_path, local) = match &self.0.transport {
+			Transport::Ssh { agent_path, .. } => (agent_path.as_str().to_owned(), false),
+			Transport::Local { agent_path, .. } => (
+				agent_path
+					.to_str()
+					.ok_or_else(|| anyhow!("local agent path is not utf-8"))?
+					.to_owned(),
+				true,
+			),
+		};
+		let link = PrivilegedLink {
+			sock: self.runtime_dir().join(format!(
+				"remowt-agent-privileged-{}.sock",
+				Uuid::new_v4()
+			)),
+			cookie: SessionCookie::generate(),
+		};
 
-				let child = self
-					.spawn(SpawnOptions {
-						program: "setsid".to_owned(),
-						args,
-						stdin: StdioMode::Pipe,
-						stdout: StdioMode::Pipe,
-						stderr: StderrMode::Inherit,
-						..Default::default()
-					})
-					.await
-					.context("spawning privileged agent")?;
+		let mut args: Vec<String> = Vec::new();
+		args.push("-w".to_owned());
+		if !self.is_root().await {
+			let (tool, flags) = self.detect_escalation().await?;
+			args.push(tool.to_owned());
+			args.extend(flags.iter().copied().map(str::to_owned));
+			if tool == "run0" {
+				args.push(format!(
+					"--unit={}-{}.service",
+					self.0.user,
+					Uuid::new_v4().simple()
+				));
+			}
+		}
+		args.push(agent_path);
+		args.push("real-agent".to_owned());
+		args.push("--privileged".to_owned());
+		if local {
+			args.push("--local".to_owned());
+		}
+		args.push("--listen".to_owned());
+		args.push(link.sock.to_string());
+		args.push("--cookie-hash".to_owned());
+		args.push(link.cookie.hash_hex());
 
-				let stdin = child
-					.stdin
-					.ok_or_else(|| anyhow!("privileged agent stdin missing"))?;
-				let stdout = child
-					.stdout
-					.ok_or_else(|| anyhow!("privileged agent stdout missing"))?;
-
-				let port = child_port(stdout, stdin);
-				self.0
-					.rpc
-					.add_direct(Address::AgentPrivileged, port, Rtt(0));
-				anyhow::Ok(())
+		let child = self
+			.spawn(SpawnOptions {
+				program: "setsid".to_owned(),
+				args,
+				stdin: StdioMode::Null,
+				stdout: StdioMode::Null,
+				stderr: StderrMode::Inherit,
+				..Default::default()
 			})
-			.await?;
-		Ok(())
+			.await
+			.context("spawning privileged agent")?;
+		let mut exit = ExitWatch::new(child);
+
+		let stream = loop {
+			if let Ok(stream) = self.open_socket(&link.sock).await {
+				break present_cookie(stream, &link.cookie).await?;
+			}
+			tokio::select! {
+				_ = tokio::time::sleep(PRIVILEGED_POLL) => {}
+				_ = exit.exited.wait_for(|gone| *gone) => {
+					bail!("privileged agent exited before accepting a connection");
+				}
+			}
+		};
+		let closed = self.attach_privileged(stream);
+		Ok(StartedPrivileged { link, closed, exit })
+	}
+
+	async fn reconnect_privileged(&self, link: &PrivilegedLink) -> Result<oneshot::Receiver<()>> {
+		let stream = self.open_socket(&link.sock).await?;
+		let stream = present_cookie(stream, &link.cookie).await?;
+		Ok(self.attach_privileged(stream))
+	}
+
+	fn attach_privileged(&self, stream: RemowtStream) -> oneshot::Receiver<()> {
+		let (reader, writer) = tokio::io::split(stream);
+		let (port, closed) = watched_port(reader, writer);
+		self.0.rpc.remove_direct(Address::AgentPrivileged);
+		self.0
+			.rpc
+			.add_direct(Address::AgentPrivileged, port, Rtt(0));
+		closed
+	}
+
+	async fn open_socket(&self, sock: &Utf8Path) -> Result<RemowtStream> {
+		Ok(match &self.0.transport {
+			Transport::Ssh { sess, .. } => RemowtStream::Ssh(
+				sess.get()
+					.channel_open_direct_streamlocal(sock.as_str())
+					.await?
+					.into_stream(),
+			),
+			Transport::Local { .. } => RemowtStream::Local(UnixStream::connect(sock).await?),
+		})
 	}
 
 	async fn is_root(&self) -> bool {
@@ -810,23 +941,21 @@ impl Remowt {
 
 		debug!("redialing ssh");
 		let new_sess = Arc::new(dial_ssh(&ctx.target, subs.clone()).await?);
-		let ch = match new_sess
-			.channel_open_direct_streamlocal(ctx.sock.as_str())
-			.await
-		{
-			Ok(ch) => ch,
+		let stream = match open_agent_socket(&new_sess, &ctx.sock, &ctx.cookie).await {
+			Ok(stream) => stream,
 			Err(e) => {
-				debug!("agent socket unavailable ({e}), respawning agent");
-				spawn_listen_agent(&new_sess, agent_path, &ctx.sock).await?;
-				connect_agent_socket(&new_sess, &ctx.sock).await?
+				debug!("agent socket unavailable ({e:#}), respawning agent");
+				spawn_listen_agent(&new_sess, agent_path, &ctx.sock, &ctx.cookie).await?;
+				connect_agent_socket(&new_sess, &ctx.sock, &ctx.cookie).await?
 			}
 		};
-		let (reader, writer) = tokio::io::split(ch.into_stream());
+		let (reader, writer) = tokio::io::split(stream);
 		let (port, closed) = watched_port(reader, writer);
 		sess.set(new_sess);
 		self.0.rpc.remove_direct(Address::Agent);
 		self.0.rpc.add_direct(Address::Agent, port, Rtt(0));
 		info!("agent link reconnected");
+		self.0.epoch.send_modify(|epoch| *epoch += 1);
 
 		if let Err(e) = self.reattach_iroh().await {
 			warn!("iroh ssh transport reattach failed: {e:#}");
@@ -876,6 +1005,54 @@ fn spawn_reconnect_supervisor(remowt: &Remowt, closed: oneshot::Receiver<()>) {
 				tokio::time::sleep(delay).await;
 				delay = (delay * 2).min(RECONNECT_MAX_BACKOFF);
 			};
+		}
+	});
+}
+
+fn spawn_privileged_supervisor(remowt: &Remowt, started: StartedPrivileged) {
+	let weak = Arc::downgrade(&remowt.0);
+	let mut epoch = remowt.0.epoch.subscribe();
+	tokio::spawn(async move {
+		let mut started = started;
+		loop {
+			let _ = (&mut started.closed).await;
+			warn!("privileged agent link lost, reconnecting");
+			let mut delay = Duration::from_secs(1);
+			loop {
+				let Some(inner) = weak.upgrade() else {
+					return;
+				};
+				let remowt = Remowt(inner);
+				let gone = started.exit.gone();
+				if gone {
+					warn!("privileged agent is gone, starting a new one");
+					match remowt.start_privileged().await {
+						Ok(fresh) => {
+							*remowt.0.elevated.lock().await = Some(fresh.link.clone());
+							started = fresh;
+							info!("privileged agent restarted");
+							break;
+						}
+						Err(e) => warn!("restarting the privileged agent failed: {e:#}"),
+					}
+				} else {
+					match remowt.reconnect_privileged(&started.link).await {
+						Ok(closed) => {
+							started.closed = closed;
+							info!("privileged agent link reconnected");
+							break;
+						}
+						Err(e) => debug!("privileged agent link reconnect failed: {e:#}"),
+					}
+				}
+				drop(remowt);
+				tokio::select! {
+					_ = tokio::time::sleep(delay) => {}
+					_ = epoch.changed() => {}
+					_ = started.exit.exited.wait_for(|gone| *gone), if !gone => {}
+				}
+				delay = (delay * 2).min(RECONNECT_MAX_BACKOFF);
+			}
 		}
 	});
 }

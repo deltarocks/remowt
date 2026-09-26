@@ -3,6 +3,7 @@ use std::io;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bifrostlink::Config;
 use bifrostlink::declarative::endpoints;
@@ -17,6 +18,8 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
 pub type ProcId = u64;
+
+const EXITED_RETENTION: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum StdioSpec {
@@ -200,6 +203,7 @@ impl Subprocess {
 			.insert(id, ChildState { pid, exit_rx });
 
 		debug!(id, pid, program, "subprocess spawned");
+		let children = self.children.clone();
 		tokio::spawn(async move {
 			let result = child.wait().await;
 			let code = match result {
@@ -210,6 +214,8 @@ impl Subprocess {
 				}
 			};
 			let _ = exit_tx.send(Some(code));
+			tokio::time::sleep(EXITED_RETENTION).await;
+			children.lock().expect("not poisoned").remove(&id);
 		});
 
 		Ok(id)
@@ -226,7 +232,6 @@ impl Subprocess {
 			.await
 			.map_err(|_| Error::Io("exit channel closed".to_owned()))?;
 		let code = rx.borrow().flatten();
-		self.children.lock().expect("not poisoned").remove(&id);
 		Ok(code)
 	}
 
@@ -235,6 +240,9 @@ impl Subprocess {
 		let pid = {
 			let map = self.children.lock().expect("not poisoned");
 			let entry = map.get(&id).ok_or(Error::NoSuchProcess)?;
+			if entry.exit_rx.borrow().is_some() {
+				return Ok(());
+			}
 			entry.pid
 		};
 		let sig = Signal::try_from(signal).map_err(|_| Error::BadSignal(signal))?;
@@ -248,7 +256,9 @@ where
 	R: tokio::io::AsyncRead + Unpin,
 {
 	let (_, mut sw) = tokio::io::split(sock);
-	let _ = tokio::io::copy(&mut from, &mut sw).await;
+	if tokio::io::copy(&mut from, &mut sw).await.is_err() {
+		let _ = tokio::io::copy(&mut from, &mut tokio::io::sink()).await;
+	}
 	let _ = sw.shutdown().await;
 }
 
@@ -282,9 +292,10 @@ async fn merge_to_sock(mut stdout: ChildStdout, mut stderr: ChildStderr, sock: T
 			}
 		}
 	});
+	let mut writable = true;
 	while let Some(chunk) = rx.recv().await {
-		if sw.write_all(&chunk).await.is_err() {
-			break;
+		if writable && sw.write_all(&chunk).await.is_err() {
+			writable = false;
 		}
 	}
 	let _ = out_pump.await;
