@@ -142,7 +142,7 @@ impl Subprocess {
 		if let StdioSpec::Tunnel(addr) = &stdin {
 			let sock = self
 				.dialer
-				.connect_tunnel(addr)
+				.connect_tunnel(addr, "proc-stdin")
 				.await
 				.map_err(|e| Error::Connect(e.to_string()))?;
 			let mut stdin_w = child.stdin.take().expect("piped");
@@ -160,7 +160,7 @@ impl Subprocess {
 			(StdioSpec::Tunnel(out_addr), StderrSpec::MergeWithStdout, Some(out), Some(err)) => {
 				let sock = self
 					.dialer
-					.connect_tunnel(out_addr)
+					.connect_tunnel(out_addr, "proc-output")
 					.await
 					.map_err(|e| Error::Connect(e.to_string()))?;
 				tokio::spawn(merge_to_sock(out, err, sock));
@@ -168,14 +168,14 @@ impl Subprocess {
 			(StdioSpec::Tunnel(out_addr), _, Some(out), err_opt) => {
 				let sock = self
 					.dialer
-					.connect_tunnel(out_addr)
+					.connect_tunnel(out_addr, "proc-stdout")
 					.await
 					.map_err(|e| Error::Connect(e.to_string()))?;
 				tokio::spawn(pump_to_sock(out, sock));
 				if let (StderrSpec::Tunnel(err_addr), Some(err)) = (&stderr, err_opt) {
 					let err_sock = self
 						.dialer
-						.connect_tunnel(err_addr)
+						.connect_tunnel(err_addr, "proc-stderr")
 						.await
 						.map_err(|e| Error::Connect(e.to_string()))?;
 					tokio::spawn(pump_to_sock(err, err_sock));
@@ -184,7 +184,7 @@ impl Subprocess {
 			(StdioSpec::Null, StderrSpec::Tunnel(err_addr), _, Some(err)) => {
 				let sock = self
 					.dialer
-					.connect_tunnel(err_addr)
+					.connect_tunnel(err_addr, "proc-stderr")
 					.await
 					.map_err(|e| Error::Connect(e.to_string()))?;
 				tokio::spawn(pump_to_sock(err, sock));

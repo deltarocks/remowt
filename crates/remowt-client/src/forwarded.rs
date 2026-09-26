@@ -5,6 +5,7 @@ use std::task::{Context, Poll};
 use anyhow::{Result, anyhow};
 use camino::Utf8PathBuf;
 use remowt_link_shared::iroh_tunnel::IrohBiStream;
+use remowt_link_shared::stream_ledger::Waiting;
 use russh::client::Msg;
 use russh::{Channel, ChannelStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -14,7 +15,7 @@ use tokio::sync::oneshot;
 pub enum RemowtListener {
 	Ssh(oneshot::Receiver<Channel<Msg>>),
 	Local(UnixListener, Utf8PathBuf),
-	Iroh(oneshot::Receiver<RemowtStream>),
+	Iroh(oneshot::Receiver<RemowtStream>, Waiting),
 }
 
 impl RemowtListener {
@@ -31,7 +32,7 @@ impl RemowtListener {
 				let _ = std::fs::remove_file(&path);
 				Ok(RemowtStream::Local(stream))
 			}
-			RemowtListener::Iroh(rx) => rx
+			RemowtListener::Iroh(rx, _waiting) => rx
 				.await
 				.map_err(|_| anyhow!("agent never opened the iroh tunnel")),
 		}

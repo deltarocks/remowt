@@ -12,6 +12,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use remowt_link_shared::iroh_tunnel::{DatagramRouter, IrohBiStream, SshTransport, TunnelAddr};
 use remowt_link_shared::plugin::PluginEndpointsClient;
 use remowt_link_shared::port::{child_port, watched_port};
+use remowt_link_shared::stream_ledger::Ledger;
 use remowt_link_shared::{Address, BifConfig};
 use russh::Channel;
 use russh::client::{Config, Handle, Handler, Msg, Session, connect};
@@ -363,7 +364,8 @@ struct IrohState {
 	conn: tokio::sync::OnceCell<iroh::endpoint::Connection>,
 	#[allow(dead_code)]
 	endpoint: Mutex<Option<iroh::Endpoint>>,
-	subs: Arc<Mutex<HashMap<u64, oneshot::Sender<RemowtStream>>>>,
+	subs: Arc<Mutex<HashMap<u64, (String, oneshot::Sender<RemowtStream>)>>>,
+	ledger: Ledger,
 	next_token: AtomicU64,
 	router: Mutex<Option<Arc<DatagramRouter>>>,
 	transport: Mutex<Option<Arc<SshTransport>>>,
@@ -674,9 +676,17 @@ impl Remowt {
 				.next_token
 				.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 			let (tx, rx) = oneshot::channel();
-			self.0.iroh.subs.lock().expect("lock").insert(token, tx);
+			{
+				let mut subs = self.0.iroh.subs.lock().expect("lock");
+				subs.retain(|_, (_, tx)| !tx.is_closed());
+				subs.insert(token, (hint.to_owned(), tx));
+			}
 			debug!(hint, token, "fast tunnel over iroh");
-			return Ok((RemowtListener::Iroh(rx), TunnelAddr::Iroh { token }));
+			let waiting = self.0.iroh.ledger.wait(hint);
+			return Ok((
+				RemowtListener::Iroh(rx, waiting),
+				TunnelAddr::Iroh { token },
+			));
 		}
 		debug!(hint, escalated, "fast tunnel over ssh forwarding");
 		let (listener, path) = self.bind_runtime_unix(hint).await?;
@@ -728,12 +738,14 @@ impl Remowt {
 		remowt_link_shared::iroh_tunnel::spawn_path_logger(conn.clone(), "client");
 
 		let subs = self.0.iroh.subs.clone();
+		let ledger = self.0.iroh.ledger.clone();
 		let accept_conn = conn.clone();
 		tokio::spawn(async move {
 			loop {
 				match accept_conn.accept_bi().await {
 					Ok((send, mut recv)) => {
 						let subs = subs.clone();
+						let ledger = ledger.clone();
 						tokio::spawn(async move {
 							let mut buf = [0u8; 8];
 							if tokio::io::AsyncReadExt::read_exact(&mut recv, &mut buf)
@@ -743,9 +755,17 @@ impl Remowt {
 								return;
 							}
 							let token = u64::from_be_bytes(buf);
-							let tx = subs.lock().expect("lock").remove(&token);
-							if let Some(tx) = tx {
-								let _ = tx.send(RemowtStream::Iroh(IrohBiStream::new(send, recv)));
+							let sub = subs.lock().expect("lock").remove(&token);
+							match sub {
+								Some((hint, tx)) if !tx.is_closed() => {
+									let held = ledger.hold(&hint);
+									let _ = tx
+										.send(RemowtStream::Iroh(IrohBiStream::new(send, recv, held)));
+								}
+								Some((hint, _)) => {
+									debug!(token, hint, "iroh stream arrived after its opener gave up")
+								}
+								None => debug!(token, "iroh stream arrived for an unknown token"),
 							}
 						});
 					}
@@ -761,6 +781,11 @@ impl Remowt {
 		*self.0.iroh.endpoint.lock().expect("lock") = Some(ep);
 		let _ = self.0.iroh.conn.set(conn);
 		Ok(())
+	}
+
+	pub fn tunnel_report(&self) -> Option<String> {
+		self.0.iroh.conn.get()?;
+		Some(self.0.iroh.ledger.report())
 	}
 
 	pub fn datagram_router(&self) -> Option<Arc<DatagramRouter>> {

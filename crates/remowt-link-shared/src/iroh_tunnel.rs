@@ -25,6 +25,8 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 use tracing::{debug, info, warn};
 
+use crate::stream_ledger::{Held, Ledger};
+
 // "rmwtssh"
 pub const REMOWT_SSH_TRANSPORT_ID: u64 = 0x_72_6d_77_74_73_73_68;
 
@@ -47,7 +49,7 @@ const PATH_MAX_IDLE: Duration = Duration::from_secs(15);
 
 /// How many bidirectional streams a peer may have open on one connection. Each nix daemon connection
 /// is one, and a run copying closures between machines wants dozens per host at once.
-const MAX_STREAMS: u32 = 1024;
+pub(crate) const MAX_STREAMS: u32 = 1024;
 
 /// How long to wait for stream credit before calling the link full. Opening is meant to be immediate,
 /// so anything approaching this is the peer's limit rather than a slow network.
@@ -499,11 +501,12 @@ impl CustomSender for SshSender {
 pub struct IrohBiStream {
 	send: SendStream,
 	recv: RecvStream,
+	held: Held,
 }
 
 impl IrohBiStream {
-	pub fn new(send: SendStream, recv: RecvStream) -> Self {
-		Self { send, recv }
+	pub fn new(send: SendStream, recv: RecvStream, held: Held) -> Self {
+		Self { send, recv, held }
 	}
 }
 
@@ -513,7 +516,23 @@ impl AsyncRead for IrohBiStream {
 		cx: &mut Context<'_>,
 		buf: &mut ReadBuf<'_>,
 	) -> Poll<io::Result<()>> {
-		AsyncRead::poll_read(Pin::new(&mut self.get_mut().recv), cx, buf)
+		let this = self.get_mut();
+		let wanted = buf.remaining() != 0;
+		let before = buf.filled().len();
+		let poll = AsyncRead::poll_read(Pin::new(&mut this.recv), cx, buf);
+		match &poll {
+			Poll::Ready(Ok(())) => {
+				let read = buf.filled().len() - before;
+				if read != 0 {
+					this.held.received(read);
+				} else if wanted {
+					this.held.peer_closed();
+				}
+			}
+			Poll::Ready(Err(_)) => this.held.peer_closed(),
+			Poll::Pending => {}
+		}
+		poll
 	}
 }
 
@@ -523,13 +542,25 @@ impl AsyncWrite for IrohBiStream {
 		cx: &mut Context<'_>,
 		buf: &[u8],
 	) -> Poll<io::Result<usize>> {
-		AsyncWrite::poll_write(Pin::new(&mut self.get_mut().send), cx, buf)
+		let this = self.get_mut();
+		let poll = AsyncWrite::poll_write(Pin::new(&mut this.send), cx, buf);
+		match &poll {
+			Poll::Ready(Ok(written)) => this.held.sent(*written),
+			Poll::Ready(Err(_)) => this.held.peer_closed(),
+			Poll::Pending => {}
+		}
+		poll
 	}
 	fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
 		AsyncWrite::poll_flush(Pin::new(&mut self.get_mut().send), cx)
 	}
 	fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		AsyncWrite::poll_shutdown(Pin::new(&mut self.get_mut().send), cx)
+		let this = self.get_mut();
+		let poll = AsyncWrite::poll_shutdown(Pin::new(&mut this.send), cx);
+		if poll.is_ready() {
+			this.held.closed();
+		}
+		poll
 	}
 }
 
@@ -580,6 +611,7 @@ impl AsyncWrite for TunnelStream {
 pub struct TunnelDialer {
 	conn: watch::Sender<Option<Connection>>,
 	router: Arc<Mutex<Option<Arc<DatagramRouter>>>>,
+	ledger: Ledger,
 }
 
 impl Default for TunnelDialer {
@@ -594,6 +626,7 @@ impl TunnelDialer {
 		Self {
 			conn,
 			router: Arc::new(Mutex::new(None)),
+			ledger: Ledger::default(),
 		}
 	}
 
@@ -606,14 +639,18 @@ impl TunnelDialer {
 		self.router.lock().expect("lock").clone()
 	}
 
-	pub async fn connect_tunnel(&self, addr: &TunnelAddr) -> io::Result<TunnelStream> {
+	pub async fn connect_tunnel(
+		&self,
+		addr: &TunnelAddr,
+		purpose: &str,
+	) -> io::Result<TunnelStream> {
 		match addr {
 			TunnelAddr::Unix(path) => {
-				debug!(%path, "tunnel over forwarded unix socket");
+				debug!(%path, purpose, "tunnel over forwarded unix socket");
 				Ok(TunnelStream::Unix(UnixStream::connect(path).await?))
 			}
 			TunnelAddr::Iroh { token } => {
-				debug!(token, "tunnel over iroh");
+				debug!(token, purpose, "tunnel over iroh");
 				let mut rx = self.conn.subscribe();
 				let conn =
 					tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|c| c.is_some()))
@@ -626,19 +663,23 @@ impl TunnelDialer {
 				// exception is the whole problem: past the peer's concurrent stream limit it simply waits
 				// for credit, with nothing to say why and no bound on how long. A caller cannot tell that
 				// apart from a slow host, so it waits forever on what is really a full link.
+				let waiting = self.ledger.wait(purpose);
 				let (mut send, recv) = tokio::time::timeout(OPEN_STREAM_TIMEOUT, conn.open_bi())
 					.await
 					.map_err(|_| {
 						io::Error::other(format!(
 							"no stream to the peer within {OPEN_STREAM_TIMEOUT:?}; its concurrent \
-							 stream limit is reached and nothing is releasing one"
+							 stream limit is reached and nothing is releasing one [agent side: {}]",
+							self.ledger.report()
 						))
 					})?
 					.map_err(io::Error::other)?;
+				drop(waiting);
+				let held = self.ledger.hold(purpose);
 				send.write_all(&token.to_be_bytes())
 					.await
 					.map_err(io::Error::other)?;
-				Ok(TunnelStream::Iroh(IrohBiStream::new(send, recv)))
+				Ok(TunnelStream::Iroh(IrohBiStream::new(send, recv, held)))
 			}
 		}
 	}

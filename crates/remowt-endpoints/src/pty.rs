@@ -111,7 +111,7 @@ impl Pty {
 			.expect("not poisoned")
 			.insert(id, resize_fd);
 
-		let sock = match self.dialer.connect_tunnel(&tunnel).await {
+		let sock = match self.dialer.connect_tunnel(&tunnel, "pty").await {
 			Ok(s) => s,
 			Err(e) => {
 				self.shells.lock().expect("not poisoned").remove(&id);

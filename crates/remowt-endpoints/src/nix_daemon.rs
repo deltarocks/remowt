@@ -43,7 +43,7 @@ impl NixDaemon {
 		// host ends up with hundreds of them and no way to recover.
 		let tunnel = self
 			.dialer
-			.connect_tunnel(&tunnel)
+			.connect_tunnel(&tunnel, "nix-daemon")
 			.await
 			.map_err(|e| Error::Tunnel(e.to_string()))?;
 		let mut child = Command::new(program.as_deref().unwrap_or("nix-daemon"))

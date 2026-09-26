@@ -44,7 +44,7 @@ impl Forward {
 	async fn connect_tcp(&self, tunnel: TunnelAddr, addr: String) -> Result<(), Error> {
 		let stream = self
 			.dialer
-			.connect_tunnel(&tunnel)
+			.connect_tunnel(&tunnel, "forward-tcp")
 			.await
 			.map_err(|e| Error::Tunnel(e.to_string()))?;
 		let tcp = TcpStream::connect(&addr)
@@ -112,7 +112,7 @@ impl Forward {
 	async fn connect_unix(&self, tunnel: TunnelAddr, path: String) -> Result<(), Error> {
 		let stream = self
 			.dialer
-			.connect_tunnel(&tunnel)
+			.connect_tunnel(&tunnel, "forward-unix")
 			.await
 			.map_err(|e| Error::Tunnel(e.to_string()))?;
 		let unix = UnixStream::connect(&path)
