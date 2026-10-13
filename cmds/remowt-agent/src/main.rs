@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use bifrostlink::Rpc;
 use bifrostlink::declarative::RemoteEndpoints;
-use bifrostlink_ports::stdio::from_stdio;
 use bifrostlink_ports::unix_socket::from_socket;
 use clap::Parser;
 use remowt_endpoints::{
@@ -390,10 +389,15 @@ async fn main_real_agent(
 		std::env::set_var(gateway::SOCKET_ENV, &gateway_socket);
 	}
 
+	let mut stdio_closed = None;
 	if listen.is_none() {
 		let port = match path {
 			Some(path) => from_socket(UnixStream::connect(path).await?),
-			None => from_stdio(),
+			None => {
+				let (port, closed) = watched_port(tokio::io::stdin(), tokio::io::stdout());
+				stdio_closed = Some(closed);
+				port
+			}
 		};
 		rpc.add_direct(Address::User, port, bifrostlink::Rtt(0));
 	}
@@ -427,7 +431,16 @@ async fn main_real_agent(
 			let cookie_hash = cookie_hash.context("--listen needs --cookie-hash")?;
 			serve_client_socket(rpc, listen, cookie_hash).await
 		}
-		None => pending().await,
+		None => {
+			match stdio_closed {
+				Some(closed) => {
+					let _ = closed.await;
+					debug!("client link closed, exiting");
+				}
+				None => pending().await,
+			}
+			Ok(())
+		}
 	}
 }
 
