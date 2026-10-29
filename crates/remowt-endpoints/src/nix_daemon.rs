@@ -1,11 +1,15 @@
+use std::io::Write as _;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 
 use bifrostlink::Config;
 use bifrostlink::declarative::endpoints;
+use camino::Utf8PathBuf;
 use remowt_link_shared::iroh_tunnel::{TunnelAddr, TunnelDialer};
 use serde::{Deserialize, Serialize};
 use std::result::Result;
+use tempfile::TempPath;
 use tokio::io::{self, AsyncWriteExt as _};
 use tokio::process::Command;
 
@@ -26,6 +30,25 @@ pub enum Error {
 	DaemonUnavailable(String),
 	#[error("tunnel socket unavailable: {0}")]
 	Tunnel(String),
+	#[error("staging netrc failed: {0}")]
+	Netrc(String),
+}
+
+fn stage_netrc(contents: &str) -> Result<(TempPath, Utf8PathBuf), Error> {
+	let dir = std::env::var_os("XDG_RUNTIME_DIR")
+		.filter(|dir| !dir.is_empty())
+		.map(PathBuf::from)
+		.unwrap_or_else(std::env::temp_dir);
+	let mut file = tempfile::Builder::new()
+		.prefix("remowt-netrc.")
+		.tempfile_in(dir)
+		.map_err(|e| Error::Netrc(e.to_string()))?;
+	file.write_all(contents.as_bytes())
+		.map_err(|e| Error::Netrc(e.to_string()))?;
+	let path = file.into_temp_path();
+	let utf8 =
+		Utf8PathBuf::try_from(path.to_path_buf()).map_err(|e| Error::Netrc(e.to_string()))?;
+	Ok((path, utf8))
 }
 
 #[endpoints(ns = 4)]
@@ -35,8 +58,9 @@ impl NixDaemon {
 		&self,
 		store: String,
 		program: Option<String>,
+		netrc: Option<String>,
 		tunnel: TunnelAddr,
-	) -> Result<(), Error> {
+	) -> Result<Option<Utf8PathBuf>, Error> {
 		// Dial before spawning. The tunnel is the part that can fail or block - it needs a stream on a
 		// link with a finite budget - and a daemon spawned first is a daemon left behind when it does.
 		// A caller that gives up and retries then adds one process per attempt, which is how a busy
@@ -46,6 +70,7 @@ impl NixDaemon {
 			.connect_tunnel(&tunnel, "nix-daemon")
 			.await
 			.map_err(|e| Error::Tunnel(e.to_string()))?;
+		let (netrc, netrc_path) = netrc.as_deref().map(stage_netrc).transpose()?.unzip();
 		let mut child = Command::new(program.as_deref().unwrap_or("nix-daemon"))
 			.arg("--stdio")
 			.arg("--store")
@@ -71,7 +96,8 @@ impl NixDaemon {
 			};
 			tokio::join!(to_child, from_child);
 			let _ = child.wait().await;
+			drop(netrc);
 		});
-		Ok(())
+		Ok(netrc_path)
 	}
 }
