@@ -18,11 +18,13 @@ use remowt_link_shared::session_cookie::SessionCookie;
 use remowt_link_shared::stream_ledger::Ledger;
 use remowt_link_shared::{Address, BifConfig};
 use russh::client::{Config, Handle, Handler, Msg, Session, connect};
-use russh::{Channel, ChannelStream};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
-use russh::keys::check_known_hosts;
 use russh::keys::ssh_key::PublicKey;
+use russh::keys::{
+	PrivateKeyWithHashAlg, check_known_hosts, check_known_hosts_path, load_secret_key,
+};
+use russh::{Channel, ChannelStream};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
@@ -213,6 +215,7 @@ pub struct SshHandler {
 	host: String,
 	port: u16,
 	subs: Subs,
+	known_hosts: Option<PathBuf>,
 }
 impl Handler for SshHandler {
 	type Error = russh::Error;
@@ -220,7 +223,10 @@ impl Handler for SshHandler {
 		&mut self,
 		server_public_key: &PublicKey,
 	) -> Result<bool, Self::Error> {
-		Ok(check_known_hosts(&self.host, self.port, server_public_key)?)
+		Ok(match &self.known_hosts {
+			Some(path) => check_known_hosts_path(&self.host, self.port, server_public_key, path)?,
+			None => check_known_hosts(&self.host, self.port, server_public_key)?,
+		})
 	}
 	async fn server_channel_open_forwarded_streamlocal(
 		&mut self,
@@ -256,10 +262,18 @@ impl SshSession {
 	}
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SshOptions {
+	pub identity: Option<PathBuf>,
+	pub known_hosts: Option<PathBuf>,
+	pub disable_iroh: bool,
+}
+
 struct SshTarget {
 	hostname: String,
 	port: u16,
 	user: String,
+	options: SshOptions,
 }
 
 struct ReconnectCtx {
@@ -321,12 +335,29 @@ async fn dial_ssh(target: &SshTarget, subs: Subs) -> Result<Handle<SshHandler>> 
 			host: target.hostname.clone(),
 			port: target.port,
 			subs,
+			known_hosts: target.options.known_hosts.clone(),
 		},
 	)
 	.await?;
 
-	let mut agent = AgentClient::connect_env().await?;
 	let rsa_hash = sess.best_supported_rsa_hash().await?.flatten();
+	if let Some(identity) = &target.options.identity {
+		let key = load_secret_key(identity, None)
+			.with_context(|| format!("loading ssh key {}", identity.display()))?;
+		let auth = sess
+			.authenticate_publickey(
+				target.user.clone(),
+				PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash),
+			)
+			.await?;
+		ensure!(
+			auth.success(),
+			"ssh authentication with {} failed",
+			identity.display()
+		);
+		return Ok(sess);
+	}
+	let mut agent = AgentClient::connect_env().await?;
 	let mut authenticated = false;
 	for ident in agent.request_identities().await? {
 		let AgentIdentity::PublicKey { key, .. } = ident else {
@@ -456,6 +487,16 @@ impl Remowt {
 	/// Connect to the remote host over ssh, detect the architecture and deploy the required
 	/// agent binary.
 	pub async fn connect(host: &str, bundle: &AgentBundle, remowt_user: String) -> Result<Self> {
+		Self::connect_with(host, bundle, remowt_user, SshOptions::default()).await
+	}
+
+	pub async fn connect_with(
+		host: &str,
+		bundle: &AgentBundle,
+		remowt_user: String,
+		options: SshOptions,
+	) -> Result<Self> {
+		let disable_iroh = options.disable_iroh;
 		let (user_override, host) = match host.split_once('@') {
 			Some((user, host)) => (Some(user.to_owned()), host),
 			None => (None, host),
@@ -475,6 +516,7 @@ impl Remowt {
 			hostname,
 			port,
 			user,
+			options,
 		};
 
 		let subs: Subs = Arc::new(Mutex::new(HashMap::new()));
@@ -537,7 +579,9 @@ impl Remowt {
 			iroh: IrohState::default(),
 			reconnect,
 		}));
-		remowt.setup_iroh().await;
+		if !disable_iroh {
+			remowt.setup_iroh().await;
+		}
 		if let Some(closed) = agent_closed {
 			spawn_reconnect_supervisor(&remowt, closed);
 		}
@@ -644,10 +688,9 @@ impl Remowt {
 			),
 		};
 		let link = PrivilegedLink {
-			sock: self.runtime_dir().join(format!(
-				"remowt-agent-privileged-{}.sock",
-				Uuid::new_v4()
-			)),
+			sock: self
+				.runtime_dir()
+				.join(format!("remowt-agent-privileged-{}.sock", Uuid::new_v4())),
 			cookie: SessionCookie::generate(),
 		};
 
@@ -890,11 +933,15 @@ impl Remowt {
 							match sub {
 								Some((hint, tx)) if !tx.is_closed() => {
 									let held = ledger.hold(&hint);
-									let _ = tx
-										.send(RemowtStream::Iroh(IrohBiStream::new(send, recv, held)));
+									let _ = tx.send(RemowtStream::Iroh(IrohBiStream::new(
+										send, recv, held,
+									)));
 								}
 								Some((hint, _)) => {
-									debug!(token, hint, "iroh stream arrived after its opener gave up")
+									debug!(
+										token,
+										hint, "iroh stream arrived after its opener gave up"
+									)
 								}
 								None => debug!(token, "iroh stream arrived for an unknown token"),
 							}

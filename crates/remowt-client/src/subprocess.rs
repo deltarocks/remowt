@@ -77,7 +77,10 @@ impl RemowtChild {
 			loop {
 				match client.wait(id).await {
 					Err(remowt_link_shared::Error::ListenerDead) => {
-						warn!(id, "lost the agent link while waiting for a process, asking again");
+						warn!(
+							id,
+							"lost the agent link while waiting for a process, asking again"
+						);
 					}
 					Err(e) => return Err(e.into()),
 					Ok(result) => return result.map_err(|e| anyhow!("agent wait failed: {e}")),
