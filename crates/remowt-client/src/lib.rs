@@ -17,12 +17,12 @@ use remowt_link_shared::port::{child_port, watched_port};
 use remowt_link_shared::session_cookie::SessionCookie;
 use remowt_link_shared::stream_ledger::Ledger;
 use remowt_link_shared::{Address, BifConfig};
-use russh::client::{Config, Handle, Handler, Msg, Session, connect};
+use russh::client::{ChannelOpenHandle, Config, Handle, Handler, Msg, Session, connect};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
-use russh::keys::ssh_key::PublicKey;
 use russh::keys::{
-	PrivateKeyWithHashAlg, check_known_hosts, check_known_hosts_path, load_secret_key,
+	PrivateKeyWithHashAlg, PublicKeyOrCertificate, check_known_hosts, check_known_hosts_path,
+	load_secret_key,
 };
 use russh::{Channel, ChannelStream};
 use tempfile::TempDir;
@@ -221,17 +221,21 @@ impl Handler for SshHandler {
 	type Error = russh::Error;
 	async fn check_server_key(
 		&mut self,
-		server_public_key: &PublicKey,
+		server_public_key: &PublicKeyOrCertificate,
 	) -> Result<bool, Self::Error> {
+		let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key else {
+			return Ok(false);
+		};
 		Ok(match &self.known_hosts {
-			Some(path) => check_known_hosts_path(&self.host, self.port, server_public_key, path)?,
-			None => check_known_hosts(&self.host, self.port, server_public_key)?,
+			Some(path) => check_known_hosts_path(&self.host, self.port, key, path)?,
+			None => check_known_hosts(&self.host, self.port, key)?,
 		})
 	}
 	async fn server_channel_open_forwarded_streamlocal(
 		&mut self,
 		channel: Channel<Msg>,
 		socket_path: &str,
+		reply: ChannelOpenHandle,
 		_session: &mut Session,
 	) -> Result<(), Self::Error> {
 		let Some(ch) = self
@@ -242,6 +246,7 @@ impl Handler for SshHandler {
 		else {
 			return Err(russh::Error::WrongChannel);
 		};
+		reply.accept().await;
 		let _ = ch.send(channel);
 		Ok(())
 	}
