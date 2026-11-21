@@ -23,7 +23,6 @@ use remowt_link_shared::generated::remowt::{
 	systemd::service::Server as _,
 };
 use remowt_link_shared::iroh_tunnel::TunnelDialer;
-use remowt_link_shared::pipe;
 use remowt_link_shared::port::watched_port;
 use remowt_link_shared::session_cookie::{self, CookieHash};
 use remowt_link_shared::{Address, BifConfig, gateway};
@@ -340,8 +339,6 @@ async fn main_real_agent(
 	let rpc = Rpc::<BifConfig>::new(address);
 
 	let dialer = Arc::new(TunnelDialer::new());
-	rpc.add_pipe_provider(pipe::IROH, 20, pipe::IrohConnector(dialer.clone()));
-	rpc.add_pipe_provider(pipe::UNIX, 10, pipe::UnixConnector);
 	Fs::new().register_endpoints(&rpc);
 	Systemd.register_endpoints(&rpc);
 	Pty::new().register_endpoints(&rpc);

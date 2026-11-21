@@ -3,7 +3,6 @@ use std::env;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -11,7 +10,6 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use bifrostlink::{Remote, Rpc, Rtt};
 use camino::{Utf8Path, Utf8PathBuf};
 use remowt_link_shared::iroh_tunnel::{DatagramRouter, IrohBiStream, SshTransport};
-use remowt_link_shared::pipe;
 pub use remowt_link_shared::pipe::{Pipe, PipeAccept, PipeStream};
 use remowt_link_shared::plugin::PluginEndpointsClient;
 use remowt_link_shared::port::{child_port, watched_port};
@@ -40,7 +38,6 @@ use uuid::Uuid;
 
 pub mod editor;
 mod forwarded;
-mod pipes;
 mod shell;
 mod ssh_exec;
 mod subprocess;
@@ -479,7 +476,6 @@ struct IrohState {
 	endpoint: Mutex<Option<iroh::Endpoint>>,
 	subs: Arc<Mutex<HashMap<u64, (String, oneshot::Sender<IrohBiStream>)>>>,
 	ledger: Ledger,
-	next_token: AtomicU64,
 	router: Mutex<Option<Arc<DatagramRouter>>>,
 	transport: Mutex<Option<Arc<SshTransport>>>,
 }
@@ -605,7 +601,6 @@ impl Remowt {
 			iroh: IrohState::default(),
 			reconnect,
 		}));
-		remowt.add_pipe_providers();
 		if !disable_iroh {
 			remowt.setup_iroh().await;
 		}
@@ -648,7 +643,6 @@ impl Remowt {
 			iroh: IrohState::default(),
 			reconnect: None,
 		}));
-		remowt.add_pipe_providers();
 		Ok(remowt)
 	}
 
@@ -874,21 +868,6 @@ impl Remowt {
 			Address::Agent
 		};
 		Ok(self.0.rpc.remote(to).pipe(hint).await?)
-	}
-
-	fn add_pipe_providers(&self) {
-		if matches!(self.0.transport, Transport::Ssh { .. }) {
-			self.0.rpc.add_pipe_provider(
-				pipe::IROH,
-				20,
-				pipes::IrohOffer(Arc::downgrade(&self.0)),
-			);
-		}
-		self.0.rpc.add_pipe_provider(
-			pipe::UNIX,
-			10,
-			pipes::UnixOffer(Arc::downgrade(&self.0)),
-		);
 	}
 
 	async fn setup_iroh(&self) {
