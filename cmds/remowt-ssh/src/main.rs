@@ -17,7 +17,7 @@ use remowt_ui_prompt::auto::AutoPrompter;
 use remowt_ui_prompt::bifrost::serve_prompts;
 use remowt_ui_prompt::{PrependSourcePrompter, Source};
 use tokio::io::unix::AsyncFd;
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::debug;
 use tracing_subscriber::EnvFilter;
@@ -120,7 +120,11 @@ async fn run_shell(conn: &Remowt, escalate: bool) -> anyhow::Result<()> {
 
 	let (mut from_remote, mut to_remote) = tokio::io::split(stream);
 	let mut stdin = AsyncStdin::new()?;
-	let mut stdout = tokio::io::stdout();
+	let mut stdout: Pin<Box<dyn AsyncWrite + Send>> = match AsyncStdout::new() {
+		Ok(stdout) => Box::pin(stdout),
+		Err(e) if e.raw_os_error() == Some(libc::EPERM) => Box::pin(tokio::io::stdout()),
+		Err(e) => return Err(e.into()),
+	};
 
 	tokio::select! {
 		r = tokio::io::copy(&mut from_remote, &mut stdout) => { r?; }
@@ -193,6 +197,72 @@ impl AsyncRead for AsyncStdin {
 				Err(_would_block) => continue,
 			}
 		}
+	}
+}
+
+struct AsyncStdout {
+	fd: AsyncFd<RawFd>,
+	original_flags: i32,
+}
+
+impl AsyncStdout {
+	fn new() -> io::Result<Self> {
+		let raw = libc::STDOUT_FILENO;
+		let original_flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+		if original_flags < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		if unsafe { libc::fcntl(raw, libc::F_SETFL, original_flags | libc::O_NONBLOCK) } < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		match AsyncFd::new(raw) {
+			Ok(fd) => Ok(Self { fd, original_flags }),
+			Err(e) => {
+				unsafe { libc::fcntl(raw, libc::F_SETFL, original_flags) };
+				Err(e)
+			}
+		}
+	}
+}
+
+impl Drop for AsyncStdout {
+	fn drop(&mut self) {
+		unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFL, self.original_flags) };
+	}
+}
+
+impl AsyncWrite for AsyncStdout {
+	fn poll_write(
+		self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<io::Result<usize>> {
+		let this = self.get_mut();
+		loop {
+			let mut guard = match this.fd.poll_write_ready(cx) {
+				Poll::Ready(Ok(g)) => g,
+				Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+				Poll::Pending => return Poll::Pending,
+			};
+			let res = guard.try_io(|inner| {
+				let n = unsafe { libc::write(*inner.get_ref(), buf.as_ptr().cast(), buf.len()) };
+				if n < 0 {
+					Err(io::Error::last_os_error())
+				} else {
+					Ok(n as usize)
+				}
+			});
+			match res {
+				Ok(r) => return Poll::Ready(r),
+				Err(_would_block) => continue,
+			}
+		}
+	}
+	fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		Poll::Ready(Ok(()))
+	}
+	fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		Poll::Ready(Ok(()))
 	}
 }
 
