@@ -56,6 +56,7 @@ fn sh_quote(s: impl AsRef<str>) -> String {
 const ESCALATORS: [(&str, &[&str]); 2] = [("run0", &["--background=", "--pipe"]), ("sudo", &[])];
 
 const IROH_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+const SSH_WINDOW: u32 = 16 << 20;
 const AGENT_SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PRIVILEGED_POLL: Duration = Duration::from_millis(150);
 const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -330,6 +331,7 @@ struct StartedPrivileged {
 async fn dial_ssh(target: &SshTarget, subs: Subs) -> Result<Handle<SshHandler>> {
 	let config = Config {
 		nodelay: true,
+		window_size: SSH_WINDOW,
 		..Config::default()
 	};
 	let mut sess = connect(
