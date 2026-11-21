@@ -10,6 +10,7 @@ mod errors;
 mod fs;
 pub mod gateway;
 pub mod iroh_tunnel;
+pub mod pipe;
 pub mod port;
 pub mod session_cookie;
 pub mod stream_ledger;
@@ -29,8 +30,6 @@ pub mod pds_native;
 	clippy::all
 )]
 pub mod generated;
-
-pub use generated::remowt::{IrohAddr, TunnelAddr};
 
 #[derive(Clone, Serialize, Hash, Eq, Debug, PartialEq, Deserialize)]
 pub enum Address {

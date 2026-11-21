@@ -18,7 +18,6 @@ use iroh::endpoint::{
 use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_base::CustomAddr;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 use tracing::{debug, info, warn};
@@ -29,8 +28,6 @@ use crate::stream_ledger::{Held, Ledger};
 pub const REMOWT_SSH_TRANSPORT_ID: u64 = 0x_72_6d_77_74_73_73_68;
 
 pub const REMOWT_ALPN: &[u8] = b"remowt/tunnel/0";
-
-pub use crate::{IrohAddr, TunnelAddr};
 
 pub fn ssh_custom_addr(id: EndpointId) -> CustomAddr {
 	CustomAddr::from((REMOWT_SSH_TRANSPORT_ID, &id.as_bytes()[..]))
@@ -558,49 +555,6 @@ impl AsyncWrite for IrohBiStream {
 	}
 }
 
-pub enum TunnelStream {
-	Unix(UnixStream),
-	Iroh(IrohBiStream),
-}
-
-impl AsyncRead for TunnelStream {
-	fn poll_read(
-		self: Pin<&mut Self>,
-		cx: &mut Context<'_>,
-		buf: &mut ReadBuf<'_>,
-	) -> Poll<io::Result<()>> {
-		match self.get_mut() {
-			TunnelStream::Unix(s) => Pin::new(s).poll_read(cx, buf),
-			TunnelStream::Iroh(s) => Pin::new(s).poll_read(cx, buf),
-		}
-	}
-}
-
-impl AsyncWrite for TunnelStream {
-	fn poll_write(
-		self: Pin<&mut Self>,
-		cx: &mut Context<'_>,
-		buf: &[u8],
-	) -> Poll<io::Result<usize>> {
-		match self.get_mut() {
-			TunnelStream::Unix(s) => Pin::new(s).poll_write(cx, buf),
-			TunnelStream::Iroh(s) => Pin::new(s).poll_write(cx, buf),
-		}
-	}
-	fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		match self.get_mut() {
-			TunnelStream::Unix(s) => Pin::new(s).poll_flush(cx),
-			TunnelStream::Iroh(s) => Pin::new(s).poll_flush(cx),
-		}
-	}
-	fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		match self.get_mut() {
-			TunnelStream::Unix(s) => Pin::new(s).poll_shutdown(cx),
-			TunnelStream::Iroh(s) => Pin::new(s).poll_shutdown(cx),
-		}
-	}
-}
-
 #[derive(Clone)]
 pub struct TunnelDialer {
 	conn: watch::Sender<Option<Connection>>,
@@ -640,51 +594,39 @@ impl TunnelDialer {
 			.is_some_and(|c| c.close_reason().is_none())
 	}
 
-	pub async fn connect_tunnel(
-		&self,
-		addr: &TunnelAddr,
-		purpose: &str,
-	) -> io::Result<TunnelStream> {
-		match addr {
-			TunnelAddr::Unix(path) => {
-				debug!(%path, purpose, "tunnel over forwarded unix socket");
-				Ok(TunnelStream::Unix(UnixStream::connect(path).await?))
-			}
-			TunnelAddr::Iroh(IrohAddr { token }) => {
-				debug!(token, purpose, "tunnel over iroh");
-				let mut rx = self.conn.subscribe();
-				let conn = tokio::time::timeout(
-					Duration::from_secs(5),
-					rx.wait_for(|c| c.as_ref().is_some_and(|c| c.close_reason().is_none())),
-				)
-				.await
-				.map_err(|_| io::Error::other("timed out waiting for iroh connection"))?
-				.map_err(|_| io::Error::other("iroh connection channel closed"))?
-				.clone()
-				.expect("is_some");
-				// `open_bi` is documented as instantaneous "unless blocked by flow control", and that
-				// exception is the whole problem: past the peer's concurrent stream limit it simply waits
-				// for credit, with nothing to say why and no bound on how long. A caller cannot tell that
-				// apart from a slow host, so it waits forever on what is really a full link.
-				let waiting = self.ledger.wait(purpose);
-				let (mut send, recv) = tokio::time::timeout(OPEN_STREAM_TIMEOUT, conn.open_bi())
-					.await
-					.map_err(|_| {
-						io::Error::other(format!(
-							"no stream to the peer within {OPEN_STREAM_TIMEOUT:?}; its concurrent \
-							 stream limit is reached and nothing is releasing one [agent side: {}]",
-							self.ledger.report()
-						))
-					})?
-					.map_err(io::Error::other)?;
-				drop(waiting);
-				let held = self.ledger.hold(purpose);
-				send.write_all(&token.to_be_bytes())
-					.await
-					.map_err(io::Error::other)?;
-				Ok(TunnelStream::Iroh(IrohBiStream::new(send, recv, held)))
-			}
-		}
+	pub async fn open_iroh(&self, token: u64, purpose: &str) -> io::Result<IrohBiStream> {
+		debug!(token, purpose, "tunnel over iroh");
+		let mut rx = self.conn.subscribe();
+		let conn = tokio::time::timeout(
+			Duration::from_secs(5),
+			rx.wait_for(|c| c.as_ref().is_some_and(|c| c.close_reason().is_none())),
+		)
+		.await
+		.map_err(|_| io::Error::other("timed out waiting for iroh connection"))?
+		.map_err(|_| io::Error::other("iroh connection channel closed"))?
+		.clone()
+		.expect("is_some");
+		// `open_bi` is documented as instantaneous "unless blocked by flow control", and that
+		// exception is the whole problem: past the peer's concurrent stream limit it simply waits
+		// for credit, with nothing to say why and no bound on how long. A caller cannot tell that
+		// apart from a slow host, so it waits forever on what is really a full link.
+		let waiting = self.ledger.wait(purpose);
+		let (mut send, recv) = tokio::time::timeout(OPEN_STREAM_TIMEOUT, conn.open_bi())
+			.await
+			.map_err(|_| {
+				io::Error::other(format!(
+					"no stream to the peer within {OPEN_STREAM_TIMEOUT:?}; its concurrent \
+					 stream limit is reached and nothing is releasing one [agent side: {}]",
+					self.ledger.report()
+				))
+			})?
+			.map_err(io::Error::other)?;
+		drop(waiting);
+		let held = self.ledger.hold(purpose);
+		send.write_all(&token.to_be_bytes())
+			.await
+			.map_err(io::Error::other)?;
+		Ok(IrohBiStream::new(send, recv, held))
 	}
 }
 
@@ -976,10 +918,7 @@ mod tests {
 			u64::from_be_bytes(buf)
 		});
 
-		let _stream = dialer
-			.connect_tunnel(&TunnelAddr::Iroh(IrohAddr { token: 42 }), "test")
-			.await
-			.expect("connect_tunnel");
+		let _stream = dialer.open_iroh(42, "test").await.expect("open_iroh");
 		let token = tokio::time::timeout(Duration::from_secs(5), acceptor)
 			.await
 			.expect("token timed out")

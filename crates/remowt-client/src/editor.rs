@@ -31,7 +31,7 @@ impl EditorBackend for SshEditor {
 				tokio::spawn(async move {
 					// Rides the iroh fast tunnel when established, else an
 					// ssh-forwarded unix socket.
-					let (forwarded, tunnel) = match conn.bind_fast_tunnel("editor", false).await {
+					let (tunnel, forwarded) = match conn.pipe(false, "editor").await {
 						Ok(v) => v,
 						Err(e) => {
 							error!("editor: bind tunnel failed: {e}");
@@ -95,7 +95,7 @@ impl EditorBackend for SshEditor {
 				let conn = conn.clone();
 				let addr = addr.clone();
 				tokio::spawn(async move {
-					let (forwarded, tunnel) = match conn.bind_fast_tunnel("forward", false).await {
+					let (tunnel, forwarded) = match conn.pipe(false, "forward").await {
 						Ok(v) => v,
 						Err(e) => {
 							error!("forward: bind tunnel failed: {e}");

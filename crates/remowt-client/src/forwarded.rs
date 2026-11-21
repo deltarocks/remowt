@@ -4,8 +4,6 @@ use std::task::{Context, Poll};
 
 use anyhow::{Result, anyhow};
 use camino::Utf8PathBuf;
-use remowt_link_shared::iroh_tunnel::IrohBiStream;
-use remowt_link_shared::stream_ledger::Waiting;
 use russh::client::Msg;
 use russh::{Channel, ChannelStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -15,7 +13,6 @@ use tokio::sync::oneshot;
 pub enum RemowtListener {
 	Ssh(oneshot::Receiver<Channel<Msg>>),
 	Local(UnixListener, Utf8PathBuf),
-	Iroh(oneshot::Receiver<RemowtStream>, Waiting),
 }
 
 impl RemowtListener {
@@ -32,9 +29,6 @@ impl RemowtListener {
 				let _ = std::fs::remove_file(&path);
 				Ok(RemowtStream::Local(stream))
 			}
-			RemowtListener::Iroh(rx, _waiting) => rx
-				.await
-				.map_err(|_| anyhow!("agent never opened the iroh tunnel")),
 		}
 	}
 }
@@ -42,7 +36,6 @@ impl RemowtListener {
 pub enum RemowtStream {
 	Ssh(ChannelStream<Msg>),
 	Local(UnixStream),
-	Iroh(IrohBiStream),
 }
 
 impl AsyncRead for RemowtStream {
@@ -54,7 +47,6 @@ impl AsyncRead for RemowtStream {
 		match self.get_mut() {
 			RemowtStream::Ssh(s) => Pin::new(s).poll_read(cx, buf),
 			RemowtStream::Local(s) => Pin::new(s).poll_read(cx, buf),
-			RemowtStream::Iroh(s) => Pin::new(s).poll_read(cx, buf),
 		}
 	}
 }
@@ -68,7 +60,6 @@ impl AsyncWrite for RemowtStream {
 		match self.get_mut() {
 			RemowtStream::Ssh(s) => Pin::new(s).poll_write(cx, buf),
 			RemowtStream::Local(s) => Pin::new(s).poll_write(cx, buf),
-			RemowtStream::Iroh(s) => Pin::new(s).poll_write(cx, buf),
 		}
 	}
 
@@ -76,7 +67,6 @@ impl AsyncWrite for RemowtStream {
 		match self.get_mut() {
 			RemowtStream::Ssh(s) => Pin::new(s).poll_flush(cx),
 			RemowtStream::Local(s) => Pin::new(s).poll_flush(cx),
-			RemowtStream::Iroh(s) => Pin::new(s).poll_flush(cx),
 		}
 	}
 
@@ -84,7 +74,6 @@ impl AsyncWrite for RemowtStream {
 		match self.get_mut() {
 			RemowtStream::Ssh(s) => Pin::new(s).poll_shutdown(cx),
 			RemowtStream::Local(s) => Pin::new(s).poll_shutdown(cx),
-			RemowtStream::Iroh(s) => Pin::new(s).poll_shutdown(cx),
 		}
 	}
 }

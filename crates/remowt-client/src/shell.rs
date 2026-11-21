@@ -1,14 +1,14 @@
 use anyhow::{Result, anyhow};
 use bifrostlink::Remote;
 use remowt_endpoints::pty::{PtyClient, ShellId};
+use remowt_link_shared::pipe::PipeStream;
 use remowt_link_shared::{Address, BifConfig};
 
 use crate::Remowt;
-use crate::forwarded::RemowtStream;
 
 pub struct RemowtShell {
 	pub id: ShellId,
-	pub stream: RemowtStream,
+	pub stream: PipeStream,
 	remote: Remote<BifConfig>,
 }
 impl RemowtShell {
@@ -43,7 +43,7 @@ impl Remowt {
 		rows: u16,
 		escalate: bool,
 	) -> Result<RemowtShell> {
-		let (forwarded, tunnel) = self.bind_fast_tunnel("shell", escalate).await?;
+		let (tunnel, forwarded) = self.pipe(escalate, "shell").await?;
 		let client: PtyClient<BifConfig> = if escalate {
 			self.run0_endpoints().await?
 		} else {

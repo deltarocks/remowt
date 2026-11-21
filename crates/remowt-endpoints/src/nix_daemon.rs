@@ -1,27 +1,24 @@
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
 
 use camino::Utf8PathBuf;
 pub use remowt_link_shared::generated::remowt::nix_daemon::Error;
 use remowt_link_shared::generated::remowt::nix_daemon::service;
 pub use remowt_link_shared::generated::remowt::nix_daemon::service::Client as NixDaemonClient;
-use remowt_link_shared::iroh_tunnel::{TunnelAddr, TunnelDialer};
+use remowt_link_shared::pipe::Pipe;
 use remowt_link_shared::{Address, BifConfig};
 use std::result::Result;
 use tempfile::TempPath;
 use tokio::io::{self, AsyncWriteExt as _};
 use tokio::process::Command;
 
-#[derive(Clone)]
-pub struct NixDaemon {
-	dialer: Arc<TunnelDialer>,
-}
+#[derive(Clone, Default)]
+pub struct NixDaemon;
 
 impl NixDaemon {
-	pub fn new(dialer: Arc<TunnelDialer>) -> Self {
-		Self { dialer }
+	pub fn new() -> Self {
+		Self
 	}
 }
 
@@ -48,15 +45,14 @@ impl NixDaemon {
 		store: String,
 		program: Option<String>,
 		netrc: Option<String>,
-		tunnel: TunnelAddr,
+		tunnel: Pipe,
 	) -> Result<Option<Utf8PathBuf>, Error> {
 		// Dial before spawning. The tunnel is the part that can fail or block - it needs a stream on a
 		// link with a finite budget - and a daemon spawned first is a daemon left behind when it does.
 		// A caller that gives up and retries then adds one process per attempt, which is how a busy
 		// host ends up with hundreds of them and no way to recover.
-		let tunnel = self
-			.dialer
-			.connect_tunnel(&tunnel, "nix-daemon")
+		let tunnel = tunnel
+			.connect()
 			.await
 			.map_err(|e| Error::Tunnel(e.to_string()))?;
 		let (netrc, netrc_path) = netrc.as_deref().map(stage_netrc).transpose()?.unzip();
@@ -98,7 +94,7 @@ impl service::Server<BifConfig> for NixDaemon {
 		store: String,
 		program: Option<String>,
 		netrc: Option<String>,
-		tunnel: TunnelAddr,
+		tunnel: Pipe,
 	) -> Result<Result<Option<Utf8PathBuf>, Error>, remowt_link_shared::Error> {
 		Ok(NixDaemon::serve_store(self, store, program, netrc, tunnel).await)
 	}

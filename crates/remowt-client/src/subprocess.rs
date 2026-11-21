@@ -7,14 +7,13 @@ use remowt_endpoints::subprocess::{
 	EnvVar, ProcId, SpawnSpec, StderrSpec, StdioSpec, SubprocessClient,
 };
 use remowt_link_shared::BifConfig;
-use remowt_link_shared::iroh_tunnel::TunnelAddr;
+use remowt_link_shared::pipe::{PipeAccept, PipeStream};
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncWriteExt as _;
 use tokio::select;
 use tokio_util::codec::{BytesCodec, FramedRead, LinesCodec};
 use tracing::{debug, info, warn};
 
-use crate::forwarded::{RemowtListener, RemowtStream};
 use crate::{Remowt, drain_to_tracing};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,9 +47,9 @@ pub struct SpawnOptions {
 }
 
 pub struct RemowtChild {
-	pub stdin: Option<RemowtStream>,
-	pub stdout: Option<RemowtStream>,
-	pub stderr: Option<RemowtStream>,
+	pub stdin: Option<PipeStream>,
+	pub stdout: Option<PipeStream>,
+	pub stderr: Option<PipeStream>,
 	id: ProcId,
 	client: SubprocessClient<BifConfig>,
 }
@@ -127,32 +126,35 @@ impl Remowt {
 			bail!("stderr=MergeWithStdout requires stdout=Pipe or Inherit");
 		}
 
-		let stdin_bound = if needs_socket(stdin) {
-			Some(self.bind_fast_tunnel("proc-stdin", escalated).await?)
+		let (stdin_pipe, stdin_bound) = if needs_socket(stdin) {
+			Some(self.pipe(escalated, "proc-stdin").await?)
 		} else {
 			None
-		};
-		let stdout_bound = if needs_socket(stdout) {
-			Some(self.bind_fast_tunnel("proc-stdout", escalated).await?)
+		}
+		.unzip();
+		let (stdout_pipe, stdout_bound) = if needs_socket(stdout) {
+			Some(self.pipe(escalated, "proc-stdout").await?)
 		} else {
 			None
-		};
-		let stderr_bound = if stderr_needs_socket(stderr) {
-			Some(self.bind_fast_tunnel("proc-stderr", escalated).await?)
+		}
+		.unzip();
+		let (stderr_pipe, stderr_bound) = if stderr_needs_socket(stderr) {
+			Some(self.pipe(escalated, "proc-stderr").await?)
 		} else {
 			None
-		};
+		}
+		.unzip();
 
-		let stdin_spec = match &stdin_bound {
-			Some((_, t)) => StdioSpec::Tunnel(t.clone()),
+		let stdin_spec = match stdin_pipe {
+			Some(t) => StdioSpec::Tunnel(t),
 			None => StdioSpec::Null,
 		};
-		let stdout_spec = match &stdout_bound {
-			Some((_, t)) => StdioSpec::Tunnel(t.clone()),
+		let stdout_spec = match stdout_pipe {
+			Some(t) => StdioSpec::Tunnel(t),
 			None => StdioSpec::Null,
 		};
-		let stderr_spec = match (&stderr, &stderr_bound) {
-			(StderrMode::Pipe | StderrMode::Inherit, Some((_, t))) => StderrSpec::Tunnel(t.clone()),
+		let stderr_spec = match (&stderr, stderr_pipe) {
+			(StderrMode::Pipe | StderrMode::Inherit, Some(t)) => StderrSpec::Tunnel(t),
 			(StderrMode::MergeWithStdout, _) => StderrSpec::MergeWithStdout,
 			_ => StderrSpec::Null,
 		};
@@ -213,14 +215,14 @@ impl Remowt {
 	}
 }
 
-async fn accept(b: Option<(RemowtListener, TunnelAddr)>) -> Result<Option<RemowtStream>> {
+async fn accept(b: Option<PipeAccept>) -> Result<Option<PipeStream>> {
 	match b {
-		Some((l, _)) => Ok(Some(l.accept().await?)),
+		Some(l) => Ok(Some(l.accept().await?)),
 		None => Ok(None),
 	}
 }
 
-fn handle_stdin(mode: StdioMode, s: Option<RemowtStream>, program: &str) -> Option<RemowtStream> {
+fn handle_stdin(mode: StdioMode, s: Option<PipeStream>, program: &str) -> Option<PipeStream> {
 	match mode {
 		StdioMode::Pipe => s,
 		StdioMode::Inherit => {
@@ -241,7 +243,7 @@ fn handle_stdin(mode: StdioMode, s: Option<RemowtStream>, program: &str) -> Opti
 	}
 }
 
-fn handle_output(mode: StdioMode, s: Option<RemowtStream>, program: &str) -> Option<RemowtStream> {
+fn handle_output(mode: StdioMode, s: Option<PipeStream>, program: &str) -> Option<PipeStream> {
 	match mode {
 		StdioMode::Pipe => s,
 		StdioMode::Inherit => {
@@ -255,11 +257,7 @@ fn handle_output(mode: StdioMode, s: Option<RemowtStream>, program: &str) -> Opt
 	}
 }
 
-fn handle_output_err(
-	mode: StderrMode,
-	s: Option<RemowtStream>,
-	program: &str,
-) -> Option<RemowtStream> {
+fn handle_output_err(mode: StderrMode, s: Option<PipeStream>, program: &str) -> Option<PipeStream> {
 	match mode {
 		StderrMode::Pipe => s,
 		StderrMode::Inherit => {

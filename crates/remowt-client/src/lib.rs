@@ -10,9 +10,9 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use bifrostlink::{Remote, Rpc, Rtt};
 use camino::{Utf8Path, Utf8PathBuf};
-use remowt_link_shared::iroh_tunnel::{
-	DatagramRouter, IrohAddr, IrohBiStream, SshTransport, TunnelAddr,
-};
+use remowt_link_shared::iroh_tunnel::{DatagramRouter, IrohBiStream, SshTransport};
+use remowt_link_shared::pipe;
+pub use remowt_link_shared::pipe::{Pipe, PipeAccept, PipeStream};
 use remowt_link_shared::plugin::PluginEndpointsClient;
 use remowt_link_shared::port::{child_port, watched_port};
 use remowt_link_shared::session_cookie::SessionCookie;
@@ -40,6 +40,7 @@ use uuid::Uuid;
 
 pub mod editor;
 mod forwarded;
+mod pipes;
 mod shell;
 mod ssh_exec;
 mod subprocess;
@@ -476,7 +477,7 @@ struct RemowtInner {
 struct IrohState {
 	conn: Mutex<Option<iroh::endpoint::Connection>>,
 	endpoint: Mutex<Option<iroh::Endpoint>>,
-	subs: Arc<Mutex<HashMap<u64, (String, oneshot::Sender<RemowtStream>)>>>,
+	subs: Arc<Mutex<HashMap<u64, (String, oneshot::Sender<IrohBiStream>)>>>,
 	ledger: Ledger,
 	next_token: AtomicU64,
 	router: Mutex<Option<Arc<DatagramRouter>>>,
@@ -604,6 +605,7 @@ impl Remowt {
 			iroh: IrohState::default(),
 			reconnect,
 		}));
+		remowt.add_pipe_providers();
 		if !disable_iroh {
 			remowt.setup_iroh().await;
 		}
@@ -632,7 +634,7 @@ impl Remowt {
 
 		let (runtime_dir, runtime_tmp) = local_runtime_dir()?;
 
-		Ok(Self(Arc::new(RemowtInner {
+		let remowt = Self(Arc::new(RemowtInner {
 			transport: Transport::Local {
 				agent_path,
 				runtime_dir,
@@ -645,7 +647,9 @@ impl Remowt {
 			user,
 			iroh: IrohState::default(),
 			reconnect: None,
-		})))
+		}));
+		remowt.add_pipe_providers();
+		Ok(remowt)
 	}
 
 	/// Get the handle to the underlying russh session handle.
@@ -863,33 +867,28 @@ impl Remowt {
 	}
 
 	/// Bind a data tunnel, preferring the iroh fast path when it is up.
-	pub async fn bind_fast_tunnel(
-		&self,
-		hint: &str,
-		escalated: bool,
-	) -> Result<(RemowtListener, TunnelAddr)> {
-		if !escalated && self.0.iroh.live_conn().is_some() {
-			let token = self
-				.0
-				.iroh
-				.next_token
-				.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-			let (tx, rx) = oneshot::channel();
-			{
-				let mut subs = self.0.iroh.subs.lock().expect("lock");
-				subs.retain(|_, (_, tx)| !tx.is_closed());
-				subs.insert(token, (hint.to_owned(), tx));
-			}
-			debug!(hint, token, "fast tunnel over iroh");
-			let waiting = self.0.iroh.ledger.wait(hint);
-			return Ok((
-				RemowtListener::Iroh(rx, waiting),
-				TunnelAddr::Iroh(IrohAddr { token }),
-			));
+	pub async fn pipe(&self, escalated: bool, hint: &str) -> Result<(Pipe, PipeAccept)> {
+		let to = if escalated {
+			Address::AgentPrivileged
+		} else {
+			Address::Agent
+		};
+		Ok(self.0.rpc.remote(to).pipe(hint).await?)
+	}
+
+	fn add_pipe_providers(&self) {
+		if matches!(self.0.transport, Transport::Ssh { .. }) {
+			self.0.rpc.add_pipe_provider(
+				pipe::IROH,
+				20,
+				pipes::IrohOffer(Arc::downgrade(&self.0)),
+			);
 		}
-		debug!(hint, escalated, "fast tunnel over ssh forwarding");
-		let (listener, path) = self.bind_runtime_unix(hint).await?;
-		Ok((listener, TunnelAddr::Unix(path)))
+		self.0.rpc.add_pipe_provider(
+			pipe::UNIX,
+			10,
+			pipes::UnixOffer(Arc::downgrade(&self.0)),
+		);
 	}
 
 	async fn setup_iroh(&self) {
@@ -961,9 +960,7 @@ impl Remowt {
 							match sub {
 								Some((hint, tx)) if !tx.is_closed() => {
 									let held = ledger.hold(&hint);
-									let _ = tx.send(RemowtStream::Iroh(IrohBiStream::new(
-										send, recv, held,
-									)));
+									let _ = tx.send(IrohBiStream::new(send, recv, held));
 								}
 								Some((hint, _)) => {
 									debug!(

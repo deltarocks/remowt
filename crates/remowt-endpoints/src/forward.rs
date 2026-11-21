@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use remowt_link_shared::generated::remowt::forward::service;
 pub use remowt_link_shared::generated::remowt::forward::service::Client as ForwardClient;
 pub use remowt_link_shared::generated::remowt::forward::{ConnectFailure, Error};
-use remowt_link_shared::iroh_tunnel::{TunnelAddr, TunnelDialer};
+use remowt_link_shared::iroh_tunnel::TunnelDialer;
+use remowt_link_shared::pipe::Pipe;
 use remowt_link_shared::{Address, BifConfig};
 use std::result::Result;
 use tokio::net::{TcpStream, UdpSocket, UnixStream};
@@ -35,10 +36,9 @@ impl Forward {
 }
 
 impl Forward {
-	async fn connect_tcp(&self, tunnel: TunnelAddr, addr: String) -> Result<(), Error> {
-		let stream = self
-			.dialer
-			.connect_tunnel(&tunnel, "forward-tcp")
+	async fn connect_tcp(&self, tunnel: Pipe, addr: String) -> Result<(), Error> {
+		let stream = tunnel
+			.connect()
 			.await
 			.map_err(|e| Error::Tunnel(e.to_string()))?;
 		let tcp = TcpStream::connect(&addr)
@@ -101,10 +101,9 @@ impl Forward {
 		Ok(session)
 	}
 
-	async fn connect_unix(&self, tunnel: TunnelAddr, path: String) -> Result<(), Error> {
-		let stream = self
-			.dialer
-			.connect_tunnel(&tunnel, "forward-unix")
+	async fn connect_unix(&self, tunnel: Pipe, path: String) -> Result<(), Error> {
+		let stream = tunnel
+			.connect()
 			.await
 			.map_err(|e| Error::Tunnel(e.to_string()))?;
 		let unix = UnixStream::connect(&path)
@@ -123,7 +122,7 @@ impl service::Server<BifConfig> for Forward {
 	async fn connect_tcp(
 		&self,
 		_from: Address,
-		tunnel: TunnelAddr,
+		tunnel: Pipe,
 		addr: String,
 	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
 		Ok(Forward::connect_tcp(self, tunnel, addr).await)
@@ -138,7 +137,7 @@ impl service::Server<BifConfig> for Forward {
 	async fn connect_unix(
 		&self,
 		_from: Address,
-		tunnel: TunnelAddr,
+		tunnel: Pipe,
 		path: String,
 	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
 		Ok(Forward::connect_unix(self, tunnel, path).await)

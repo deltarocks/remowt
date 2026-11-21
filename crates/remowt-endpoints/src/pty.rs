@@ -12,25 +12,23 @@ use nix::pty::{OpenptyResult, Winsize, openpty};
 use remowt_link_shared::generated::remowt::pty::service;
 pub use remowt_link_shared::generated::remowt::pty::service::Client as PtyClient;
 pub use remowt_link_shared::generated::remowt::pty::{Error, ShellId};
-use remowt_link_shared::iroh_tunnel::{TunnelAddr, TunnelDialer};
+use remowt_link_shared::pipe::Pipe;
 use remowt_link_shared::{Address, BifConfig};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::{debug, info, warn};
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Pty {
 	shells: Arc<Mutex<HashMap<ShellId, OwnedFd>>>,
 	next_id: Arc<AtomicU64>,
-	dialer: Arc<TunnelDialer>,
 }
 
 impl Pty {
-	pub fn new(dialer: Arc<TunnelDialer>) -> Self {
+	pub fn new() -> Self {
 		Self {
 			shells: Default::default(),
 			next_id: Default::default(),
-			dialer,
 		}
 	}
 }
@@ -38,7 +36,7 @@ impl Pty {
 impl Pty {
 	async fn open_shell(
 		&self,
-		tunnel: TunnelAddr,
+		tunnel: Pipe,
 		term: String,
 		cols: u16,
 		rows: u16,
@@ -86,7 +84,7 @@ impl Pty {
 			.expect("not poisoned")
 			.insert(id, resize_fd);
 
-		let sock = match self.dialer.connect_tunnel(&tunnel, "pty").await {
+		let sock = match tunnel.connect().await {
 			Ok(s) => s,
 			Err(e) => {
 				self.shells.lock().expect("not poisoned").remove(&id);
@@ -134,7 +132,7 @@ impl service::Server<BifConfig> for Pty {
 	async fn open_shell(
 		&self,
 		_from: Address,
-		tunnel: TunnelAddr,
+		tunnel: Pipe,
 		term: String,
 		cols: u16,
 		rows: u16,

@@ -104,6 +104,9 @@ def_native(union) {
 	};
 };
 
+@specializer pipe
+def_native(pipe);
+
 @specializer result
 def_native(result) {
 	type(Ok);
@@ -128,20 +131,6 @@ def(paths) {
 } => array(Count: varint) => path;
 
 namespace(remowt) {
-	def(IrohAddr) {
-		export;
-	} => container {
-		field(token) => varint;
-	};
-
-	def(TunnelAddr) {
-		export;
-	} => union(Tag: u8) {
-		variant(unix, match: 0) => path;
-
-		variant(iroh, match: 1) => IrohAddr;
-	};
-
 	namespace(fs) {
 		def(Error) {
 			export;
@@ -232,7 +221,7 @@ namespace(remowt) {
 				field(store) => text;
 				field(program) => option => text;
 				field(netrc) => option => text;
-				field(tunnel) => TunnelAddr;
+				field(tunnel) => pipe;
 			} => result(Ok: StagedNetrc, Err: Error);
 		};
 	};
@@ -278,7 +267,7 @@ namespace(remowt) {
 
 		service(Service) {
 			request(open_shell, id: 1) {
-				field(tunnel) => TunnelAddr;
+				field(tunnel) => pipe;
 				field(term) => text;
 				field(cols) => u16;
 				field(rows) => u16;
@@ -368,7 +357,7 @@ namespace(remowt) {
 		} => union(Tag: u8) {
 			variant(null, match: 0);
 
-			variant(tunnel, match: 1) => TunnelAddr;
+			variant(tunnel, match: 1) => pipe;
 		};
 
 		def(StderrSpec) {
@@ -376,7 +365,7 @@ namespace(remowt) {
 		} => union(Tag: u8) {
 			variant(null, match: 0);
 
-			variant(tunnel, match: 1) => TunnelAddr;
+			variant(tunnel, match: 1) => pipe;
 
 			variant(merge_with_stdout, match: 2);
 		};
@@ -464,7 +453,7 @@ namespace(remowt) {
 
 		service(Service) {
 			request(connect_tcp, id: 1) {
-				field(tunnel) => TunnelAddr;
+				field(tunnel) => pipe;
 				field(addr) => text;
 			} => result(Ok: void, Err: Error);
 
@@ -473,7 +462,7 @@ namespace(remowt) {
 			} => result(Ok: varint, Err: Error);
 
 			request(connect_unix, id: 3) {
-				field(tunnel) => TunnelAddr;
+				field(tunnel) => pipe;
 				field(path) => text;
 			} => result(Ok: void, Err: Error);
 		};
