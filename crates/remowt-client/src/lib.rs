@@ -473,14 +473,33 @@ struct RemowtInner {
 
 #[derive(Default)]
 struct IrohState {
-	conn: tokio::sync::OnceCell<iroh::endpoint::Connection>,
-	#[allow(dead_code)]
+	conn: Mutex<Option<iroh::endpoint::Connection>>,
 	endpoint: Mutex<Option<iroh::Endpoint>>,
 	subs: Arc<Mutex<HashMap<u64, (String, oneshot::Sender<RemowtStream>)>>>,
 	ledger: Ledger,
 	next_token: AtomicU64,
 	router: Mutex<Option<Arc<DatagramRouter>>>,
 	transport: Mutex<Option<Arc<SshTransport>>>,
+}
+
+impl IrohState {
+	fn live_conn(&self) -> Option<iroh::endpoint::Connection> {
+		self.conn
+			.lock()
+			.expect("lock")
+			.clone()
+			.filter(|conn| conn.close_reason().is_none())
+	}
+
+	fn reset(&self) {
+		self.conn.lock().expect("lock").take();
+		self.router.lock().expect("lock").take();
+		self.transport.lock().expect("lock").take();
+		let endpoint = self.endpoint.lock().expect("lock").take();
+		if let Some(endpoint) = endpoint {
+			tokio::spawn(async move { endpoint.close().await });
+		}
+	}
 }
 
 #[derive(Clone)]
@@ -848,7 +867,7 @@ impl Remowt {
 		hint: &str,
 		escalated: bool,
 	) -> Result<(RemowtListener, TunnelAddr)> {
-		if !escalated && self.0.iroh.conn.get().is_some() {
+		if !escalated && self.0.iroh.live_conn().is_some() {
 			let token = self
 				.0
 				.iroh
@@ -899,9 +918,12 @@ impl Remowt {
 
 		let client: IrohTunnelClient<BifConfig> =
 			IrohTunnelClient::wrap(self.0.rpc.remote(Address::Agent));
-		let (accepted, agent_id) = tokio::join!(listener.accept(), client.setup(client_id, sock));
-		let stream = accepted?;
-		let agent_id = agent_id?.map_err(|e| anyhow!("agent iroh setup failed: {e}"))?;
+		let (stream, agent_id) = tokio::try_join!(listener.accept(), async {
+			client
+				.setup(client_id, sock)
+				.await?
+				.map_err(|e| anyhow!("agent iroh setup failed: {e}"))
+		})?;
 		debug!(%agent_id, "iroh transport pipe connected");
 
 		let (ep, transport) = build_endpoint(secret, stream, agent_id, false).await?;
@@ -961,13 +983,16 @@ impl Remowt {
 		});
 
 		*self.0.iroh.router.lock().expect("lock") = Some(DatagramRouter::spawn(conn.clone()));
-		*self.0.iroh.endpoint.lock().expect("lock") = Some(ep);
-		let _ = self.0.iroh.conn.set(conn);
+		let previous = self.0.iroh.endpoint.lock().expect("lock").replace(ep);
+		if let Some(previous) = previous {
+			tokio::spawn(async move { previous.close().await });
+		}
+		*self.0.iroh.conn.lock().expect("lock") = Some(conn);
 		Ok(())
 	}
 
 	pub fn tunnel_report(&self) -> Option<String> {
-		self.0.iroh.conn.get()?;
+		self.0.iroh.live_conn()?;
 		Some(self.0.iroh.ledger.report())
 	}
 
@@ -993,26 +1018,48 @@ impl Remowt {
 
 		debug!("redialing ssh");
 		let new_sess = Arc::new(dial_ssh(&ctx.target, subs.clone()).await?);
-		let stream = match open_agent_socket(&new_sess, &ctx.sock, &ctx.cookie).await {
-			Ok(stream) => stream,
+		let (stream, respawned) = match open_agent_socket(&new_sess, &ctx.sock, &ctx.cookie).await {
+			Ok(stream) => (stream, false),
 			Err(e) => {
 				debug!("agent socket unavailable ({e:#}), respawning agent");
 				spawn_listen_agent(&new_sess, agent_path, &ctx.sock, &ctx.cookie).await?;
-				connect_agent_socket(&new_sess, &ctx.sock, &ctx.cookie).await?
+				(
+					connect_agent_socket(&new_sess, &ctx.sock, &ctx.cookie).await?,
+					true,
+				)
 			}
 		};
 		let (reader, writer) = tokio::io::split(stream);
 		let (port, closed) = watched_port(reader, writer);
+		if respawned {
+			self.0.iroh.reset();
+		}
 		sess.set(new_sess);
 		self.0.rpc.remove_direct(Address::Agent);
 		self.0.rpc.add_direct(Address::Agent, port, Rtt(0));
-		info!("agent link reconnected");
+		info!(respawned, "agent link reconnected");
 		self.0.epoch.send_modify(|epoch| *epoch += 1);
 
-		if let Err(e) = self.reattach_iroh().await {
-			warn!("iroh ssh transport reattach failed: {e:#}");
+		if !ctx.target.options.disable_iroh {
+			self.restore_iroh(respawned).await;
 		}
 		Ok(closed)
+	}
+
+	async fn restore_iroh(&self, respawned: bool) {
+		if !respawned && self.0.iroh.live_conn().is_some() {
+			match tokio::time::timeout(IROH_SETUP_TIMEOUT, self.reattach_iroh()).await {
+				Ok(Ok(())) => return,
+				Ok(Err(e)) => {
+					warn!("iroh ssh transport reattach failed, setting up a new connection: {e:#}")
+				}
+				Err(_) => warn!(
+					"iroh ssh transport reattach timed out after {IROH_SETUP_TIMEOUT:?}, setting up a new connection"
+				),
+			}
+		}
+		self.0.iroh.reset();
+		self.setup_iroh().await;
 	}
 
 	async fn reattach_iroh(&self) -> Result<()> {
@@ -1025,9 +1072,12 @@ impl Remowt {
 		let (listener, sock) = self.bind_runtime_unix("iroh-xport").await?;
 		let client: IrohTunnelClient<BifConfig> =
 			IrohTunnelClient::wrap(self.0.rpc.remote(Address::Agent));
-		let (accepted, reattached) = tokio::join!(listener.accept(), client.reattach(sock));
-		reattached?.map_err(|e| anyhow!("agent iroh reattach failed: {e}"))?;
-		let stream = accepted?;
+		let (stream, ()) = tokio::try_join!(listener.accept(), async {
+			client
+				.reattach(sock)
+				.await?
+				.map_err(|e| anyhow!("agent iroh reattach failed: {e}"))
+		})?;
 		transport.swap_stream(stream);
 		debug!("iroh ssh transport reattached");
 		Ok(())

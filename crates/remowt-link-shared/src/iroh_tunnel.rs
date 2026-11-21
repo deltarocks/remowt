@@ -639,6 +639,13 @@ impl TunnelDialer {
 		self.router.lock().expect("lock").clone()
 	}
 
+	pub fn has_live_conn(&self) -> bool {
+		self.conn
+			.borrow()
+			.as_ref()
+			.is_some_and(|c| c.close_reason().is_none())
+	}
+
 	pub async fn connect_tunnel(
 		&self,
 		addr: &TunnelAddr,
@@ -652,13 +659,15 @@ impl TunnelDialer {
 			TunnelAddr::Iroh { token } => {
 				debug!(token, purpose, "tunnel over iroh");
 				let mut rx = self.conn.subscribe();
-				let conn =
-					tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|c| c.is_some()))
-						.await
-						.map_err(|_| io::Error::other("timed out waiting for iroh connection"))?
-						.map_err(|_| io::Error::other("iroh connection channel closed"))?
-						.clone()
-						.expect("is_some");
+				let conn = tokio::time::timeout(
+					Duration::from_secs(5),
+					rx.wait_for(|c| c.as_ref().is_some_and(|c| c.close_reason().is_none())),
+				)
+				.await
+				.map_err(|_| io::Error::other("timed out waiting for iroh connection"))?
+				.map_err(|_| io::Error::other("iroh connection channel closed"))?
+				.clone()
+				.expect("is_some");
 				// `open_bi` is documented as instantaneous "unless blocked by flow control", and that
 				// exception is the whole problem: past the peer's concurrent stream limit it simply waits
 				// for credit, with nothing to say why and no bound on how long. A caller cannot tell that
@@ -922,5 +931,65 @@ mod tests {
 		assert_eq!(sub, 42);
 		assert_eq!(&payload[..], b"ping");
 		let _ = server.await;
+	}
+
+	async fn connected_pair() -> (Endpoint, Endpoint, Connection, Connection) {
+		let (client_pipe, agent_pipe) = tokio::io::duplex(256 * 1024);
+		let client_secret = SecretKey::generate();
+		let agent_secret = SecretKey::generate();
+		let client_id = client_secret.public();
+		let agent_id = agent_secret.public();
+
+		let (client, _) = endpoint(client_secret, client_pipe, agent_id, false).await;
+		let (agent, _) = endpoint(agent_secret, agent_pipe, client_id, true).await;
+
+		let accepting = agent.clone();
+		let server = tokio::spawn(async move {
+			accepting
+				.accept()
+				.await
+				.expect("incoming")
+				.accept()
+				.expect("accept")
+				.await
+				.expect("connecting")
+		});
+		let addr =
+			EndpointAddr::from_parts(agent_id, [TransportAddr::Custom(ssh_custom_addr(agent_id))]);
+		let client_conn = client.connect(addr, REMOWT_ALPN).await.expect("connect");
+		let agent_conn = server.await.expect("server task");
+		(client, agent, client_conn, agent_conn)
+	}
+
+	#[tokio::test]
+	async fn dialer_skips_closed_connection() {
+		let (_stale_client, _stale_agent, _stale_client_conn, stale_conn) = connected_pair().await;
+		stale_conn.close(0u32.into(), b"stale");
+		let (_client, _agent, client_conn, agent_conn) = connected_pair().await;
+
+		let dialer = TunnelDialer::new();
+		dialer.set_conn(stale_conn);
+		let replacer = dialer.clone();
+		tokio::spawn(async move {
+			tokio::time::sleep(Duration::from_millis(100)).await;
+			replacer.set_conn(agent_conn);
+		});
+
+		let acceptor = tokio::spawn(async move {
+			let (_send, mut recv) = client_conn.accept_bi().await.expect("accept_bi");
+			let mut buf = [0u8; 8];
+			recv.read_exact(&mut buf).await.expect("read token");
+			u64::from_be_bytes(buf)
+		});
+
+		let _stream = dialer
+			.connect_tunnel(&TunnelAddr::Iroh { token: 42 }, "test")
+			.await
+			.expect("connect_tunnel");
+		let token = tokio::time::timeout(Duration::from_secs(5), acceptor)
+			.await
+			.expect("token timed out")
+			.expect("acceptor task");
+		assert_eq!(token, 42);
 	}
 }

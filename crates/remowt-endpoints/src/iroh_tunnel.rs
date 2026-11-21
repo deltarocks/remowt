@@ -85,7 +85,11 @@ impl IrohTunnel {
 			}
 		});
 
-		*self.endpoint.lock().expect("not poisoned") = Some(ep);
+		let previous = self.endpoint.lock().expect("not poisoned").replace(ep);
+		if let Some(previous) = previous {
+			debug!("replacing the previous iroh endpoint");
+			tokio::spawn(async move { previous.close().await });
+		}
 
 		Ok(agent_id)
 	}
@@ -98,6 +102,9 @@ impl IrohTunnel {
 			.expect("not poisoned")
 			.clone()
 			.ok_or_else(|| Error::Iroh("iroh endpoint is not set up".to_owned()))?;
+		if !self.dialer.has_live_conn() {
+			return Err(Error::Iroh("iroh connection is closed".to_owned()));
+		}
 		let stream = UnixStream::connect(&xport_socket)
 			.await
 			.map_err(|e| Error::Pipe(e.to_string()))?;
