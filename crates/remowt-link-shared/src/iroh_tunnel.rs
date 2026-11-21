@@ -1,37 +1,29 @@
 use std::collections::HashMap;
+use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use std::{fmt, io};
 
 use anyhow::Result;
+use bifrostlink::{Rpc, WeakRpc};
 use bytes::{Bytes, BytesMut};
-use futures::{SinkExt as _, StreamExt as _};
-use iroh::endpoint::transports::{
-	AddrKind, CustomEndpoint, CustomSender, CustomTransport, PathSelection, PathSelectionContext,
-	PathSelector, RecvInfo, Transmit,
-};
-use iroh::endpoint::{
-	Connection, PathEvent, QuicTransportConfig, RecvStream, SendStream, presets,
-};
-use iroh::{Endpoint, EndpointId, SecretKey};
-use iroh_base::CustomAddr;
+use futures::StreamExt as _;
+use iroh::endpoint::transports::{AddrKind, PathSelection, PathSelectionContext, PathSelector};
+use iroh::endpoint::{Connection, PathEvent, QuicTransportConfig, RecvStream, SendStream, presets};
+use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, watch};
-use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 use tracing::{debug, info, warn};
 
+pub use crate::generated::remowt::iroh_tunnel::IrohEndpointAddr;
 use crate::stream_ledger::{Held, Ledger};
-
-// "rmwtssh"
-pub const REMOWT_SSH_TRANSPORT_ID: u64 = 0x_72_6d_77_74_73_73_68;
+use crate::{Address, BifConfig};
 
 pub const REMOWT_ALPN: &[u8] = b"remowt/tunnel/0";
 
-pub fn ssh_custom_addr(id: EndpointId) -> CustomAddr {
-	CustomAddr::from((REMOWT_SSH_TRANSPORT_ID, &id.as_bytes()[..]))
-}
+pub const DATAGRAM_CHANNEL: u64 = 1;
 
 const RTT_SWITCHING_MIN: Duration = Duration::from_millis(5);
 
@@ -54,14 +46,11 @@ fn rtt_switch_threshold(current: Duration) -> Duration {
 enum PathTier {
 	Direct,
 	Relay,
-	Tunnel,
 }
 
 fn path_tier(kind: &AddrKind) -> PathTier {
 	match kind {
 		AddrKind::IpV4 | AddrKind::IpV6 => PathTier::Direct,
-		AddrKind::Relay => PathTier::Relay,
-		AddrKind::Custom(REMOWT_SSH_TRANSPORT_ID) => PathTier::Tunnel,
 		_ => PathTier::Relay,
 	}
 }
@@ -129,7 +118,9 @@ pub fn spawn_path_logger(conn: Connection, side: &'static str) {
 		while let Some(event) = events.next().await {
 			match event {
 				PathEvent::Opened { id, .. } => debug!(side, ?id, "iroh path opened"),
-				PathEvent::Selected { id, .. } => debug!(side, ?id, "iroh path selected by transport"),
+				PathEvent::Selected { id, .. } => {
+					debug!(side, ?id, "iroh path selected by transport")
+				}
 				PathEvent::Closed { id, last_stats, .. } => info!(
 					side,
 					?id,
@@ -222,14 +213,7 @@ pub fn spawn_path_logger(conn: Connection, side: &'static str) {
 	});
 }
 
-pub async fn build_endpoint(
-	secret: SecretKey,
-	stream: impl TunnelPipe,
-	remote: EndpointId,
-	accept: bool,
-) -> Result<(Endpoint, Arc<SshTransport>)> {
-	let local = secret.public();
-	let transport = Arc::new(SshTransport::new(stream, local, remote));
+pub async fn build_endpoint(secret: SecretKey, accept: bool) -> Result<Endpoint> {
 	let mut builder = Endpoint::builder(presets::N0)
 		.secret_key(secret)
 		.path_selector(Arc::new(FastestPathSelector))
@@ -243,250 +227,11 @@ pub async fn build_endpoint(
 				// reached in normal use, where it presents as an open that never returns.
 				.max_concurrent_bidi_streams(MAX_STREAMS.into())
 				.build(),
-		)
-		.add_custom_transport(transport.clone());
+		);
 	if accept {
 		builder = builder.alpns(vec![REMOWT_ALPN.to_vec()]);
 	}
-	Ok((builder.bind().await?, transport))
-}
-
-pub trait TunnelPipe: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> TunnelPipe for T {}
-
-pub struct SshTransport {
-	local: CustomAddr,
-	remote: CustomAddr,
-	addrs: n0_watcher::Watchable<Vec<CustomAddr>>,
-	endpoint: Mutex<Option<SshEndpointParts>>,
-	sender: Arc<SshSender>,
-	swap: mpsc::UnboundedSender<Box<dyn TunnelPipe>>,
-}
-
-struct SshEndpointParts {
-	incoming: mpsc::UnboundedReceiver<BytesMut>,
-}
-
-impl fmt::Debug for SshTransport {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("SshTransport").finish_non_exhaustive()
-	}
-}
-
-impl SshTransport {
-	fn new(stream: impl TunnelPipe, local: EndpointId, remote: EndpointId) -> Self {
-		let (out_tx, out_rx) = mpsc::unbounded_channel::<Bytes>();
-		let (in_tx, in_rx) = mpsc::unbounded_channel::<BytesMut>();
-		let (swap_tx, swap_rx) = mpsc::unbounded_channel::<Box<dyn TunnelPipe>>();
-		let _ = swap_tx.send(Box::new(stream));
-		tokio::spawn(io_task(swap_rx, out_rx, in_tx));
-
-		let local = ssh_custom_addr(local);
-		Self {
-			addrs: n0_watcher::Watchable::new(vec![local.clone()]),
-			local,
-			remote: ssh_custom_addr(remote),
-			endpoint: Mutex::new(Some(SshEndpointParts { incoming: in_rx })),
-			sender: Arc::new(SshSender { tx: out_tx }),
-			swap: swap_tx,
-		}
-	}
-
-	pub fn swap_stream(&self, stream: impl TunnelPipe) {
-		if self.swap.send(Box::new(stream)).is_err() {
-			warn!("ssh transport io task gone, cannot swap stream");
-		}
-	}
-}
-
-async fn io_task(
-	mut swap: mpsc::UnboundedReceiver<Box<dyn TunnelPipe>>,
-	mut out: mpsc::UnboundedReceiver<Bytes>,
-	in_tx: mpsc::UnboundedSender<BytesMut>,
-) {
-	let mut swap_open = true;
-	let mut next = swap.recv().await;
-	while let Some(stream) = next {
-		next = pump_stream(stream, &mut swap, &mut swap_open, &mut out, &in_tx).await;
-	}
-	debug!("ssh transport io task ended");
-}
-
-async fn pump_stream(
-	stream: Box<dyn TunnelPipe>,
-	swap: &mut mpsc::UnboundedReceiver<Box<dyn TunnelPipe>>,
-	swap_open: &mut bool,
-	out: &mut mpsc::UnboundedReceiver<Bytes>,
-	in_tx: &mpsc::UnboundedSender<BytesMut>,
-) -> Option<Box<dyn TunnelPipe>> {
-	let (read, write) = tokio::io::split(stream);
-	let mut reader = FramedRead::new(read, LengthDelimitedCodec::new());
-	let mut writer = FramedWrite::new(write, LengthDelimitedCodec::new());
-	loop {
-		tokio::select! {
-			replacement = swap.recv(), if *swap_open => {
-				match replacement {
-					Some(replacement) => {
-						debug!("ssh transport stream swapped");
-						return Some(replacement);
-					}
-					None => *swap_open = false,
-				}
-			}
-			datagram = out.recv() => {
-				let Some(datagram) = datagram else {
-					return None;
-				};
-				if let Err(e) = writer.send(datagram).await {
-					debug!("ssh transport write ended: {e}");
-					break;
-				}
-			}
-			frame = reader.next() => {
-				match frame {
-					Some(Ok(frame)) => {
-						if in_tx.send(frame).is_err() {
-							return None;
-						}
-					}
-					Some(Err(e)) => {
-						debug!("ssh transport read ended: {e}");
-						break;
-					}
-					None => {
-						debug!("ssh transport stream closed");
-						break;
-					}
-				}
-			}
-		}
-	}
-	if *swap_open {
-		debug!("ssh transport stream broken, waiting for replacement");
-		swap.recv().await
-	} else {
-		None
-	}
-}
-
-impl CustomTransport for SshTransport {
-	fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
-		let parts = self
-			.endpoint
-			.lock()
-			.expect("not poisoned")
-			.take()
-			.ok_or_else(|| io::Error::other("ssh transport already bound"))?;
-		Ok(Box::new(SshEndpoint {
-			local: self.local.clone(),
-			remote: self.remote.clone(),
-			addrs: self.addrs.clone(),
-			sender: self.sender.clone(),
-			incoming: parts.incoming,
-		}))
-	}
-}
-
-struct SshEndpoint {
-	local: CustomAddr,
-	remote: CustomAddr,
-	addrs: n0_watcher::Watchable<Vec<CustomAddr>>,
-	sender: Arc<SshSender>,
-	incoming: mpsc::UnboundedReceiver<BytesMut>,
-}
-
-impl fmt::Debug for SshEndpoint {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("SshEndpoint").finish_non_exhaustive()
-	}
-}
-
-impl CustomEndpoint for SshEndpoint {
-	fn watch_local_addrs(&self) -> n0_watcher::Direct<Vec<CustomAddr>> {
-		self.addrs.watch()
-	}
-
-	fn create_sender(&self) -> Arc<dyn CustomSender> {
-		self.sender.clone()
-	}
-
-	fn poll_recv(
-		&mut self,
-		cx: &mut Context,
-		bufs: &mut [io::IoSliceMut<'_>],
-		metas: &mut [noq_udp::RecvMeta],
-		recv_infos: &mut [RecvInfo],
-	) -> Poll<io::Result<usize>> {
-		assert_eq!(bufs.len(), metas.len());
-		assert_eq!(bufs.len(), recv_infos.len());
-		if bufs.is_empty() {
-			return Poll::Ready(Ok(0));
-		}
-		let mut count = 0;
-		while count < bufs.len() {
-			match self.incoming.poll_recv(cx) {
-				Poll::Ready(Some(frame)) => {
-					let buf = &mut bufs[count];
-					if buf.len() < frame.len() {
-						warn!("ssh transport datagram {} > buf {}", frame.len(), buf.len());
-						if count > 0 {
-							break;
-						}
-						return Poll::Ready(Err(io::Error::other("datagram exceeds recv buffer")));
-					}
-					buf[..frame.len()].copy_from_slice(&frame);
-					metas[count].len = frame.len();
-					metas[count].stride = frame.len();
-					recv_infos[count] =
-						RecvInfo::new(self.remote.clone(), Some(self.local.clone()));
-					count += 1;
-				}
-				Poll::Ready(None) => {
-					if count > 0 {
-						break;
-					}
-					return Poll::Ready(Err(io::Error::other("ssh transport closed")));
-				}
-				Poll::Pending => {
-					if count > 0 {
-						break;
-					}
-					return Poll::Pending;
-				}
-			}
-		}
-		Poll::Ready(Ok(count))
-	}
-}
-
-#[derive(Debug)]
-struct SshSender {
-	tx: mpsc::UnboundedSender<Bytes>,
-}
-
-impl CustomSender for SshSender {
-	fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
-		addr.id() == REMOWT_SSH_TRANSPORT_ID
-	}
-
-	fn poll_send(
-		&self,
-		_cx: &mut Context,
-		_dst: &CustomAddr,
-		_src: Option<&CustomAddr>,
-		transmit: &Transmit<'_>,
-	) -> Poll<io::Result<()>> {
-		let segment = transmit.segment_size.unwrap_or(transmit.contents.len());
-		if segment == 0 || transmit.contents.is_empty() {
-			return Poll::Ready(Ok(()));
-		}
-		for chunk in transmit.contents.chunks(segment) {
-			if self.tx.send(Bytes::copy_from_slice(chunk)).is_err() {
-				return Poll::Ready(Err(io::Error::other("ssh transport writer gone")));
-			}
-		}
-		Poll::Ready(Ok(()))
-	}
+	Ok(builder.bind().await?)
 }
 
 pub struct IrohBiStream {
@@ -555,79 +300,148 @@ impl AsyncWrite for IrohBiStream {
 	}
 }
 
-#[derive(Clone)]
-pub struct TunnelDialer {
-	conn: watch::Sender<Option<Connection>>,
-	router: Arc<Mutex<Option<Arc<DatagramRouter>>>>,
-	ledger: Ledger,
-}
-
-impl Default for TunnelDialer {
-	fn default() -> Self {
-		Self::new()
+pub fn addr_to_wire(addr: &EndpointAddr) -> IrohEndpointAddr {
+	let mut relay = None;
+	let mut direct = Vec::new();
+	for transport in &addr.addrs {
+		match transport {
+			TransportAddr::Ip(socket) => direct.push(socket.to_string()),
+			TransportAddr::Relay(url) => relay = Some(url.to_string()),
+			_ => {}
+		}
+	}
+	IrohEndpointAddr {
+		id: addr.id,
+		relay,
+		direct,
 	}
 }
 
+pub fn addr_from_wire(addr: &IrohEndpointAddr) -> Result<EndpointAddr> {
+	let mut transports = Vec::new();
+	for socket in &addr.direct {
+		transports.push(TransportAddr::Ip(socket.parse()?));
+	}
+	if let Some(relay) = &addr.relay {
+		transports.push(TransportAddr::Relay(relay.parse()?));
+	}
+	Ok(EndpointAddr::from_parts(addr.id, transports))
+}
+
+#[derive(Clone)]
+pub struct TunnelDialer {
+	conn: watch::Sender<Option<Connection>>,
+	generation: Arc<AtomicU64>,
+	router: Arc<DatagramRouter>,
+	ledger: Ledger,
+}
+
 impl TunnelDialer {
-	pub fn new() -> Self {
+	pub fn new(router: Arc<DatagramRouter>) -> Self {
 		let (conn, _) = watch::channel(None);
 		Self {
 			conn,
-			router: Arc::new(Mutex::new(None)),
+			generation: Arc::new(AtomicU64::new(0)),
+			router,
 			ledger: Ledger::default(),
 		}
 	}
 
-	pub fn set_conn(&self, conn: Connection) {
-		*self.router.lock().expect("lock") = Some(DatagramRouter::spawn(conn.clone()));
+	pub fn set_conn(&self, conn: Connection) -> u64 {
+		let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+		self.router.set_conn(conn.clone());
 		self.conn.send_replace(Some(conn));
+		generation
 	}
 
-	pub fn router(&self) -> Option<Arc<DatagramRouter>> {
-		self.router.lock().expect("lock").clone()
+	pub fn is_current(&self, generation: u64) -> bool {
+		self.generation.load(Ordering::Relaxed) == generation
+	}
+
+	pub fn clear(&self) {
+		self.conn.send_replace(None);
+		self.router.clear();
+	}
+
+	pub fn router(&self) -> Arc<DatagramRouter> {
+		self.router.clone()
+	}
+
+	pub fn live_conn(&self) -> Option<Connection> {
+		self.conn
+			.borrow()
+			.clone()
+			.filter(|c| c.close_reason().is_none())
 	}
 
 	pub fn has_live_conn(&self) -> bool {
-		self.conn
-			.borrow()
-			.as_ref()
-			.is_some_and(|c| c.close_reason().is_none())
+		self.live_conn().is_some()
 	}
 
-	pub async fn open_iroh(&self, token: u64, purpose: &str) -> io::Result<IrohBiStream> {
-		debug!(token, purpose, "tunnel over iroh");
-		let mut rx = self.conn.subscribe();
-		let conn = tokio::time::timeout(
-			Duration::from_secs(5),
-			rx.wait_for(|c| c.as_ref().is_some_and(|c| c.close_reason().is_none())),
-		)
-		.await
-		.map_err(|_| io::Error::other("timed out waiting for iroh connection"))?
-		.map_err(|_| io::Error::other("iroh connection channel closed"))?
-		.clone()
-		.expect("is_some");
+	pub fn report(&self) -> String {
+		self.ledger.report()
+	}
+
+	pub fn accepted(&self, send: SendStream, recv: RecvStream, purpose: &str) -> IrohBiStream {
+		IrohBiStream::new(send, recv, self.ledger.hold(purpose))
+	}
+
+	pub async fn open(&self, purpose: &str) -> io::Result<IrohBiStream> {
+		debug!(purpose, "tunnel over iroh");
+		let conn = self
+			.live_conn()
+			.ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no iroh connection"))?;
 		// `open_bi` is documented as instantaneous "unless blocked by flow control", and that
 		// exception is the whole problem: past the peer's concurrent stream limit it simply waits
 		// for credit, with nothing to say why and no bound on how long. A caller cannot tell that
 		// apart from a slow host, so it waits forever on what is really a full link.
 		let waiting = self.ledger.wait(purpose);
-		let (mut send, recv) = tokio::time::timeout(OPEN_STREAM_TIMEOUT, conn.open_bi())
+		let (send, recv) = tokio::time::timeout(OPEN_STREAM_TIMEOUT, conn.open_bi())
 			.await
 			.map_err(|_| {
 				io::Error::other(format!(
 					"no stream to the peer within {OPEN_STREAM_TIMEOUT:?}; its concurrent \
-					 stream limit is reached and nothing is releasing one [agent side: {}]",
+					 stream limit is reached and nothing is releasing one [this side: {}]",
 					self.ledger.report()
 				))
 			})?
 			.map_err(io::Error::other)?;
 		drop(waiting);
-		let held = self.ledger.hold(purpose);
-		send.write_all(&token.to_be_bytes())
-			.await
-			.map_err(io::Error::other)?;
-		Ok(IrohBiStream::new(send, recv, held))
+		Ok(IrohBiStream::new(send, recv, self.ledger.hold(purpose)))
 	}
+}
+
+fn selected_direct(conn: &Connection) -> bool {
+	conn.paths()
+		.iter()
+		.any(|p| p.is_selected() && matches!(p.remote_addr(), iroh::TransportAddr::Ip(_)))
+}
+
+pub fn watch_direct(conn: Connection, on_change: impl Fn(bool) + Send + 'static) {
+	tokio::spawn(async move {
+		let mut events = conn.path_events();
+		let mut direct = selected_direct(&conn);
+		on_change(direct);
+		loop {
+			tokio::select! {
+				event = events.next() => {
+					if event.is_none() {
+						break;
+					}
+				}
+				_ = conn.closed() => break,
+			}
+			let now = selected_direct(&conn);
+			if now != direct {
+				direct = now;
+				debug!(direct, "iroh direct path changed");
+				on_change(direct);
+			}
+		}
+		if direct {
+			on_change(false);
+		}
+	});
 }
 
 const DGRAM_HEADER: usize = 16;
@@ -635,28 +449,51 @@ const DGRAM_HEADER: usize = 16;
 type DatagramRoutes = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<(u64, Bytes)>>>>;
 
 pub struct DatagramRouter {
-	conn: Connection,
+	rpc: WeakRpc<BifConfig>,
+	peer: Address,
+	conn: Mutex<Option<Connection>>,
+	direct: AtomicBool,
 	routes: DatagramRoutes,
 }
 
 impl DatagramRouter {
-	pub fn spawn(conn: Connection) -> Arc<Self> {
-		let routes: DatagramRoutes = Arc::new(Mutex::new(HashMap::new()));
-		let read_routes = routes.clone();
-		let read_conn = conn.clone();
+	pub fn new(rpc: &Rpc<BifConfig>, peer: Address) -> Arc<Self> {
+		let router = Arc::new(Self {
+			rpc: rpc.clone().downgrade(),
+			peer,
+			conn: Mutex::new(None),
+			direct: AtomicBool::new(false),
+			routes: Arc::new(Mutex::new(HashMap::new())),
+		});
+		let weak = Arc::downgrade(&router);
+		rpc.on_datagram(DATAGRAM_CHANNEL, move |from, datagram| {
+			let Some(router) = weak.upgrade() else {
+				return;
+			};
+			if from == router.peer {
+				router.deliver(datagram);
+			} else {
+				debug!(
+					"dropping a datagram from {from:?}, which is not {:?}",
+					router.peer
+				);
+			}
+		});
+		router
+	}
+
+	fn set_conn(self: &Arc<Self>, conn: Connection) {
+		*self.conn.lock().expect("lock") = Some(conn.clone());
+		let router = Arc::downgrade(self);
 		tokio::spawn(async move {
 			loop {
-				match read_conn.read_datagram().await {
-					Ok(dg) if dg.len() >= DGRAM_HEADER => {
-						let session = u64::from_be_bytes(dg[0..8].try_into().expect("8 bytes"));
-						let sub = u64::from_be_bytes(dg[8..16].try_into().expect("8 bytes"));
-						let payload = dg.slice(DGRAM_HEADER..);
-						let tx = read_routes.lock().expect("lock").get(&session).cloned();
-						if let Some(tx) = tx {
-							let _ = tx.send((sub, payload));
-						}
+				match conn.read_datagram().await {
+					Ok(datagram) => {
+						let Some(router) = router.upgrade() else {
+							break;
+						};
+						router.deliver(datagram);
 					}
-					Ok(_) => {}
 					Err(e) => {
 						debug!("datagram read loop ended: {e}");
 						break;
@@ -664,7 +501,28 @@ impl DatagramRouter {
 				}
 			}
 		});
-		Arc::new(Self { conn, routes })
+	}
+
+	fn clear(&self) {
+		self.conn.lock().expect("lock").take();
+		self.direct.store(false, Ordering::Relaxed);
+	}
+
+	pub fn set_direct(&self, direct: bool) {
+		self.direct.store(direct, Ordering::Relaxed);
+	}
+
+	fn deliver(&self, datagram: Bytes) {
+		if datagram.len() < DGRAM_HEADER {
+			return;
+		}
+		let session = u64::from_be_bytes(datagram[0..8].try_into().expect("8 bytes"));
+		let sub = u64::from_be_bytes(datagram[8..16].try_into().expect("8 bytes"));
+		let payload = datagram.slice(DGRAM_HEADER..);
+		let tx = self.routes.lock().expect("lock").get(&session).cloned();
+		if let Some(tx) = tx {
+			let _ = tx.send((sub, payload));
+		}
 	}
 
 	pub fn register(&self, session: u64) -> mpsc::UnboundedReceiver<(u64, Bytes)> {
@@ -682,203 +540,57 @@ impl DatagramRouter {
 		buf.extend_from_slice(&session.to_be_bytes());
 		buf.extend_from_slice(&sub.to_be_bytes());
 		buf.extend_from_slice(payload);
-		self.conn
-			.send_datagram(buf.freeze())
-			.map_err(io::Error::other)
+		let conn = self
+			.direct
+			.load(Ordering::Relaxed)
+			.then(|| self.conn.lock().expect("lock").clone())
+			.flatten()
+			.filter(|c| c.close_reason().is_none());
+		if let Some(conn) = conn {
+			return conn.send_datagram(buf.freeze()).map_err(io::Error::other);
+		}
+		let rpc = self
+			.rpc
+			.clone()
+			.upgrade()
+			.ok_or_else(|| io::Error::other("rpc stopped"))?;
+		rpc.remote(self.peer.clone())
+			.datagram(DATAGRAM_CHANNEL, &buf);
+		Ok(())
 	}
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
-	use iroh::endpoint::presets;
-	use iroh::{EndpointAddr, RelayMode, TransportAddr};
+	use iroh::RelayMode;
 
-	async fn endpoint(
-		secret: SecretKey,
-		stream: impl TunnelPipe,
-		remote: EndpointId,
-		accept: bool,
-	) -> (Endpoint, Arc<SshTransport>) {
-		let local = secret.public();
-		let transport = Arc::new(SshTransport::new(stream, local, remote));
+	pub(crate) async fn endpoint(secret: SecretKey, accept: bool) -> Endpoint {
 		let mut builder = Endpoint::builder(presets::N0)
 			.secret_key(secret)
-			.relay_mode(RelayMode::Disabled)
-			.clear_ip_transports()
-			.add_custom_transport(transport.clone());
+			.relay_mode(RelayMode::Disabled);
 		if accept {
 			builder = builder.alpns(vec![REMOWT_ALPN.to_vec()]);
 		}
-		(builder.bind().await.expect("bind"), transport)
+		builder.bind().await.expect("bind")
 	}
 
-	#[test]
-	fn ssh_transport_is_last_resort() {
-		assert_eq!(path_tier(&AddrKind::IpV4), PathTier::Direct);
-		assert_eq!(path_tier(&AddrKind::IpV6), PathTier::Direct);
-		assert_eq!(path_tier(&AddrKind::Relay), PathTier::Relay);
-		assert_eq!(
-			path_tier(&AddrKind::Custom(REMOWT_SSH_TRANSPORT_ID)),
-			PathTier::Tunnel
-		);
-		assert_eq!(path_tier(&AddrKind::Custom(0xdead)), PathTier::Relay);
-		assert!(PathTier::Direct < PathTier::Relay);
-		assert!(PathTier::Relay < PathTier::Tunnel);
-	}
-
-	#[tokio::test]
-	async fn echo_over_ssh_transport() {
-		let (client_pipe, agent_pipe) = tokio::io::duplex(256 * 1024);
-		let client_secret = SecretKey::generate();
-		let agent_secret = SecretKey::generate();
-		let client_id = client_secret.public();
-		let agent_id = agent_secret.public();
-
-		let (client, _) = endpoint(client_secret, client_pipe, agent_id, false).await;
-		let (agent, _) = endpoint(agent_secret, agent_pipe, client_id, true).await;
-
-		let server = tokio::spawn(async move {
-			let incoming = agent.accept().await.expect("incoming");
-			let conn = incoming
-				.accept()
-				.expect("accept")
-				.await
-				.expect("connecting");
-			assert_eq!(conn.remote_id(), client_id);
-			let (mut send, mut recv) = conn.accept_bi().await.expect("accept_bi");
-			let mut buf = [0u8; 5];
-			recv.read_exact(&mut buf).await.expect("read");
-			send.write_all(&buf).await.expect("write");
-			send.finish().expect("finish");
-			conn.closed().await;
-		});
-
-		let addr =
-			EndpointAddr::from_parts(agent_id, [TransportAddr::Custom(ssh_custom_addr(agent_id))]);
-		let conn = client.connect(addr, REMOWT_ALPN).await.expect("connect");
-		assert_eq!(conn.remote_id(), agent_id);
-		let (mut send, mut recv) = conn.open_bi().await.expect("open_bi");
-		send.write_all(b"hello").await.expect("write");
-		send.finish().expect("finish");
-		let mut buf = [0u8; 5];
-		recv.read_exact(&mut buf).await.expect("read");
-		assert_eq!(&buf, b"hello");
-
-		conn.close(0u32.into(), b"done");
-		let _ = server.await;
-	}
-
-	#[tokio::test]
-	async fn echo_survives_stream_swap() {
-		let (client_pipe, agent_pipe) = tokio::io::duplex(256 * 1024);
-		let client_secret = SecretKey::generate();
-		let agent_secret = SecretKey::generate();
-		let client_id = client_secret.public();
-		let agent_id = agent_secret.public();
-
-		let (client, client_transport) =
-			endpoint(client_secret, client_pipe, agent_id, false).await;
-		let (agent, agent_transport) = endpoint(agent_secret, agent_pipe, client_id, true).await;
-
-		let server = tokio::spawn(async move {
-			let incoming = agent.accept().await.expect("incoming");
-			let conn = incoming
-				.accept()
-				.expect("accept")
-				.await
-				.expect("connecting");
-			for _ in 0..2 {
-				let (mut send, mut recv) = conn.accept_bi().await.expect("accept_bi");
-				let mut buf = [0u8; 5];
-				recv.read_exact(&mut buf).await.expect("read");
-				send.write_all(&buf).await.expect("write");
-				send.finish().expect("finish");
+	pub(crate) fn loopback_addr(ep: &Endpoint) -> EndpointAddr {
+		let addrs = ep.bound_sockets().into_iter().map(|mut addr| {
+			if addr.ip().is_unspecified() {
+				addr.set_ip(match addr {
+					std::net::SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+					std::net::SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+				});
 			}
-			conn.closed().await;
+			TransportAddr::Ip(addr)
 		});
-
-		let addr =
-			EndpointAddr::from_parts(agent_id, [TransportAddr::Custom(ssh_custom_addr(agent_id))]);
-		let conn = client.connect(addr, REMOWT_ALPN).await.expect("connect");
-
-		let echo = async |payload: &[u8; 5]| {
-			let (mut send, mut recv) = conn.open_bi().await.expect("open_bi");
-			send.write_all(payload).await.expect("write");
-			send.finish().expect("finish");
-			let mut buf = [0u8; 5];
-			recv.read_exact(&mut buf).await.expect("read");
-			buf
-		};
-
-		assert_eq!(&echo(b"hello").await, b"hello");
-
-		let (new_client_pipe, new_agent_pipe) = tokio::io::duplex(256 * 1024);
-		client_transport.swap_stream(new_client_pipe);
-		agent_transport.swap_stream(new_agent_pipe);
-
-		assert_eq!(
-			&tokio::time::timeout(Duration::from_secs(10), echo(b"world"))
-				.await
-				.expect("echo after swap timed out"),
-			b"world"
-		);
-
-		conn.close(0u32.into(), b"done");
-		let _ = server.await;
+		EndpointAddr::from_parts(ep.id(), addrs)
 	}
 
-	#[tokio::test]
-	async fn dgram_round_trip() {
-		let (client_pipe, agent_pipe) = tokio::io::duplex(256 * 1024);
-		let client_secret = SecretKey::generate();
-		let agent_secret = SecretKey::generate();
-		let client_id = client_secret.public();
-		let agent_id = agent_secret.public();
-
-		let (client, _) = endpoint(client_secret, client_pipe, agent_id, false).await;
-		let (agent, _) = endpoint(agent_secret, agent_pipe, client_id, true).await;
-
-		let server = tokio::spawn(async move {
-			let incoming = agent.accept().await.expect("incoming");
-			let conn = incoming
-				.accept()
-				.expect("accept")
-				.await
-				.expect("connecting");
-			let router = DatagramRouter::spawn(conn);
-			let mut rx = router.register(7);
-			if let Some((sub, payload)) = rx.recv().await {
-				router.send(7, sub, &payload).expect("send reply");
-			}
-			tokio::time::sleep(Duration::from_millis(200)).await;
-		});
-
-		let addr =
-			EndpointAddr::from_parts(agent_id, [TransportAddr::Custom(ssh_custom_addr(agent_id))]);
-		let conn = client.connect(addr, REMOWT_ALPN).await.expect("connect");
-		let router = DatagramRouter::spawn(conn);
-		let mut rx = router.register(7);
-		router.send(7, 42, b"ping").expect("send");
-		let (sub, payload) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-			.await
-			.expect("datagram timed out")
-			.expect("router closed");
-		assert_eq!(sub, 42);
-		assert_eq!(&payload[..], b"ping");
-		let _ = server.await;
-	}
-
-	async fn connected_pair() -> (Endpoint, Endpoint, Connection, Connection) {
-		let (client_pipe, agent_pipe) = tokio::io::duplex(256 * 1024);
-		let client_secret = SecretKey::generate();
-		let agent_secret = SecretKey::generate();
-		let client_id = client_secret.public();
-		let agent_id = agent_secret.public();
-
-		let (client, _) = endpoint(client_secret, client_pipe, agent_id, false).await;
-		let (agent, _) = endpoint(agent_secret, agent_pipe, client_id, true).await;
-
+	pub(crate) async fn connected_pair() -> (Endpoint, Endpoint, Connection, Connection) {
+		let client = endpoint(SecretKey::generate(), false).await;
+		let agent = endpoint(SecretKey::generate(), true).await;
 		let accepting = agent.clone();
 		let server = tokio::spawn(async move {
 			accepting
@@ -890,39 +602,132 @@ mod tests {
 				.await
 				.expect("connecting")
 		});
-		let addr =
-			EndpointAddr::from_parts(agent_id, [TransportAddr::Custom(ssh_custom_addr(agent_id))]);
-		let client_conn = client.connect(addr, REMOWT_ALPN).await.expect("connect");
+		let client_conn = client
+			.connect(loopback_addr(&agent), REMOWT_ALPN)
+			.await
+			.expect("connect");
 		let agent_conn = server.await.expect("server task");
 		(client, agent, client_conn, agent_conn)
 	}
 
+	#[test]
+	fn endpoint_addresses_survive_the_wire() {
+		let id = SecretKey::generate().public();
+		let addr = EndpointAddr::from_parts(
+			id,
+			[
+				TransportAddr::Ip("192.0.2.7:4433".parse().unwrap()),
+				TransportAddr::Ip("[2001:db8::1]:4433".parse().unwrap()),
+				TransportAddr::Relay("https://relay.example/".parse().unwrap()),
+			],
+		);
+		let wire = addr_to_wire(&addr);
+		assert_eq!(wire.direct.len(), 2);
+		assert_eq!(wire.relay.as_deref(), Some("https://relay.example/"));
+		assert_eq!(addr_from_wire(&wire).unwrap(), addr);
+	}
+
+	#[test]
+	fn direct_paths_beat_the_relay() {
+		assert_eq!(path_tier(&AddrKind::IpV4), PathTier::Direct);
+		assert_eq!(path_tier(&AddrKind::IpV6), PathTier::Direct);
+		assert_eq!(path_tier(&AddrKind::Relay), PathTier::Relay);
+		assert!(PathTier::Direct < PathTier::Relay);
+	}
+
 	#[tokio::test]
-	async fn dialer_skips_closed_connection() {
-		let (_stale_client, _stale_agent, _stale_client_conn, stale_conn) = connected_pair().await;
-		stale_conn.close(0u32.into(), b"stale");
+	async fn loopback_connection_is_direct() {
 		let (_client, _agent, client_conn, agent_conn) = connected_pair().await;
-
-		let dialer = TunnelDialer::new();
-		dialer.set_conn(stale_conn);
-		let replacer = dialer.clone();
-		tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(100)).await;
-			replacer.set_conn(agent_conn);
+		let (tx, mut rx) = mpsc::unbounded_channel();
+		watch_direct(client_conn.clone(), move |direct| {
+			let _ = tx.send(direct);
 		});
+		let direct = tokio::time::timeout(Duration::from_secs(5), async {
+			loop {
+				if rx.recv().await == Some(true) {
+					break true;
+				}
+			}
+		})
+		.await
+		.expect("direct path reported");
+		assert!(direct);
+		drop(agent_conn);
+	}
 
+	#[tokio::test]
+	async fn dialer_opens_streams_on_the_live_connection() {
+		let (_client, _agent, client_conn, agent_conn) = connected_pair().await;
+		let rpc = Rpc::<BifConfig>::new(Address::User);
+		let dialer = TunnelDialer::new(DatagramRouter::new(&rpc, Address::Agent));
+		assert!(dialer.open("test").await.is_err());
+		dialer.set_conn(client_conn);
 		let acceptor = tokio::spawn(async move {
-			let (_send, mut recv) = client_conn.accept_bi().await.expect("accept_bi");
-			let mut buf = [0u8; 8];
-			recv.read_exact(&mut buf).await.expect("read token");
-			u64::from_be_bytes(buf)
+			let (_send, mut recv) = agent_conn.accept_bi().await.expect("accept_bi");
+			let mut buf = [0u8; 5];
+			recv.read_exact(&mut buf).await.expect("read");
+			buf
 		});
-
-		let _stream = dialer.open_iroh(42, "test").await.expect("open_iroh");
-		let token = tokio::time::timeout(Duration::from_secs(5), acceptor)
+		let mut stream = dialer.open("test").await.expect("open");
+		tokio::io::AsyncWriteExt::write_all(&mut stream, b"hello")
 			.await
-			.expect("token timed out")
-			.expect("acceptor task");
-		assert_eq!(token, 42);
+			.expect("write");
+		tokio::io::AsyncWriteExt::flush(&mut stream)
+			.await
+			.expect("flush");
+		let got = tokio::time::timeout(Duration::from_secs(5), acceptor)
+			.await
+			.expect("accepted")
+			.expect("acceptor");
+		assert_eq!(&got, b"hello");
+	}
+
+	#[tokio::test]
+	async fn datagrams_use_iroh_when_direct() {
+		let (_client, _agent, client_conn, agent_conn) = connected_pair().await;
+		let rpc = Rpc::<BifConfig>::new(Address::User);
+		let router = DatagramRouter::new(&rpc, Address::Agent);
+		router.set_conn(client_conn);
+		router.set_direct(true);
+		router.send(7, 42, b"ping").expect("send");
+		let datagram = tokio::time::timeout(Duration::from_secs(5), agent_conn.read_datagram())
+			.await
+			.expect("datagram")
+			.expect("read");
+		assert_eq!(&datagram[..8], &7u64.to_be_bytes());
+		assert_eq!(&datagram[16..], b"ping");
+	}
+
+	#[tokio::test]
+	async fn datagrams_fall_back_inband_from_the_peer_only() {
+		let user = Rpc::<BifConfig>::new(Address::User);
+		let agent = Rpc::<BifConfig>::new(Address::Agent);
+		let plugin = Rpc::<BifConfig>::new(Address::Plugin(1));
+		let link = |a: &Rpc<BifConfig>, b: &Rpc<BifConfig>| {
+			let (x, y) = tokio::io::duplex(1 << 16);
+			let (xr, xw) = tokio::io::split(x);
+			let (yr, yw) = tokio::io::split(y);
+			a.add_direct(b.me(), crate::port::child_port(xr, xw), bifrostlink::Rtt(0));
+			b.add_direct(a.me(), crate::port::child_port(yr, yw), bifrostlink::Rtt(0));
+		};
+		link(&user, &agent);
+		link(&plugin, &agent);
+		let at_user = DatagramRouter::new(&user, Address::Agent);
+		let at_agent = DatagramRouter::new(&agent, Address::User);
+		let at_plugin = DatagramRouter::new(&plugin, Address::Agent);
+		let mut sessions = at_agent.register(7);
+		tokio::time::sleep(Duration::from_millis(200)).await;
+		at_plugin.send(7, 1, b"forged").expect("send");
+		at_user.send(7, 2, b"pong").expect("send");
+		let (sub, payload) = tokio::time::timeout(Duration::from_secs(5), sessions.recv())
+			.await
+			.expect("datagram")
+			.expect("open");
+		assert_eq!((sub, &payload[..]), (2, &b"pong"[..]));
+		tokio::time::sleep(Duration::from_millis(200)).await;
+		assert!(
+			sessions.try_recv().is_err(),
+			"a datagram from a non-peer got through"
+		);
 	}
 }

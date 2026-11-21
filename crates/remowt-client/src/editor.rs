@@ -128,11 +128,7 @@ impl EditorBackend for SshEditor {
 	}
 
 	async fn expose_udp(&self, addr: String) -> Result<u16, Error> {
-		let router = self.conn.datagram_router().ok_or_else(|| {
-			Error::Failed(
-				"udp forward requires the iroh fast path, which is not established".into(),
-			)
-		})?;
+		let router = self.conn.datagram_router();
 
 		let fclient: ForwardClient<BifConfig> = self.conn.endpoints();
 		let session = fclient

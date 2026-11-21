@@ -419,15 +419,18 @@ namespace(remowt) {
 			variant(iroh, match: 1) => text;
 		};
 
+		def(IrohEndpointAddr) {
+			export;
+		} => container {
+			field(id) => endpoint_id;
+			field(relay) => option => text;
+			field(direct) => texts;
+		};
+
 		service(Service) {
 			request(setup, id: 1) {
 				field(client_id) => endpoint_id;
-				field(xport_socket) => path;
-			} => result(Ok: endpoint_id, Err: Error);
-
-			request(reattach, id: 2) {
-				field(xport_socket) => path;
-			} => result(Ok: void, Err: Error);
+			} => result(Ok: IrohEndpointAddr, Err: Error);
 		};
 	};
 

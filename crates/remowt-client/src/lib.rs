@@ -9,12 +9,12 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use bifrostlink::{Remote, Rpc, Rtt};
 use camino::{Utf8Path, Utf8PathBuf};
-use remowt_link_shared::iroh_tunnel::{DatagramRouter, IrohBiStream, SshTransport};
+use remowt_link_shared::iroh_tunnel::{DatagramRouter, TunnelDialer};
+use remowt_link_shared::pipe;
 pub use remowt_link_shared::pipe::{Pipe, PipeAccept, PipeStream};
 use remowt_link_shared::plugin::PluginEndpointsClient;
 use remowt_link_shared::port::{child_port, watched_port};
 use remowt_link_shared::session_cookie::SessionCookie;
-use remowt_link_shared::stream_ledger::Ledger;
 use remowt_link_shared::{Address, BifConfig};
 use russh::client::{ChannelOpenHandle, Config, Handle, Handler, Msg, Session, connect};
 use russh::keys::agent::AgentIdentity;
@@ -470,29 +470,27 @@ struct RemowtInner {
 	reconnect: Option<ReconnectCtx>,
 }
 
-#[derive(Default)]
 struct IrohState {
-	conn: Mutex<Option<iroh::endpoint::Connection>>,
 	endpoint: Mutex<Option<iroh::Endpoint>>,
-	subs: Arc<Mutex<HashMap<u64, (String, oneshot::Sender<IrohBiStream>)>>>,
-	ledger: Ledger,
-	router: Mutex<Option<Arc<DatagramRouter>>>,
-	transport: Mutex<Option<Arc<SshTransport>>>,
+	dialer: Arc<TunnelDialer>,
 }
 
 impl IrohState {
-	fn live_conn(&self) -> Option<iroh::endpoint::Connection> {
-		self.conn
-			.lock()
-			.expect("lock")
-			.clone()
-			.filter(|conn| conn.close_reason().is_none())
+	fn new(rpc: &Rpc<BifConfig>) -> Self {
+		let dialer = Arc::new(TunnelDialer::new(DatagramRouter::new(rpc, Address::Agent)));
+		rpc.add_pipe_carrier(
+			pipe::IROH,
+			pipe::IROH_RANK,
+			pipe::IrohCarrier(dialer.clone()),
+		);
+		Self {
+			endpoint: Mutex::new(None),
+			dialer,
+		}
 	}
 
 	fn reset(&self) {
-		self.conn.lock().expect("lock").take();
-		self.router.lock().expect("lock").take();
-		self.transport.lock().expect("lock").take();
+		self.dialer.clear();
 		let endpoint = self.endpoint.lock().expect("lock").take();
 		if let Some(endpoint) = endpoint {
 			tokio::spawn(async move { endpoint.close().await });
@@ -585,6 +583,7 @@ impl Remowt {
 			);
 		}
 
+		let iroh = IrohState::new(&rpc);
 		let remowt = Self(Arc::new(RemowtInner {
 			transport: Transport::Ssh {
 				sess: SshSession::new(sess),
@@ -598,7 +597,7 @@ impl Remowt {
 			children: Mutex::new(Vec::new()),
 			_runtime_tmp: None,
 			user: remowt_user,
-			iroh: IrohState::default(),
+			iroh,
 			reconnect,
 		}));
 		if !disable_iroh {
@@ -629,6 +628,7 @@ impl Remowt {
 
 		let (runtime_dir, runtime_tmp) = local_runtime_dir()?;
 
+		let iroh = IrohState::new(&rpc);
 		let remowt = Self(Arc::new(RemowtInner {
 			transport: Transport::Local {
 				agent_path,
@@ -640,7 +640,7 @@ impl Remowt {
 			children: Mutex::new(vec![child]),
 			_runtime_tmp: runtime_tmp,
 			user,
-			iroh: IrohState::default(),
+			iroh,
 			reconnect: None,
 		}));
 		Ok(remowt)
@@ -889,92 +889,39 @@ impl Remowt {
 
 	async fn try_setup_iroh(&self) -> Result<()> {
 		use remowt_endpoints::iroh_tunnel::IrohTunnelClient;
-		use remowt_link_shared::iroh_tunnel::{REMOWT_ALPN, build_endpoint, ssh_custom_addr};
+		use remowt_link_shared::iroh_tunnel::{REMOWT_ALPN, addr_from_wire, build_endpoint};
 
-		let (listener, sock) = self.bind_runtime_unix("iroh-xport").await?;
 		let secret = iroh::SecretKey::generate();
 		let client_id = secret.public();
-
+		let ep = build_endpoint(secret, false).await?;
 		let client: IrohTunnelClient<BifConfig> =
 			IrohTunnelClient::new(self.0.rpc.remote(Address::Agent));
-		let (stream, agent_id) = tokio::try_join!(listener.accept(), async {
-			client
-				.setup(client_id, sock)
-				.await?
-				.map_err(|e| anyhow!("agent iroh setup failed: {e}"))
-		})?;
-		debug!(%agent_id, "iroh transport pipe connected");
-
-		let (ep, transport) = build_endpoint(secret, stream, agent_id, false).await?;
-		*self.0.iroh.transport.lock().expect("lock") = Some(transport);
-		debug!(id = %ep.id(), "iroh endpoint bound, connecting to agent");
-		let addr = iroh::EndpointAddr::from_parts(
-			agent_id,
-			[iroh::TransportAddr::Custom(ssh_custom_addr(agent_id))],
-		);
-		let conn = ep.connect(addr, REMOWT_ALPN).await?;
+		let agent = client
+			.setup(client_id)
+			.await?
+			.map_err(|e| anyhow!("agent iroh setup failed: {e}"))?;
+		let agent_id = agent.id;
+		debug!(id = %ep.id(), %agent_id, "iroh endpoint bound, connecting to agent");
+		let conn = ep.connect(addr_from_wire(&agent)?, REMOWT_ALPN).await?;
 		ensure!(conn.remote_id() == agent_id, "iroh peer identity mismatch");
 		debug!("iroh fast tunnel established");
 		remowt_link_shared::iroh_tunnel::spawn_path_logger(conn.clone(), "client");
+		pipe::serve_iroh(&self.0.rpc, &self.0.iroh.dialer, conn, Address::Agent);
 
-		let subs = self.0.iroh.subs.clone();
-		let ledger = self.0.iroh.ledger.clone();
-		let accept_conn = conn.clone();
-		tokio::spawn(async move {
-			loop {
-				match accept_conn.accept_bi().await {
-					Ok((send, mut recv)) => {
-						let subs = subs.clone();
-						let ledger = ledger.clone();
-						tokio::spawn(async move {
-							let mut buf = [0u8; 8];
-							if tokio::io::AsyncReadExt::read_exact(&mut recv, &mut buf)
-								.await
-								.is_err()
-							{
-								return;
-							}
-							let token = u64::from_be_bytes(buf);
-							let sub = subs.lock().expect("lock").remove(&token);
-							match sub {
-								Some((hint, tx)) if !tx.is_closed() => {
-									let held = ledger.hold(&hint);
-									let _ = tx.send(IrohBiStream::new(send, recv, held));
-								}
-								Some((hint, _)) => {
-									debug!(
-										token,
-										hint, "iroh stream arrived after its opener gave up"
-									)
-								}
-								None => debug!(token, "iroh stream arrived for an unknown token"),
-							}
-						});
-					}
-					Err(e) => {
-						debug!("iroh accept loop ended: {e}");
-						break;
-					}
-				}
-			}
-		});
-
-		*self.0.iroh.router.lock().expect("lock") = Some(DatagramRouter::spawn(conn.clone()));
 		let previous = self.0.iroh.endpoint.lock().expect("lock").replace(ep);
 		if let Some(previous) = previous {
 			tokio::spawn(async move { previous.close().await });
 		}
-		*self.0.iroh.conn.lock().expect("lock") = Some(conn);
 		Ok(())
 	}
 
 	pub fn tunnel_report(&self) -> Option<String> {
-		self.0.iroh.live_conn()?;
-		Some(self.0.iroh.ledger.report())
+		self.0.iroh.dialer.live_conn()?;
+		Some(self.0.iroh.dialer.report())
 	}
 
-	pub fn datagram_router(&self) -> Option<Arc<DatagramRouter>> {
-		self.0.iroh.router.lock().expect("lock").clone()
+	pub fn datagram_router(&self) -> Arc<DatagramRouter> {
+		self.0.iroh.dialer.router()
 	}
 
 	async fn reconnect_once(&self) -> Result<oneshot::Receiver<()>> {
@@ -1024,40 +971,11 @@ impl Remowt {
 	}
 
 	async fn restore_iroh(&self, respawned: bool) {
-		if !respawned && self.0.iroh.live_conn().is_some() {
-			match tokio::time::timeout(IROH_SETUP_TIMEOUT, self.reattach_iroh()).await {
-				Ok(Ok(())) => return,
-				Ok(Err(e)) => {
-					warn!("iroh ssh transport reattach failed, setting up a new connection: {e:#}")
-				}
-				Err(_) => warn!(
-					"iroh ssh transport reattach timed out after {IROH_SETUP_TIMEOUT:?}, setting up a new connection"
-				),
-			}
+		if !respawned && self.0.iroh.dialer.has_live_conn() {
+			return;
 		}
 		self.0.iroh.reset();
 		self.setup_iroh().await;
-	}
-
-	async fn reattach_iroh(&self) -> Result<()> {
-		use remowt_endpoints::iroh_tunnel::IrohTunnelClient;
-
-		let transport = self.0.iroh.transport.lock().expect("lock").clone();
-		let Some(transport) = transport else {
-			return Ok(());
-		};
-		let (listener, sock) = self.bind_runtime_unix("iroh-xport").await?;
-		let client: IrohTunnelClient<BifConfig> =
-			IrohTunnelClient::new(self.0.rpc.remote(Address::Agent));
-		let (stream, ()) = tokio::try_join!(listener.accept(), async {
-			client
-				.reattach(sock)
-				.await?
-				.map_err(|e| anyhow!("agent iroh reattach failed: {e}"))
-		})?;
-		transport.swap_stream(stream);
-		debug!("iroh ssh transport reattached");
-		Ok(())
 	}
 }
 

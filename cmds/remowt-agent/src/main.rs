@@ -22,7 +22,8 @@ use remowt_link_shared::generated::remowt::{
 	nix_daemon::service::Server as _, pty::service::Server as _, subprocess::service::Server as _,
 	systemd::service::Server as _,
 };
-use remowt_link_shared::iroh_tunnel::TunnelDialer;
+use remowt_link_shared::iroh_tunnel::{DatagramRouter, TunnelDialer};
+use remowt_link_shared::pipe;
 use remowt_link_shared::port::watched_port;
 use remowt_link_shared::session_cookie::{self, CookieHash};
 use remowt_link_shared::{Address, BifConfig, gateway};
@@ -338,14 +339,20 @@ async fn main_real_agent(
 	};
 	let rpc = Rpc::<BifConfig>::new(address);
 
-	let dialer = Arc::new(TunnelDialer::new());
+	let router = DatagramRouter::new(&rpc, Address::User);
+	let dialer = Arc::new(TunnelDialer::new(router.clone()));
+	rpc.add_pipe_carrier(
+		pipe::IROH,
+		pipe::IROH_RANK,
+		pipe::IrohCarrier(dialer.clone()),
+	);
 	Fs::new().register_endpoints(&rpc);
 	Systemd.register_endpoints(&rpc);
 	Pty::new().register_endpoints(&rpc);
 	Subprocess::new().register_endpoints(&rpc);
 	NixDaemon::new().register_endpoints(&rpc);
-	IrohTunnel::new(dialer.clone()).register_endpoints(&rpc);
-	Forward::new(dialer.clone()).register_endpoints(&rpc);
+	IrohTunnel::new(dialer, &rpc).register_endpoints(&rpc);
+	Forward::new(router).register_endpoints(&rpc);
 
 	remowt_plugin::host::serve(&rpc);
 

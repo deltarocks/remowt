@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use remowt_link_shared::generated::remowt::forward::service;
 pub use remowt_link_shared::generated::remowt::forward::service::Client as ForwardClient;
 pub use remowt_link_shared::generated::remowt::forward::{ConnectFailure, Error};
-use remowt_link_shared::iroh_tunnel::TunnelDialer;
+use remowt_link_shared::iroh_tunnel::DatagramRouter;
 use remowt_link_shared::pipe::Pipe;
 use remowt_link_shared::{Address, BifConfig};
 use std::result::Result;
@@ -22,14 +22,14 @@ fn connect_failed(addr: String, error: std::io::Error) -> Error {
 
 #[derive(Clone)]
 pub struct Forward {
-	dialer: Arc<TunnelDialer>,
+	router: Arc<DatagramRouter>,
 	next_session: Arc<AtomicU64>,
 }
 
 impl Forward {
-	pub fn new(dialer: Arc<TunnelDialer>) -> Self {
+	pub fn new(router: Arc<DatagramRouter>) -> Self {
 		Self {
-			dialer,
+			router,
 			next_session: Arc::new(AtomicU64::new(0)),
 		}
 	}
@@ -54,7 +54,7 @@ impl Forward {
 
 	async fn open_udp(&self, addr: String) -> Result<u64, Error> {
 		let target: SocketAddr = addr.parse().map_err(|_| Error::BadAddr(addr.clone()))?;
-		let router = self.dialer.router().ok_or(Error::NoIroh)?;
+		let router = self.router.clone();
 		let session = self.next_session.fetch_add(1, Ordering::Relaxed);
 		let mut rx = router.register(session);
 
