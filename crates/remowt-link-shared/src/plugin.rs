@@ -1,20 +1,9 @@
 use std::future::Future;
 
-use bifrostlink::Config;
-use bifrostlink::declarative::endpoints;
-use serde::{Deserialize, Serialize};
-
-#[derive(Serialize, Deserialize, Debug, thiserror::Error)]
-pub enum Error {
-	#[error("plugin name must be a bare file name")]
-	BadName,
-	#[error("spawning plugin failed: {0}")]
-	Spawn(String),
-	#[error("failed to wait for connection, plugin process has died?")]
-	ConnectionWaitError,
-	#[error("agent is shutting down")]
-	Gone,
-}
+pub use crate::generated::remowt::plugin::Error;
+use crate::generated::remowt::plugin::service;
+pub use crate::generated::remowt::plugin::service::Client as PluginEndpointsClient;
+use crate::{Address, BifConfig};
 
 pub trait PluginHost: Send + Sync {
 	fn load_plugin(&self, id: u16, name: String) -> impl Future<Output = Result<(), Error>> + Send;
@@ -28,14 +17,21 @@ pub trait PluginHost: Send + Sync {
 
 pub struct PluginEndpoints<H>(pub H);
 
-#[endpoints(ns = 9)]
-impl<H: PluginHost + 'static> PluginEndpoints<H> {
-	#[endpoints(id = 1)]
-	async fn load_plugin(&self, id: u16, name: String) -> Result<(), Error> {
-		self.0.load_plugin(id, name).await
+impl<H: PluginHost + 'static> service::Server<BifConfig> for PluginEndpoints<H> {
+	async fn load_plugin(
+		&self,
+		_from: Address,
+		id: u16,
+		name: String,
+	) -> Result<Result<(), Error>, crate::Error> {
+		Ok(self.0.load_plugin(id, name).await)
 	}
-	#[endpoints(id = 2)]
-	async fn load_plugin_path(&self, id: u16, path: String) -> Result<(), Error> {
-		self.0.load_plugin_path(id, path).await
+	async fn load_plugin_path(
+		&self,
+		_from: Address,
+		id: u16,
+		path: String,
+	) -> Result<Result<(), Error>, crate::Error> {
+		Ok(self.0.load_plugin_path(id, path).await)
 	}
 }

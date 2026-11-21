@@ -4,7 +4,6 @@ use std::time::Duration;
 use std::{fs, io};
 
 use anyhow::{Context as _, anyhow, bail};
-use bifrostlink::declarative::RemoteEndpoints as _;
 use nix::libc;
 use remowt_link_shared::editor::EditorEndpointsClient;
 use remowt_link_shared::{Address, BifConfig, gateway};
@@ -12,7 +11,7 @@ use tokio::process::Command;
 
 pub async fn forward(udp: bool, addr: String) -> anyhow::Result<()> {
 	let rpc = gateway::connect(&gateway::socket_path()?).await?;
-	let editor = EditorEndpointsClient::<BifConfig>::wrap(rpc.remote(Address::User));
+	let editor = EditorEndpointsClient::<BifConfig>::new(rpc.remote(Address::User));
 	let local = if udp {
 		editor.expose_udp(addr).await
 	} else {
@@ -62,7 +61,7 @@ pub async fn edit(path: String) -> anyhow::Result<()> {
 		.context("nvim did not start its server")?;
 
 	let rpc = gateway::connect(&gateway::socket_path()?).await?;
-	let editor = EditorEndpointsClient::<BifConfig>::wrap(rpc.remote(Address::User));
+	let editor = EditorEndpointsClient::<BifConfig>::new(rpc.remote(Address::User));
 	let result = editor
 		.open_editor(sock_str)
 		.await

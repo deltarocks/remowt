@@ -1,6 +1,5 @@
 use std::path::Path;
 
-use bifrostlink::declarative::RemoteEndpoints as _;
 use remowt_link_shared::{Address, BifConfig, gateway};
 use tracing::debug;
 
@@ -30,7 +29,7 @@ impl AutoPrompter {
 
 	async fn try_connect(path: &Path) -> Option<PromptEndpointsClient<BifConfig>> {
 		match gateway::connect(path).await {
-			Ok(rpc) => Some(PromptEndpointsClient::wrap(rpc.remote(Address::User))),
+			Ok(rpc) => Some(PromptEndpointsClient::new(rpc.remote(Address::User))),
 			Err(e) => {
 				debug!("local prompt agent unavailable, falling back to rofi: {e}");
 				None

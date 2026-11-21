@@ -8,9 +8,6 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 bifrostlink.workspace = true
-bifrostlink-macros.workspace = true
 remowt-link-shared.workspace = true
-serde.workspace = true
-thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync"] }
 tracing.workspace = true

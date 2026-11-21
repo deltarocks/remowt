@@ -27,7 +27,7 @@ pub fn host_address() -> Result<Address> {
 
 pub fn run<F>(register: F) -> Result<()>
 where
-	F: FnOnce(&mut Rpc<BifConfig>),
+	F: FnOnce(&Rpc<BifConfig>),
 {
 	tracing_subscriber::fmt()
 		.with_writer(std::io::stderr)
@@ -37,9 +37,9 @@ where
 	let host = host_address()?;
 	let runtime = Builder::new_current_thread().enable_all().build()?;
 	runtime.block_on(async move {
-		let mut rpc = Rpc::<BifConfig>::new(Address::Plugin(index));
+		let rpc = Rpc::<BifConfig>::new(Address::Plugin(index));
 		rpc.add_direct(host, from_stdio(), Rtt(0));
-		register(&mut rpc);
+		register(&rpc);
 		let _rpc = rpc;
 		pending::<Result<()>>().await
 	})

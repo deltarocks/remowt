@@ -70,10 +70,10 @@ async fn main() -> anyhow::Result<()> {
 			*escalate,
 		),
 	};
-	let mut rpc = conn.rpc();
+	let rpc = conn.rpc();
 
 	serve_prompts(
-		&mut rpc,
+		&rpc,
 		PrependSourcePrompter {
 			prompter: AutoPrompter::new().await,
 			source: match opts {
@@ -84,7 +84,7 @@ async fn main() -> anyhow::Result<()> {
 		},
 	);
 	if conn.ssh().is_some() {
-		serve_editor(&mut rpc, SshEditor { conn: conn.clone() });
+		serve_editor(&rpc, SshEditor { conn: conn.clone() });
 	}
 
 	debug!("entering shell");

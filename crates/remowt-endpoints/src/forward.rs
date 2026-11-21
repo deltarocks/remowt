@@ -3,24 +3,20 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bifrostlink::Config;
-use bifrostlink::declarative::endpoints;
+use remowt_link_shared::generated::remowt::forward::service;
+pub use remowt_link_shared::generated::remowt::forward::service::Client as ForwardClient;
+pub use remowt_link_shared::generated::remowt::forward::{ConnectFailure, Error};
 use remowt_link_shared::iroh_tunnel::{TunnelAddr, TunnelDialer};
-use serde::{Deserialize, Serialize};
+use remowt_link_shared::{Address, BifConfig};
 use std::result::Result;
 use tokio::net::{TcpStream, UdpSocket, UnixStream};
 use tracing::warn;
 
-#[derive(Serialize, Deserialize, Debug, thiserror::Error)]
-pub enum Error {
-	#[error("tunnel unavailable: {0}")]
-	Tunnel(String),
-	#[error("connect to {0} failed: {1}")]
-	Connect(String, String),
-	#[error("invalid target address {0:?}")]
-	BadAddr(String),
-	#[error("udp forward requires the iroh fast path, which is not established")]
-	NoIroh,
+fn connect_failed(addr: String, error: std::io::Error) -> Error {
+	Error::Connect(ConnectFailure {
+		addr,
+		error: error.to_string(),
+	})
 }
 
 #[derive(Clone)]
@@ -38,9 +34,7 @@ impl Forward {
 	}
 }
 
-#[endpoints(ns = 12)]
 impl Forward {
-	#[endpoints(id = 1)]
 	async fn connect_tcp(&self, tunnel: TunnelAddr, addr: String) -> Result<(), Error> {
 		let stream = self
 			.dialer
@@ -49,7 +43,7 @@ impl Forward {
 			.map_err(|e| Error::Tunnel(e.to_string()))?;
 		let tcp = TcpStream::connect(&addr)
 			.await
-			.map_err(|e| Error::Connect(addr, e.to_string()))?;
+			.map_err(|e| connect_failed(addr, e))?;
 		tokio::spawn(async move {
 			let mut stream = stream;
 			let mut tcp = tcp;
@@ -58,7 +52,6 @@ impl Forward {
 		Ok(())
 	}
 
-	#[endpoints(id = 2)]
 	async fn open_udp(&self, addr: String) -> Result<u64, Error> {
 		let target: SocketAddr = addr.parse().map_err(|_| Error::BadAddr(addr.clone()))?;
 		let router = self.dialer.router().ok_or(Error::NoIroh)?;
@@ -108,7 +101,6 @@ impl Forward {
 		Ok(session)
 	}
 
-	#[endpoints(id = 3)]
 	async fn connect_unix(&self, tunnel: TunnelAddr, path: String) -> Result<(), Error> {
 		let stream = self
 			.dialer
@@ -117,13 +109,39 @@ impl Forward {
 			.map_err(|e| Error::Tunnel(e.to_string()))?;
 		let unix = UnixStream::connect(&path)
 			.await
-			.map_err(|e| Error::Connect(path, e.to_string()))?;
+			.map_err(|e| connect_failed(path, e))?;
 		tokio::spawn(async move {
 			let mut stream = stream;
 			let mut unix = unix;
 			let _ = tokio::io::copy_bidirectional(&mut stream, &mut unix).await;
 		});
 		Ok(())
+	}
+}
+
+impl service::Server<BifConfig> for Forward {
+	async fn connect_tcp(
+		&self,
+		_from: Address,
+		tunnel: TunnelAddr,
+		addr: String,
+	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
+		Ok(Forward::connect_tcp(self, tunnel, addr).await)
+	}
+	async fn open_udp(
+		&self,
+		_from: Address,
+		addr: String,
+	) -> Result<Result<u64, Error>, remowt_link_shared::Error> {
+		Ok(Forward::open_udp(self, addr).await)
+	}
+	async fn connect_unix(
+		&self,
+		_from: Address,
+		tunnel: TunnelAddr,
+		path: String,
+	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
+		Ok(Forward::connect_unix(self, tunnel, path).await)
 	}
 }
 

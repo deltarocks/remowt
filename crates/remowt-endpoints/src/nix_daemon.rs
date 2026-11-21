@@ -3,11 +3,12 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 
-use bifrostlink::Config;
-use bifrostlink::declarative::endpoints;
 use camino::Utf8PathBuf;
+pub use remowt_link_shared::generated::remowt::nix_daemon::Error;
+use remowt_link_shared::generated::remowt::nix_daemon::service;
+pub use remowt_link_shared::generated::remowt::nix_daemon::service::Client as NixDaemonClient;
 use remowt_link_shared::iroh_tunnel::{TunnelAddr, TunnelDialer};
-use serde::{Deserialize, Serialize};
+use remowt_link_shared::{Address, BifConfig};
 use std::result::Result;
 use tempfile::TempPath;
 use tokio::io::{self, AsyncWriteExt as _};
@@ -22,16 +23,6 @@ impl NixDaemon {
 	pub fn new(dialer: Arc<TunnelDialer>) -> Self {
 		Self { dialer }
 	}
-}
-
-#[derive(Serialize, Deserialize, Debug, thiserror::Error)]
-pub enum Error {
-	#[error("nix daemon unavailable: {0}")]
-	DaemonUnavailable(String),
-	#[error("tunnel socket unavailable: {0}")]
-	Tunnel(String),
-	#[error("staging netrc failed: {0}")]
-	Netrc(String),
 }
 
 fn stage_netrc(contents: &str) -> Result<(TempPath, Utf8PathBuf), Error> {
@@ -51,9 +42,7 @@ fn stage_netrc(contents: &str) -> Result<(TempPath, Utf8PathBuf), Error> {
 	Ok((path, utf8))
 }
 
-#[endpoints(ns = 4)]
 impl NixDaemon {
-	#[endpoints(id = 2)]
 	async fn serve_store(
 		&self,
 		store: String,
@@ -99,5 +88,18 @@ impl NixDaemon {
 			drop(netrc);
 		});
 		Ok(netrc_path)
+	}
+}
+
+impl service::Server<BifConfig> for NixDaemon {
+	async fn serve_store(
+		&self,
+		_from: Address,
+		store: String,
+		program: Option<String>,
+		netrc: Option<String>,
+		tunnel: TunnelAddr,
+	) -> Result<Result<Option<Utf8PathBuf>, Error>, remowt_link_shared::Error> {
+		Ok(NixDaemon::serve_store(self, store, program, netrc, tunnel).await)
 	}
 }

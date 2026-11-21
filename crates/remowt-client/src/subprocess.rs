@@ -3,7 +3,9 @@ use std::pin::pin;
 use anyhow::{Result, anyhow, bail};
 use camino::Utf8PathBuf;
 use futures::StreamExt as _;
-use remowt_endpoints::subprocess::{ProcId, SpawnSpec, StderrSpec, StdioSpec, SubprocessClient};
+use remowt_endpoints::subprocess::{
+	EnvVar, ProcId, SpawnSpec, StderrSpec, StdioSpec, SubprocessClient,
+};
 use remowt_link_shared::BifConfig;
 use remowt_link_shared::iroh_tunnel::TunnelAddr;
 use serde::de::DeserializeOwned;
@@ -165,7 +167,10 @@ impl Remowt {
 		let spec = SpawnSpec {
 			program: program.clone(),
 			args,
-			env,
+			env: env
+				.into_iter()
+				.map(|(key, value)| EnvVar { key, value })
+				.collect(),
 			env_clear,
 			cwd,
 			stdin: stdin_spec,

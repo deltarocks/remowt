@@ -11,12 +11,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bifrostlink::Rpc;
-use bifrostlink::declarative::RemoteEndpoints;
 use bifrostlink_ports::unix_socket::from_socket;
 use clap::Parser;
 use remowt_endpoints::{
 	forward::Forward, fs::Fs, iroh_tunnel::IrohTunnel, nix_daemon::NixDaemon, pty::Pty,
 	subprocess::Subprocess, systemd::Systemd,
+};
+use remowt_link_shared::generated::remowt::{
+	forward::service::Server as _, fs::service::Server as _, iroh_tunnel::service::Server as _,
+	nix_daemon::service::Server as _, pty::service::Server as _, subprocess::service::Server as _,
+	systemd::service::Server as _,
 };
 use remowt_link_shared::iroh_tunnel::TunnelDialer;
 use remowt_link_shared::port::watched_port;
@@ -308,8 +312,8 @@ async fn main_real() -> anyhow::Result<()> {
 	let rofi = RofiPrompter::default();
 	register_auth_agent(&system_conn, Agent::new(helper, rofi.clone())).await?;
 
-	let mut rpc = Rpc::<BifConfig>::new(Address::User);
-	serve_prompts(&mut rpc, rofi);
+	let rpc = Rpc::<BifConfig>::new(Address::User);
+	serve_prompts(&rpc, rofi);
 
 	gateway::serve(rpc.clone(), &gateway::local_socket()?).await?;
 
@@ -332,20 +336,20 @@ async fn main_real_agent(
 	} else {
 		Address::Agent
 	};
-	let mut rpc = Rpc::<BifConfig>::new(address);
+	let rpc = Rpc::<BifConfig>::new(address);
 
 	let dialer = Arc::new(TunnelDialer::new());
-	Fs::new().register_endpoints(&mut rpc);
-	Systemd.register_endpoints(&mut rpc);
-	Pty::new(dialer.clone()).register_endpoints(&mut rpc);
-	Subprocess::new(dialer.clone()).register_endpoints(&mut rpc);
-	NixDaemon::new(dialer.clone()).register_endpoints(&mut rpc);
-	IrohTunnel::new(dialer.clone()).register_endpoints(&mut rpc);
-	Forward::new(dialer.clone()).register_endpoints(&mut rpc);
+	Fs::new().register_endpoints(&rpc);
+	Systemd.register_endpoints(&rpc);
+	Pty::new(dialer.clone()).register_endpoints(&rpc);
+	Subprocess::new(dialer.clone()).register_endpoints(&rpc);
+	NixDaemon::new(dialer.clone()).register_endpoints(&rpc);
+	IrohTunnel::new(dialer.clone()).register_endpoints(&rpc);
+	Forward::new(dialer.clone()).register_endpoints(&rpc);
 
-	remowt_plugin::host::serve(&mut rpc);
+	remowt_plugin::host::serve(&rpc);
 
-	let user_prompter = PromptEndpointsClient::wrap(rpc.remote(Address::User));
+	let user_prompter = PromptEndpointsClient::new(rpc.remote(Address::User));
 
 	let helpers = tempfile::Builder::new().prefix("remowt-path.").tempdir()?;
 	let gateway_socket = helpers.path().join(gateway::SOCKET_NAME);

@@ -1,5 +1,3 @@
-use core::fmt;
-use std::borrow::Cow;
 use std::future::Future;
 use std::result;
 
@@ -7,25 +5,10 @@ pub mod auto;
 pub mod bifrost;
 pub mod rofi;
 
-#[derive(thiserror::Error, Debug, serde::Serialize, serde::Deserialize)]
-pub enum Error {
-	#[error("user has cancelled input")]
-	Cancel,
-	#[error("input error: {0}")]
-	InputError(String),
-	#[error("unknown remote error: {0}")]
-	Remote(String),
-}
+pub use remowt_link_shared::Source;
+pub use remowt_link_shared::generated::remowt::prompt::Error;
 
 pub type Result<T, E = Error> = result::Result<T, E>;
-
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
-pub struct Source(pub Cow<'static, str>);
-impl fmt::Display for Source {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(f, "<u>{}</u>", self.0)
-	}
-}
 
 pub trait Prompter: Send + Sync {
 	fn prompt_radio(

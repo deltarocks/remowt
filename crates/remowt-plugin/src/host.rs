@@ -5,12 +5,13 @@ use std::sync::Mutex;
 use bifrostlink::{Rpc, Rtt, WeakRpc};
 use tokio::process::{Child, Command};
 
+use remowt_link_shared::generated::remowt::plugin::service::Server as _;
 use remowt_link_shared::plugin::{Error, PluginEndpoints, PluginHost};
 use remowt_link_shared::port::child_port;
 use remowt_link_shared::{Address, BifConfig};
 use tokio::select;
 
-pub fn serve(rpc: &mut Rpc<BifConfig>) {
+pub fn serve(rpc: &Rpc<BifConfig>) {
 	let host = Host {
 		me: rpc.me(),
 		rpc: rpc.clone().downgrade(),

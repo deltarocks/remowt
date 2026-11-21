@@ -7,39 +7,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use bifrostlink::Config;
-use bifrostlink::declarative::endpoints;
 use nix::libc;
 use nix::pty::{OpenptyResult, Winsize, openpty};
+use remowt_link_shared::generated::remowt::pty::service;
+pub use remowt_link_shared::generated::remowt::pty::service::Client as PtyClient;
+pub use remowt_link_shared::generated::remowt::pty::{Error, ShellId};
 use remowt_link_shared::iroh_tunnel::{TunnelAddr, TunnelDialer};
-use serde::{Deserialize, Serialize};
+use remowt_link_shared::{Address, BifConfig};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::{debug, info, warn};
-
-pub type ShellId = u64;
-
-#[derive(Serialize, Deserialize, Debug, thiserror::Error)]
-pub enum Error {
-	#[error("openpty failed: {0}")]
-	Open(String),
-	#[error("failed to spawn shell: {0}")]
-	Spawn(String),
-	#[error("failed to connect to forwarded socket: {0}")]
-	Connect(String),
-	#[error("no shell with that id")]
-	NoSuchShell,
-	#[error("resize failed: {0}")]
-	Resize(String),
-	#[error("io error: {0}")]
-	Io(String),
-}
-
-impl From<io::Error> for Error {
-	fn from(e: io::Error) -> Self {
-		Error::Io(e.to_string())
-	}
-}
 
 #[derive(Clone)]
 pub struct Pty {
@@ -58,9 +35,7 @@ impl Pty {
 	}
 }
 
-#[endpoints(ns = 7)]
 impl Pty {
-	#[endpoints(id = 1)]
 	async fn open_shell(
 		&self,
 		tunnel: TunnelAddr,
@@ -137,7 +112,6 @@ impl Pty {
 		Ok(id)
 	}
 
-	#[endpoints(id = 2)]
 	async fn resize(&self, id: ShellId, cols: u16, rows: u16) -> Result<(), Error> {
 		let ws = libc::winsize {
 			ws_row: rows,
@@ -153,6 +127,28 @@ impl Pty {
 			return Err(Error::Resize(io::Error::last_os_error().to_string()));
 		}
 		Ok(())
+	}
+}
+
+impl service::Server<BifConfig> for Pty {
+	async fn open_shell(
+		&self,
+		_from: Address,
+		tunnel: TunnelAddr,
+		term: String,
+		cols: u16,
+		rows: u16,
+	) -> Result<Result<ShellId, Error>, remowt_link_shared::Error> {
+		Ok(Pty::open_shell(self, tunnel, term, cols, rows).await)
+	}
+	async fn resize(
+		&self,
+		_from: Address,
+		id: ShellId,
+		cols: u16,
+		rows: u16,
+	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
+		Ok(Pty::resize(self, id, cols, rows).await)
 	}
 }
 

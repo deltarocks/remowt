@@ -1,74 +1,24 @@
 use std::collections::HashMap;
-use std::io;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bifrostlink::Config;
-use bifrostlink::declarative::endpoints;
-use camino::Utf8PathBuf;
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
-use remowt_link_shared::iroh_tunnel::{TunnelAddr, TunnelDialer, TunnelStream};
-use serde::{Deserialize, Serialize};
+use remowt_link_shared::generated::remowt::subprocess::service;
+pub use remowt_link_shared::generated::remowt::subprocess::service::Client as SubprocessClient;
+pub use remowt_link_shared::generated::remowt::subprocess::{
+	EnvVar, Error, ProcId, SpawnSpec, StderrSpec, StdioSpec,
+};
+use remowt_link_shared::iroh_tunnel::{TunnelDialer, TunnelStream};
+use remowt_link_shared::{Address, BifConfig};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
-pub type ProcId = u64;
-
 const EXITED_RETENTION: Duration = Duration::from_secs(60 * 60);
-
-#[derive(Serialize, Deserialize, Debug)]
-pub enum StdioSpec {
-	Null,
-	Tunnel(TunnelAddr),
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub enum StderrSpec {
-	Null,
-	Tunnel(TunnelAddr),
-	MergeWithStdout,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct SpawnSpec {
-	pub program: String,
-	pub args: Vec<String>,
-	pub env: Vec<(String, String)>,
-	pub env_clear: bool,
-	pub cwd: Option<Utf8PathBuf>,
-	pub stdin: StdioSpec,
-	pub stdout: StdioSpec,
-	pub stderr: StderrSpec,
-}
-
-#[derive(Serialize, Deserialize, Debug, thiserror::Error)]
-pub enum Error {
-	#[error("spawn failed: {0}")]
-	Spawn(String),
-	#[error("connect to forwarded socket failed: {0}")]
-	Connect(String),
-	#[error("no process with that id")]
-	NoSuchProcess,
-	#[error("MergeWithStdout requires stdout=Socket")]
-	BadMerge,
-	#[error("invalid signal: {0}")]
-	BadSignal(i32),
-	#[error("kill failed: {0}")]
-	Kill(String),
-	#[error("io error: {0}")]
-	Io(String),
-}
-
-impl From<io::Error> for Error {
-	fn from(e: io::Error) -> Self {
-		Error::Io(e.to_string())
-	}
-}
 
 struct ChildState {
 	pid: u32,
@@ -92,9 +42,7 @@ impl Subprocess {
 	}
 }
 
-#[endpoints(ns = 10)]
 impl Subprocess {
-	#[endpoints(id = 1)]
 	async fn spawn(&self, spec: SpawnSpec) -> Result<ProcId, Error> {
 		let SpawnSpec {
 			program,
@@ -117,8 +65,8 @@ impl Subprocess {
 		if env_clear {
 			cmd.env_clear();
 		}
-		for (k, v) in &env {
-			cmd.env(k, v);
+		for EnvVar { key, value } in &env {
+			cmd.env(key, value);
 		}
 		if let Some(cwd) = &cwd {
 			cmd.current_dir(cwd);
@@ -221,7 +169,6 @@ impl Subprocess {
 		Ok(id)
 	}
 
-	#[endpoints(id = 2)]
 	async fn wait(&self, id: ProcId) -> Result<Option<i32>, Error> {
 		let mut rx = {
 			let map = self.children.lock().expect("not poisoned");
@@ -235,7 +182,6 @@ impl Subprocess {
 		Ok(code)
 	}
 
-	#[endpoints(id = 3)]
 	async fn kill(&self, id: ProcId, signal: i32) -> Result<(), Error> {
 		let pid = {
 			let map = self.children.lock().expect("not poisoned");
@@ -248,6 +194,31 @@ impl Subprocess {
 		let sig = Signal::try_from(signal).map_err(|_| Error::BadSignal(signal))?;
 		signal::kill(Pid::from_raw(pid as i32), sig).map_err(|e| Error::Kill(e.to_string()))?;
 		Ok(())
+	}
+}
+
+impl service::Server<BifConfig> for Subprocess {
+	async fn spawn(
+		&self,
+		_from: Address,
+		spec: SpawnSpec,
+	) -> Result<Result<ProcId, Error>, remowt_link_shared::Error> {
+		Ok(Subprocess::spawn(self, spec).await)
+	}
+	async fn wait(
+		&self,
+		_from: Address,
+		id: ProcId,
+	) -> Result<Result<Option<i32>, Error>, remowt_link_shared::Error> {
+		Ok(Subprocess::wait(self, id).await)
+	}
+	async fn kill(
+		&self,
+		_from: Address,
+		id: ProcId,
+		signal: i32,
+	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
+		Ok(Subprocess::kill(self, id, signal).await)
 	}
 }
 

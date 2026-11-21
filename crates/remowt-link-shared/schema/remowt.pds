@@ -1,0 +1,481 @@
+@scalar u8 @encoding be
+def_native(u8);
+
+@scalar u16 @encoding be
+def_native(u16);
+
+@scalar u32 @encoding be
+def_native(u32);
+
+@scalar i32 @encoding be
+def_native(i32);
+
+@scalar bool @encoding be
+def_native(bool);
+
+@scalar u64 @encoding varint64
+def_native(varint);
+
+def_native(void) {
+	is_void;
+};
+
+def_native(path);
+
+def_native(endpoint_id);
+
+def_native(source);
+
+@specializer pstring
+def_native(pstring) {
+	type(Count);
+};
+
+@specializer buffer
+def_native(buffer) {
+	variant(inline) {
+		type(Count);
+	};
+
+	variant(sized) {
+		argument(count);
+	};
+};
+
+@specializer option
+def_native(option) {
+	type(Value);
+};
+
+@specializer array
+def_native(array) {
+	variant(inline) {
+		type(Count);
+
+		virtual_field(size) => Count;
+	};
+
+	variant(sized) {
+		argument(count);
+
+		virtual_field(size) => varint;
+	};
+
+	type(Value);
+};
+
+@specializer container
+def_native(container) {
+	body {
+		item(field) {
+			type(Value);
+		};
+
+		item(virtual_field) {
+			argument(value);
+
+			type(Value);
+		};
+	};
+};
+
+@specializer union
+def_native(union) {
+	body {
+		item(variant) {
+			argument(match);
+
+			type(Value) => void;
+		};
+
+		item(default) {
+			anonymous;
+
+			type(Value) => void;
+		};
+	};
+
+	variant(external) {
+		argument(tag);
+	};
+
+	variant(inline) {
+		type(Tag);
+	};
+};
+
+@specializer result
+def_native(result) {
+	type(Ok);
+
+	type(Err);
+};
+
+def(text) {
+	export;
+} => pstring(Count: varint);
+
+def(bytes) {
+	export;
+} => buffer(Count: varint);
+
+def(texts) {
+	export;
+} => array(Count: varint) => text;
+
+def(paths) {
+	export;
+} => array(Count: varint) => path;
+
+namespace(remowt) {
+	def(IrohAddr) {
+		export;
+	} => container {
+		field(token) => varint;
+	};
+
+	def(TunnelAddr) {
+		export;
+	} => union(Tag: u8) {
+		variant(unix, match: 0) => path;
+
+		variant(iroh, match: 1) => IrohAddr;
+	};
+
+	namespace(fs) {
+		def(Error) {
+			export;
+		} => union(Tag: u8) {
+			variant(not_found, match: 0);
+
+			variant(invalid_utf8, match: 1);
+
+			variant(unknown, match: 2);
+		};
+
+		service(Service) {
+			request(read_file_tiny, id: 1) {
+				field(path) => path;
+			} => result(Ok: bytes, Err: Error);
+
+			request(file_exists, id: 2) {
+				field(path) => path;
+			} => bool;
+
+			request(read_dir_raw, id: 3) {
+				field(path) => path;
+			} => result(Ok: paths, Err: Error);
+
+			request(mktemp_dir_raw, id: 4) {} => result(Ok: path, Err: Error);
+
+			request(rm_file, id: 5) {
+				field(path) => path;
+			} => result(Ok: void, Err: Error);
+		};
+	};
+
+	namespace(prompt) {
+		def(Error) {
+			export;
+		} => union(Tag: u8) {
+			variant(cancel, match: 0);
+
+			variant(input_error, match: 1) => text;
+
+			variant(remote, match: 2) => text;
+		};
+
+		def(Sources) {
+			export;
+		} => array(Count: varint) => source;
+
+		service(Service) {
+			request(prompt_enum, id: 1, cancel: true) {
+				field(prompt) => text;
+				field(description) => text;
+				field(variants) => texts;
+				field(source) => Sources;
+			} => result(Ok: u32, Err: Error);
+
+			request(prompt_text, id: 2, cancel: true) {
+				field(echo) => bool;
+				field(prompt) => text;
+				field(description) => text;
+				field(source) => Sources;
+			} => result(Ok: text, Err: Error);
+
+			request(display_text, id: 3, cancel: true) {
+				field(error) => bool;
+				field(description) => text;
+				field(source) => Sources;
+			} => result(Ok: void, Err: Error);
+		};
+	};
+
+	namespace(nix_daemon) {
+		def(Error) {
+			export;
+		} => union(Tag: u8) {
+			variant(daemon_unavailable, match: 0) => text;
+
+			variant(tunnel, match: 1) => text;
+
+			variant(netrc, match: 2) => text;
+		};
+
+		def(StagedNetrc) {
+			export;
+		} => option => path;
+
+		service(Service) {
+			request(serve_store, id: 2) {
+				field(store) => text;
+				field(program) => option => text;
+				field(netrc) => option => text;
+				field(tunnel) => TunnelAddr;
+			} => result(Ok: StagedNetrc, Err: Error);
+		};
+	};
+
+	namespace(systemd) {
+		def(Error) {
+			export;
+		} => union(Tag: u8) {
+			variant(failed, match: 0) => text;
+		};
+
+		service(Service) {
+			request(start, id: 1) {
+				field(unit) => text;
+			} => result(Ok: void, Err: Error);
+
+			request(stop, id: 2) {
+				field(unit) => text;
+			} => result(Ok: void, Err: Error);
+		};
+	};
+
+	namespace(pty) {
+		def(ShellId) {
+			export;
+		} => varint;
+
+		def(Error) {
+			export;
+		} => union(Tag: u8) {
+			variant(open, match: 0) => text;
+
+			variant(spawn, match: 1) => text;
+
+			variant(connect, match: 2) => text;
+
+			variant(no_such_shell, match: 3);
+
+			variant(resize, match: 4) => text;
+
+			variant(io, match: 5) => text;
+		};
+
+		service(Service) {
+			request(open_shell, id: 1) {
+				field(tunnel) => TunnelAddr;
+				field(term) => text;
+				field(cols) => u16;
+				field(rows) => u16;
+			} => result(Ok: ShellId, Err: Error);
+
+			request(resize, id: 2) {
+				field(id) => ShellId;
+				field(cols) => u16;
+				field(rows) => u16;
+			} => result(Ok: void, Err: Error);
+		};
+	};
+
+	namespace(editor) {
+		def(Error) {
+			export;
+		} => union(Tag: u8) {
+			variant(failed, match: 0) => text;
+		};
+
+		service(Service) {
+			request(open_editor, id: 1) {
+				field(socket_path) => text;
+			} => result(Ok: void, Err: Error);
+
+			request(expose_tcp, id: 2) {
+				field(addr) => text;
+			} => result(Ok: u16, Err: Error);
+
+			request(expose_udp, id: 3) {
+				field(addr) => text;
+			} => result(Ok: u16, Err: Error);
+		};
+	};
+
+	namespace(plugin) {
+		def(Error) {
+			export;
+		} => union(Tag: u8) {
+			variant(bad_name, match: 0);
+
+			variant(spawn, match: 1) => text;
+
+			variant(connection_wait_error, match: 2);
+
+			variant(gone, match: 3);
+		};
+
+		service(Service) {
+			request(load_plugin, id: 1) {
+				field(id) => u16;
+				field(name) => text;
+			} => result(Ok: void, Err: Error);
+
+			request(load_plugin_path, id: 2) {
+				field(id) => u16;
+				field(path) => text;
+			} => result(Ok: void, Err: Error);
+		};
+	};
+
+	namespace(subprocess) {
+		def(ProcId) {
+			export;
+		} => varint;
+
+		def(Error) {
+			export;
+		} => union(Tag: u8) {
+			variant(spawn, match: 0) => text;
+
+			variant(connect, match: 1) => text;
+
+			variant(no_such_process, match: 2);
+
+			variant(bad_merge, match: 3);
+
+			variant(bad_signal, match: 4) => i32;
+
+			variant(kill, match: 5) => text;
+
+			variant(io, match: 6) => text;
+		};
+
+		def(StdioSpec) {
+			export;
+		} => union(Tag: u8) {
+			variant(null, match: 0);
+
+			variant(tunnel, match: 1) => TunnelAddr;
+		};
+
+		def(StderrSpec) {
+			export;
+		} => union(Tag: u8) {
+			variant(null, match: 0);
+
+			variant(tunnel, match: 1) => TunnelAddr;
+
+			variant(merge_with_stdout, match: 2);
+		};
+
+		def(EnvVar) {
+			export;
+		} => container {
+			field(key) => text;
+			field(value) => text;
+		};
+
+		def(SpawnSpec) {
+			export;
+		} => container {
+			field(program) => text;
+			field(args) => texts;
+			field(env) => array(Count: varint) => EnvVar;
+			field(env_clear) => bool;
+			field(cwd) => option => path;
+			field(stdin) => StdioSpec;
+			field(stdout) => StdioSpec;
+			field(stderr) => StderrSpec;
+		};
+
+		def(ExitCode) {
+			export;
+		} => option => i32;
+
+		service(Service) {
+			request(spawn, id: 1) {
+				field(spec) => SpawnSpec;
+			} => result(Ok: ProcId, Err: Error);
+
+			request(wait, id: 2) {
+				field(id) => ProcId;
+			} => result(Ok: ExitCode, Err: Error);
+
+			request(kill, id: 3) {
+				field(id) => ProcId;
+				field(signal) => i32;
+			} => result(Ok: void, Err: Error);
+		};
+	};
+
+	namespace(iroh_tunnel) {
+		def(Error) {
+			export;
+		} => union(Tag: u8) {
+			variant(pipe, match: 0) => text;
+
+			variant(iroh, match: 1) => text;
+		};
+
+		service(Service) {
+			request(setup, id: 1) {
+				field(client_id) => endpoint_id;
+				field(xport_socket) => path;
+			} => result(Ok: endpoint_id, Err: Error);
+
+			request(reattach, id: 2) {
+				field(xport_socket) => path;
+			} => result(Ok: void, Err: Error);
+		};
+	};
+
+	namespace(forward) {
+		def(ConnectFailure) {
+			export;
+		} => container {
+			field(addr) => text;
+			field(error) => text;
+		};
+
+		def(Error) {
+			export;
+		} => union(Tag: u8) {
+			variant(tunnel, match: 0) => text;
+
+			variant(connect, match: 1) => ConnectFailure;
+
+			variant(bad_addr, match: 2) => text;
+
+			variant(no_iroh, match: 3);
+		};
+
+		service(Service) {
+			request(connect_tcp, id: 1) {
+				field(tunnel) => TunnelAddr;
+				field(addr) => text;
+			} => result(Ok: void, Err: Error);
+
+			request(open_udp, id: 2) {
+				field(addr) => text;
+			} => result(Ok: varint, Err: Error);
+
+			request(connect_unix, id: 3) {
+				field(tunnel) => TunnelAddr;
+				field(path) => text;
+			} => result(Ok: void, Err: Error);
+		};
+	};
+};

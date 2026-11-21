@@ -1,16 +1,11 @@
-use bifrostlink::Config;
-use bifrostlink::declarative::endpoints;
-use serde::{Deserialize, Serialize};
+pub use remowt_link_shared::generated::remowt::systemd::Error;
+use remowt_link_shared::generated::remowt::systemd::service;
+pub use remowt_link_shared::generated::remowt::systemd::service::Client as SystemdClient;
+use remowt_link_shared::{Address, BifConfig};
 use zbus::proxy;
 use zbus::zvariant::OwnedObjectPath;
 
 pub struct Systemd;
-
-#[derive(Serialize, Deserialize, Debug, thiserror::Error)]
-pub enum Error {
-	#[error("systemd request failed: {0}")]
-	Failed(String),
-}
 
 #[proxy(
 	interface = "org.freedesktop.systemd1.Manager",
@@ -31,9 +26,7 @@ async fn manager() -> Result<ManagerProxy<'static>, Error> {
 		.map_err(|e| Error::Failed(e.to_string()))
 }
 
-#[endpoints(ns = 5)]
 impl Systemd {
-	#[endpoints(id = 1)]
 	async fn start(&self, unit: String) -> Result<(), Error> {
 		manager()
 			.await?
@@ -42,7 +35,6 @@ impl Systemd {
 			.map_err(|e| Error::Failed(e.to_string()))?;
 		Ok(())
 	}
-	#[endpoints(id = 2)]
 	async fn stop(&self, unit: String) -> Result<(), Error> {
 		manager()
 			.await?
@@ -50,5 +42,22 @@ impl Systemd {
 			.await
 			.map_err(|e| Error::Failed(e.to_string()))?;
 		Ok(())
+	}
+}
+
+impl service::Server<BifConfig> for Systemd {
+	async fn start(
+		&self,
+		_from: Address,
+		unit: String,
+	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
+		Ok(Systemd::start(self, unit).await)
+	}
+	async fn stop(
+		&self,
+		_from: Address,
+		unit: String,
+	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
+		Ok(Systemd::stop(self, unit).await)
 	}
 }

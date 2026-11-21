@@ -6,14 +6,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-bifrostlink.workspace = true
 camino.workspace = true
 iroh.workspace = true
 nix = { workspace = true, features = ["process", "signal", "term"] }
 remowt-link-shared.workspace = true
-serde = { workspace = true }
 tempfile.workspace = true
-thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "net", "process", "rt"] }
 tracing.workspace = true
 zbus.workspace = true

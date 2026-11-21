@@ -1,22 +1,15 @@
 use std::sync::{Arc, Mutex};
 
-use bifrostlink::Config;
-use bifrostlink::declarative::endpoints;
 use camino::Utf8PathBuf;
 use iroh::{Endpoint, EndpointId, SecretKey};
+pub use remowt_link_shared::generated::remowt::iroh_tunnel::Error;
+use remowt_link_shared::generated::remowt::iroh_tunnel::service;
+pub use remowt_link_shared::generated::remowt::iroh_tunnel::service::Client as IrohTunnelClient;
 use remowt_link_shared::iroh_tunnel::{SshTransport, TunnelDialer, build_endpoint};
-use serde::{Deserialize, Serialize};
+use remowt_link_shared::{Address, BifConfig};
 use std::result::Result;
 use tokio::net::UnixStream;
 use tracing::{debug, warn};
-
-#[derive(Serialize, Deserialize, Debug, thiserror::Error)]
-pub enum Error {
-	#[error("iroh transport pipe unavailable: {0}")]
-	Pipe(String),
-	#[error("iroh endpoint failed: {0}")]
-	Iroh(String),
-}
 
 #[derive(Clone)]
 pub struct IrohTunnel {
@@ -35,9 +28,7 @@ impl IrohTunnel {
 	}
 }
 
-#[endpoints(ns = 11)]
 impl IrohTunnel {
-	#[endpoints(id = 1)]
 	async fn setup(
 		&self,
 		client_id: EndpointId,
@@ -94,7 +85,6 @@ impl IrohTunnel {
 		Ok(agent_id)
 	}
 
-	#[endpoints(id = 2)]
 	async fn reattach(&self, xport_socket: Utf8PathBuf) -> Result<(), Error> {
 		let transport = self
 			.transport
@@ -111,5 +101,23 @@ impl IrohTunnel {
 		transport.swap_stream(stream);
 		debug!("iroh ssh transport reattached");
 		Ok(())
+	}
+}
+
+impl service::Server<BifConfig> for IrohTunnel {
+	async fn setup(
+		&self,
+		_from: Address,
+		client_id: EndpointId,
+		xport_socket: Utf8PathBuf,
+	) -> Result<Result<EndpointId, Error>, remowt_link_shared::Error> {
+		Ok(IrohTunnel::setup(self, client_id, xport_socket).await)
+	}
+	async fn reattach(
+		&self,
+		_from: Address,
+		xport_socket: Utf8PathBuf,
+	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
+		Ok(IrohTunnel::reattach(self, xport_socket).await)
 	}
 }

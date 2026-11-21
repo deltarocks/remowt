@@ -8,10 +8,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use bifrostlink::declarative::RemoteEndpoints;
 use bifrostlink::{Remote, Rpc, Rtt};
 use camino::{Utf8Path, Utf8PathBuf};
-use remowt_link_shared::iroh_tunnel::{DatagramRouter, IrohBiStream, SshTransport, TunnelAddr};
+use remowt_link_shared::iroh_tunnel::{
+	DatagramRouter, IrohAddr, IrohBiStream, SshTransport, TunnelAddr,
+};
 use remowt_link_shared::plugin::PluginEndpointsClient;
 use remowt_link_shared::port::{child_port, watched_port};
 use remowt_link_shared::session_cookie::SessionCookie;
@@ -669,22 +670,22 @@ impl Remowt {
 	pub async fn run0_load_plugin_path(&self, id: u16, path: &str) -> Result<()> {
 		self.ensure_escalated().await?;
 		let client: PluginEndpointsClient<BifConfig> =
-			PluginEndpointsClient::wrap(self.0.rpc.remote(Address::AgentPrivileged));
+			PluginEndpointsClient::new(self.0.rpc.remote(Address::AgentPrivileged));
 		client
 			.load_plugin_path(id, path.to_owned())
 			.await?
 			.map_err(|e| anyhow!("privileged agent failed to load plugin: {e}"))
 	}
-	pub fn plugin_endpoints<R: RemoteEndpoints<BifConfig>>(&self, id: u16) -> R {
-		R::wrap(self.0.rpc.remote(Address::Plugin(id)))
+	pub fn plugin_endpoints<R: From<Remote<BifConfig>>>(&self, id: u16) -> R {
+		R::from(self.0.rpc.remote(Address::Plugin(id)))
 	}
 
-	pub fn endpoints<R: RemoteEndpoints<BifConfig>>(&self) -> R {
-		R::wrap(self.0.rpc.remote(Address::Agent))
+	pub fn endpoints<R: From<Remote<BifConfig>>>(&self) -> R {
+		R::from(self.0.rpc.remote(Address::Agent))
 	}
-	pub async fn run0_endpoints<R: RemoteEndpoints<BifConfig>>(&self) -> Result<R> {
+	pub async fn run0_endpoints<R: From<Remote<BifConfig>>>(&self) -> Result<R> {
 		self.ensure_escalated().await?;
-		Ok(R::wrap(self.0.rpc.remote(Address::AgentPrivileged)))
+		Ok(R::from(self.0.rpc.remote(Address::AgentPrivileged)))
 	}
 
 	fn ensure_escalated(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
@@ -883,7 +884,7 @@ impl Remowt {
 			let waiting = self.0.iroh.ledger.wait(hint);
 			return Ok((
 				RemowtListener::Iroh(rx, waiting),
-				TunnelAddr::Iroh { token },
+				TunnelAddr::Iroh(IrohAddr { token }),
 			));
 		}
 		debug!(hint, escalated, "fast tunnel over ssh forwarding");
@@ -917,7 +918,7 @@ impl Remowt {
 		let client_id = secret.public();
 
 		let client: IrohTunnelClient<BifConfig> =
-			IrohTunnelClient::wrap(self.0.rpc.remote(Address::Agent));
+			IrohTunnelClient::new(self.0.rpc.remote(Address::Agent));
 		let (stream, agent_id) = tokio::try_join!(listener.accept(), async {
 			client
 				.setup(client_id, sock)
@@ -1071,7 +1072,7 @@ impl Remowt {
 		};
 		let (listener, sock) = self.bind_runtime_unix("iroh-xport").await?;
 		let client: IrohTunnelClient<BifConfig> =
-			IrohTunnelClient::wrap(self.0.rpc.remote(Address::Agent));
+			IrohTunnelClient::new(self.0.rpc.remote(Address::Agent));
 		let (stream, ()) = tokio::try_join!(listener.accept(), async {
 			client
 				.reattach(sock)

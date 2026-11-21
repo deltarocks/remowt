@@ -1,6 +1,5 @@
 use anyhow::{Result, anyhow};
 use bifrostlink::Remote;
-use bifrostlink::declarative::RemoteEndpoints as _;
 use remowt_endpoints::pty::{PtyClient, ShellId};
 use remowt_link_shared::{Address, BifConfig};
 
@@ -29,7 +28,7 @@ pub struct RemowtShellResizer {
 
 impl RemowtShellResizer {
 	pub async fn resize(&self, cols: u16, rows: u16) -> Result<()> {
-		PtyClient::wrap(self.remote.clone())
+		PtyClient::new(self.remote.clone())
 			.resize(self.id, cols, rows)
 			.await?
 			.map_err(|e| anyhow!("failed to resize remote shell: {e}"))

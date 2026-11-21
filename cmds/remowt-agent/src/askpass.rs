@@ -1,14 +1,13 @@
 use std::borrow::Cow;
 use std::io::Write as _;
 
-use bifrostlink::declarative::RemoteEndpoints as _;
 use remowt_link_shared::{Address, BifConfig, gateway};
 use remowt_ui_prompt::bifrost::PromptEndpointsClient;
 use remowt_ui_prompt::{Prompter, Source};
 
 pub async fn ask(prompt: &str, description: String) -> anyhow::Result<()> {
 	let rpc = gateway::connect(&gateway::socket_path()?).await?;
-	let prompter = PromptEndpointsClient::<BifConfig>::wrap(rpc.remote(Address::User));
+	let prompter = PromptEndpointsClient::<BifConfig>::new(rpc.remote(Address::User));
 	let password = Prompter::prompt_text(
 		&prompter,
 		false,

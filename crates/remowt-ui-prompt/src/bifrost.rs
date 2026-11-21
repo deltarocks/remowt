@@ -1,51 +1,55 @@
 use bifrostlink::{Config, Rpc};
-use bifrostlink_macros::endpoints;
-use serde::{Deserialize, Serialize};
+use remowt_link_shared::generated::remowt::prompt::service;
+pub use remowt_link_shared::generated::remowt::prompt::service::Client as PromptEndpointsClient;
+use remowt_link_shared::{Address, BifConfig};
 
 use crate::{Error, Prompter, Source};
 
 pub struct PromptEndpoints<P>(pub P);
 
-#[endpoints(ns = 2)]
-impl<P> PromptEndpoints<P>
+type Answer<T> = Result<Result<T, Error>, remowt_link_shared::Error>;
+
+impl<P> service::Server<BifConfig> for PromptEndpoints<P>
 where
 	P: Prompter + Send + Sync + 'static,
 {
-	#[endpoints(id = 1, cancel)]
 	async fn prompt_enum(
 		&self,
+		_from: Address,
 		prompt: String,
 		description: String,
 		variants: Vec<String>,
 		source: Vec<Source>,
-	) -> Result<u32, Error> {
+	) -> Answer<u32> {
 		let variants: Vec<&str> = variants.iter().map(|v| v.as_str()).collect();
-		self.0
+		Ok(self
+			.0
 			.prompt_enum(&prompt, &description, &variants, &source)
-			.await
+			.await)
 	}
 
-	#[endpoints(id = 2, cancel)]
 	async fn prompt_text(
 		&self,
+		_from: Address,
 		echo: bool,
 		prompt: String,
 		description: String,
 		source: Vec<Source>,
-	) -> Result<String, Error> {
-		self.0
+	) -> Answer<String> {
+		Ok(self
+			.0
 			.prompt_text(echo, &prompt, &description, &source)
-			.await
+			.await)
 	}
 
-	#[endpoints(id = 3, cancel)]
 	async fn display_text(
 		&self,
+		_from: Address,
 		error: bool,
 		description: String,
 		source: Vec<Source>,
-	) -> Result<(), Error> {
-		self.0.display_text(error, &description, &source).await
+	) -> Answer<()> {
+		Ok(self.0.display_text(error, &description, &source).await)
 	}
 }
 
@@ -99,10 +103,9 @@ where
 	}
 }
 
-pub fn serve_prompts<P, C>(rpc: &mut Rpc<C>, prompt: P)
+pub fn serve_prompts<P>(rpc: &Rpc<BifConfig>, prompt: P)
 where
 	P: Prompter + Send + Sync + 'static,
-	C: Config,
 {
-	PromptEndpoints(prompt).register_endpoints(rpc);
+	service::Server::register_endpoints(PromptEndpoints(prompt), rpc);
 }

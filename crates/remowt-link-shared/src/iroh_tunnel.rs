@@ -7,7 +7,6 @@ use std::{fmt, io};
 
 use anyhow::Result;
 use bytes::{Bytes, BytesMut};
-use camino::Utf8PathBuf;
 use futures::{SinkExt as _, StreamExt as _};
 use iroh::endpoint::transports::{
 	AddrKind, CustomEndpoint, CustomSender, CustomTransport, PathSelection, PathSelectionContext,
@@ -18,7 +17,6 @@ use iroh::endpoint::{
 };
 use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_base::CustomAddr;
-use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
@@ -32,11 +30,7 @@ pub const REMOWT_SSH_TRANSPORT_ID: u64 = 0x_72_6d_77_74_73_73_68;
 
 pub const REMOWT_ALPN: &[u8] = b"remowt/tunnel/0";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum TunnelAddr {
-	Unix(Utf8PathBuf),
-	Iroh { token: u64 },
-}
+pub use crate::{IrohAddr, TunnelAddr};
 
 pub fn ssh_custom_addr(id: EndpointId) -> CustomAddr {
 	CustomAddr::from((REMOWT_SSH_TRANSPORT_ID, &id.as_bytes()[..]))
@@ -656,7 +650,7 @@ impl TunnelDialer {
 				debug!(%path, purpose, "tunnel over forwarded unix socket");
 				Ok(TunnelStream::Unix(UnixStream::connect(path).await?))
 			}
-			TunnelAddr::Iroh { token } => {
+			TunnelAddr::Iroh(IrohAddr { token }) => {
 				debug!(token, purpose, "tunnel over iroh");
 				let mut rx = self.conn.subscribe();
 				let conn = tokio::time::timeout(
@@ -983,7 +977,7 @@ mod tests {
 		});
 
 		let _stream = dialer
-			.connect_tunnel(&TunnelAddr::Iroh { token: 42 }, "test")
+			.connect_tunnel(&TunnelAddr::Iroh(IrohAddr { token: 42 }), "test")
 			.await
 			.expect("connect_tunnel");
 		let token = tokio::time::timeout(Duration::from_secs(5), acceptor)
