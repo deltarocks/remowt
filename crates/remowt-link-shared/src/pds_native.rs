@@ -1,6 +1,8 @@
 #![allow(non_snake_case)]
 
-pub use bifrostlink::pds::natives::{pds_bool, pds_i32, pds_i64, pds_u16, pds_u32, pds_u8, pds_void};
+pub use bifrostlink::pds::natives::{
+	pds_bool, pds_i32, pds_i64, pds_u8, pds_u16, pds_u32, pds_void,
+};
 pub use bifrostlink::pds_native::pds_varint;
 
 use bifrostlink::pds::protobuf::{read_varint, varint_size, write_varint};
@@ -52,6 +54,25 @@ pub mod pds_endpoint_id {
 	}
 }
 
+pub mod pds_address {
+	use bifrostlink::AddressT as _;
+
+	use super::{Input, Output, Result};
+
+	pub type Ty = crate::Address;
+	pub fn serialize(_0: &Ty, output: &mut Output) -> Result<()> {
+		_0.encode(output)
+	}
+	pub fn deserialize(input: &mut Input) -> Result<Ty> {
+		Ty::decode(input)
+	}
+	pub fn size_of(_0: &Ty) -> usize {
+		let mut output = Output::new();
+		_0.encode(&mut output).expect("address should be encodable");
+		output.into_inner().len()
+	}
+}
+
 pub mod pds_source {
 	use std::borrow::Cow;
 
@@ -63,7 +84,9 @@ pub mod pds_source {
 		Ok(())
 	}
 	pub fn deserialize(input: &mut Input) -> Result<Ty> {
-		Ok(crate::Source(Cow::Owned(super::read_str(input)?.to_owned())))
+		Ok(crate::Source(Cow::Owned(
+			super::read_str(input)?.to_owned(),
+		)))
 	}
 	pub fn size_of(_0: &Ty) -> usize {
 		super::str_size(&_0.0)

@@ -43,7 +43,7 @@ where
 					log_read_end(&e);
 					break;
 				}
-				if tx.send(buf.freeze()).is_err() {
+				if tx.send(buf.freeze()).await.is_err() {
 					break;
 				}
 			}

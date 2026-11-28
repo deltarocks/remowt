@@ -128,11 +128,15 @@ fn summarize(state: &State) -> String {
 			}
 			_ => {}
 		}
-		let last = [Some(entry.opened), activity.last_received, activity.last_sent]
-			.into_iter()
-			.flatten()
-			.max()
-			.expect("opened is always set");
+		let last = [
+			Some(entry.opened),
+			activity.last_received,
+			activity.last_sent,
+		]
+		.into_iter()
+		.flatten()
+		.max()
+		.expect("opened is always set");
 		if now - last < QUIET {
 			continue;
 		}
@@ -192,7 +196,10 @@ fn summarize(state: &State) -> String {
 		}
 		out.push(')');
 	}
-	if groups.values().any(|g| g.waiting_on_us + g.waiting_on_peer != 0) {
+	if groups
+		.values()
+		.any(|g| g.waiting_on_us + g.waiting_on_peer != 0)
+	{
 		let _ = write!(out, "; waiting = silent for over {}", age(QUIET));
 	}
 	out
@@ -279,7 +286,10 @@ mod tests {
 		b.peer_closed();
 
 		let report = ledger.report();
-		assert!(report.starts_with("3/1024 streams held, 3 opened in total"), "{report}");
+		assert!(
+			report.starts_with("3/1024 streams held, 3 opened in total"),
+			"{report}"
+		);
 		assert!(report.contains("1 waiting to open"), "{report}");
 		assert!(report.contains("nix-daemon: 2 ("), "{report}");
 		assert!(report.contains("0B in / 2.0KiB out"), "{report}");
@@ -289,7 +299,10 @@ mod tests {
 		drop(waiting);
 		drop(a);
 		let report = ledger.report();
-		assert!(report.starts_with("2/1024 streams held, 3 opened in total;"), "{report}");
+		assert!(
+			report.starts_with("2/1024 streams held, 3 opened in total;"),
+			"{report}"
+		);
 		assert!(!report.contains("waiting to open"), "{report}");
 	}
 }

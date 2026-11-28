@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, anyhow};
-use bifrostlink::{Rpc, Rtt};
+use bifrostlink::{AddressT as _, Rpc, Rtt};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{debug, warn};
@@ -26,28 +26,29 @@ pub fn socket_path() -> anyhow::Result<PathBuf> {
 	}
 }
 
-fn peer_tag(addr: &Address) -> u8 {
-	match addr {
-		Address::User => 0,
-		Address::Agent => 1,
-		Address::AgentPrivileged => 2,
-		_ => unreachable!(),
-	}
+fn encode_peer(addr: &Address) -> Vec<u8> {
+	let mut output = crate::pds::Output::new();
+	addr.encode(&mut output)
+		.expect("address should be encodable");
+	output.into_inner()
 }
-fn untag_peer(tag: u8) -> anyhow::Result<Address> {
-	Ok(match tag {
-		0 => Address::User,
-		1 => Address::Agent,
-		2 => Address::AgentPrivileged,
-		_ => unreachable!(),
-	})
+fn decode_peer(bytes: &[u8]) -> anyhow::Result<Address> {
+	let mut input = crate::pds::Input::new(bytes);
+	let addr = Address::decode(&mut input).map_err(|e| anyhow!("bad gateway peer address: {e}"))?;
+	anyhow::ensure!(
+		input.remaining() == 0,
+		"trailing bytes in gateway peer address"
+	);
+	Ok(addr)
 }
 
 pub async fn serve(rpc: Rpc<BifConfig>, path: &Path) -> anyhow::Result<()> {
 	let _ = tokio::fs::remove_file(path).await;
 	let listener = UnixListener::bind(path)
 		.with_context(|| format!("binding agent gateway at {}", path.display()))?;
-	let tag = peer_tag(&rpc.me());
+	let conn = rpc.me().conn();
+	let peer = encode_peer(&rpc.me());
+	let peer_len = u8::try_from(peer.len()).expect("address fits a byte length");
 	tokio::spawn(async move {
 		loop {
 			let mut stream = match listener.accept().await {
@@ -58,9 +59,10 @@ pub async fn serve(rpc: Rpc<BifConfig>, path: &Path) -> anyhow::Result<()> {
 				}
 			};
 			let id = Uuid::new_v4().as_u128();
-			let mut hello = [0u8; 17];
-			hello[0] = tag;
-			hello[1..].copy_from_slice(&id.to_be_bytes());
+			let mut hello = Vec::with_capacity(1 + peer.len() + 16);
+			hello.push(peer_len);
+			hello.extend_from_slice(&peer);
+			hello.extend_from_slice(&id.to_be_bytes());
 			if let Err(e) = stream.write_all(&hello).await {
 				warn!("gateway handshake failed: {e}");
 				continue;
@@ -68,7 +70,7 @@ pub async fn serve(rpc: Rpc<BifConfig>, path: &Path) -> anyhow::Result<()> {
 			debug!("gateway client {id:032x}");
 			let (rx, tx) = stream.into_split();
 			rpc.add_direct(
-				Address::Ephemeral(Uuid::from_u128(id)),
+				Address::Ephemeral(conn, Uuid::from_u128(id)),
 				child_port(rx, tx),
 				Rtt(0),
 			);
@@ -82,16 +84,25 @@ pub async fn connect(path: &Path) -> anyhow::Result<Rpc<BifConfig>> {
 		.await
 		.with_context(|| format!("connecting to agent gateway at {}", path.display()))?;
 
-	let mut hello = [0u8; 17];
-	stream
-		.read_exact(&mut hello)
+	let peer_len = stream
+		.read_u8()
 		.await
 		.context("reading gateway handshake")?;
-	let peer = untag_peer(hello[0])?;
-	let id = u128::from_be_bytes(hello[1..].try_into().expect("16 bytes"));
+	let mut peer = vec![0u8; usize::from(peer_len)];
+	stream
+		.read_exact(&mut peer)
+		.await
+		.context("reading gateway handshake")?;
+	let peer = decode_peer(&peer)?;
+	let mut id = [0u8; 16];
+	stream
+		.read_exact(&mut id)
+		.await
+		.context("reading gateway handshake")?;
+	let id = u128::from_be_bytes(id);
 
 	let (rx, tx) = stream.into_split();
-	let rpc = Rpc::<BifConfig>::new(Address::Ephemeral(Uuid::from_u128(id)));
+	let rpc = Rpc::<BifConfig>::new(Address::Ephemeral(peer.conn(), Uuid::from_u128(id)));
 	rpc.add_direct(peer, child_port(rx, tx), Rtt(0));
 	rpc.wait_for_connection_to(Address::User)
 		.await

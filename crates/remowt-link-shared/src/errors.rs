@@ -90,6 +90,9 @@ error!(forward::Error, |e, f| match e {
 	forward::Error::Connect(c) => write!(f, "connect to {} failed: {}", c.addr, c.error),
 	forward::Error::BadAddr(v) => write!(f, "invalid target address {v:?}"),
 	forward::Error::NoIroh => {
-		write!(f, "udp forward requires the iroh fast path, which is not established")
+		write!(
+			f,
+			"udp forward requires the iroh fast path, which is not established"
+		)
 	}
 });

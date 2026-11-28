@@ -41,7 +41,8 @@ impl Host {
 		let stdin = child.stdin.take().expect("stdin piped");
 		let stdout = child.stdout.take().expect("stdout piped");
 
-		let addr = Address::Plugin(id);
+		let conn = self.me.conn().ok_or(Error::Gone)?;
+		let addr = Address::Plugin(conn, id);
 		rpc.add_direct(addr.clone(), child_port(stdout, stdin), Rtt(0));
 
 		select! {

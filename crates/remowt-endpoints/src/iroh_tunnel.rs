@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -7,29 +8,188 @@ pub use remowt_link_shared::generated::remowt::iroh_tunnel::Error;
 use remowt_link_shared::generated::remowt::iroh_tunnel::service;
 pub use remowt_link_shared::generated::remowt::iroh_tunnel::service::Client as IrohTunnelClient;
 use remowt_link_shared::iroh_tunnel::{
-	IrohEndpointAddr, TunnelDialer, addr_to_wire, build_endpoint,
+	DatagramHub, IrohEndpointAddr, REMOWT_ALPN, TunnelDialer, addr_from_wire, addr_to_wire,
+	build_endpoint, spawn_path_logger,
 };
-use remowt_link_shared::pipe::serve_iroh;
+use remowt_link_shared::pipe::{IrohCarriers, serve_iroh};
 use remowt_link_shared::{Address, BifConfig};
 use std::result::Result;
 use tracing::{debug, warn};
 
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 
+struct Peers {
+	hub: Arc<DatagramHub>,
+	carriers: Arc<IrohCarriers>,
+	endpoint: tokio::sync::OnceCell<Endpoint>,
+	allowed: Mutex<HashMap<EndpointId, Address>>,
+	dialers: Mutex<HashMap<Address, Arc<TunnelDialer>>>,
+}
+
+impl Peers {
+	fn dialer(&self, peer: &Address) -> Arc<TunnelDialer> {
+		let mut dialers = self.dialers.lock().expect("not poisoned");
+		if let Some(dialer) = dialers.get(peer) {
+			return dialer.clone();
+		}
+		let dialer = Arc::new(TunnelDialer::new(self.hub.router(peer.clone())));
+		self.carriers.add(peer.clone(), &dialer);
+		dialers.insert(peer.clone(), dialer.clone());
+		dialer
+	}
+}
+
 #[derive(Clone)]
 pub struct IrohTunnel {
 	dialer: Arc<TunnelDialer>,
 	rpc: WeakRpc<BifConfig>,
 	endpoint: Arc<Mutex<Option<Endpoint>>>,
+	peers: Arc<Peers>,
 }
 
 impl IrohTunnel {
-	pub fn new(dialer: Arc<TunnelDialer>, rpc: &Rpc<BifConfig>) -> Self {
+	pub fn new(
+		dialer: Arc<TunnelDialer>,
+		hub: Arc<DatagramHub>,
+		carriers: Arc<IrohCarriers>,
+		rpc: &Rpc<BifConfig>,
+	) -> Self {
 		Self {
 			dialer,
 			rpc: rpc.clone().downgrade(),
 			endpoint: Arc::new(Mutex::new(None)),
+			peers: Arc::new(Peers {
+				hub,
+				carriers,
+				endpoint: tokio::sync::OnceCell::new(),
+				allowed: Mutex::new(HashMap::new()),
+				dialers: Mutex::new(HashMap::new()),
+			}),
 		}
+	}
+
+	async fn peer_endpoint(&self) -> Result<&Endpoint, Error> {
+		self.peers
+			.endpoint
+			.get_or_try_init(|| async {
+				let ep = build_endpoint(SecretKey::generate(), true)
+					.await
+					.map_err(|e| Error::Iroh(e.to_string()))?;
+				let accept_ep = ep.clone();
+				let peers = Arc::downgrade(&self.peers);
+				let rpc = self.rpc.clone();
+				tokio::spawn(async move {
+					while let Some(incoming) = accept_ep.accept().await {
+						let (Some(peers), rpc) = (peers.upgrade(), rpc.clone()) else {
+							break;
+						};
+						let accepting = match incoming.accept() {
+							Ok(accepting) => accepting,
+							Err(e) => {
+								warn!("iroh peer incoming rejected: {e}");
+								continue;
+							}
+						};
+						tokio::spawn(async move {
+							let conn = match accepting.await {
+								Ok(conn) => conn,
+								Err(e) => {
+									warn!("iroh peer accept failed: {e}");
+									return;
+								}
+							};
+							let peer = peers
+								.allowed
+								.lock()
+								.expect("not poisoned")
+								.get(&conn.remote_id())
+								.cloned();
+							let Some(peer) = peer else {
+								warn!(
+									"iroh: rejecting a peer connection from an unexpected endpoint"
+								);
+								conn.close(0u32.into(), b"unexpected peer");
+								return;
+							};
+							debug!("iroh peer connection from {peer:?} accepted");
+							spawn_path_logger(conn.clone(), "peer");
+							if let Some(rpc) = rpc.upgrade() {
+								serve_iroh(&rpc, &peers.dialer(&peer), conn, peer);
+							}
+						});
+					}
+				});
+				if tokio::time::timeout(ONLINE_TIMEOUT, ep.online())
+					.await
+					.is_err()
+				{
+					debug!(
+						"iroh peer endpoint has no home relay yet, offering direct addresses only"
+					);
+				}
+				Ok(ep)
+			})
+			.await
+	}
+
+	async fn peer_addr(&self) -> Result<IrohEndpointAddr, Error> {
+		Ok(addr_to_wire(&self.peer_endpoint().await?.addr()))
+	}
+
+	async fn peer_allow(&self, peer: Address, id: EndpointId) -> Result<(), Error> {
+		self.peer_endpoint().await?;
+		let mut allowed = self.peers.allowed.lock().expect("not poisoned");
+		allowed.retain(|_, known| *known != peer);
+		allowed.insert(id, peer);
+		Ok(())
+	}
+
+	async fn peer_dial(&self, peer: Address, addr: IrohEndpointAddr) -> Result<(), Error> {
+		let ep = self.peer_endpoint().await?;
+		let expected = addr.id;
+		let addr = addr_from_wire(&addr).map_err(|e| Error::Iroh(e.to_string()))?;
+		let conn = ep
+			.connect(addr, REMOWT_ALPN)
+			.await
+			.map_err(|e| Error::Iroh(e.to_string()))?;
+		if conn.remote_id() != expected {
+			conn.close(0u32.into(), b"unexpected peer");
+			return Err(Error::Iroh("iroh peer identity mismatch".to_owned()));
+		}
+		debug!("iroh peer connection to {peer:?} established");
+		spawn_path_logger(conn.clone(), "peer");
+		let rpc = self
+			.rpc
+			.clone()
+			.upgrade()
+			.ok_or_else(|| Error::Iroh("the agent is stopping".to_owned()))?;
+		serve_iroh(&rpc, &self.peers.dialer(&peer), conn, peer);
+		Ok(())
+	}
+
+	fn peer_report(&self, peer: &Address) -> Result<String, Error> {
+		let dialer = self
+			.peers
+			.dialers
+			.lock()
+			.expect("not poisoned")
+			.get(peer)
+			.cloned()
+			.ok_or_else(|| Error::Iroh(format!("no iroh link to {peer:?}")))?;
+		let state = match dialer.live_conn() {
+			Some(_) if dialer.router().is_direct() => "direct",
+			Some(_) => "relayed",
+			None => "down",
+		};
+		Ok(format!("{state}, {}", dialer.report()))
+	}
+}
+
+fn user_only(from: &Address) -> Result<(), Error> {
+	if *from == Address::User {
+		Ok(())
+	} else {
+		Err(Error::Iroh(format!("{from:?} may not manage iroh peers")))
 	}
 }
 
@@ -103,5 +263,46 @@ impl service::Server<BifConfig> for IrohTunnel {
 		client_id: EndpointId,
 	) -> Result<Result<IrohEndpointAddr, Error>, remowt_link_shared::Error> {
 		Ok(IrohTunnel::setup(self, from, client_id).await)
+	}
+	async fn peer_addr(
+		&self,
+		from: Address,
+	) -> Result<Result<IrohEndpointAddr, Error>, remowt_link_shared::Error> {
+		if let Err(e) = user_only(&from) {
+			return Ok(Err(e));
+		}
+		Ok(IrohTunnel::peer_addr(self).await)
+	}
+	async fn peer_allow(
+		&self,
+		from: Address,
+		peer: Address,
+		id: EndpointId,
+	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
+		if let Err(e) = user_only(&from) {
+			return Ok(Err(e));
+		}
+		Ok(IrohTunnel::peer_allow(self, peer, id).await)
+	}
+	async fn peer_dial(
+		&self,
+		from: Address,
+		peer: Address,
+		addr: IrohEndpointAddr,
+	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
+		if let Err(e) = user_only(&from) {
+			return Ok(Err(e));
+		}
+		Ok(IrohTunnel::peer_dial(self, peer, addr).await)
+	}
+	async fn peer_report(
+		&self,
+		from: Address,
+		peer: Address,
+	) -> Result<Result<String, Error>, remowt_link_shared::Error> {
+		if let Err(e) = user_only(&from) {
+			return Ok(Err(e));
+		}
+		Ok(IrohTunnel::peer_report(self, &peer))
 	}
 }

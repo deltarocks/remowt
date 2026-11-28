@@ -24,6 +24,8 @@ def_native(path);
 
 def_native(endpoint_id);
 
+def_native(address);
+
 def_native(source);
 
 @specializer pstring
@@ -431,6 +433,23 @@ namespace(remowt) {
 			request(setup, id: 1) {
 				field(client_id) => endpoint_id;
 			} => result(Ok: IrohEndpointAddr, Err: Error);
+
+			request(peer_addr, id: 2) {
+			} => result(Ok: IrohEndpointAddr, Err: Error);
+
+			request(peer_allow, id: 3) {
+				field(peer) => address;
+				field(id) => endpoint_id;
+			} => result(Ok: void, Err: Error);
+
+			request(peer_dial, id: 4) {
+				field(peer) => address;
+				field(addr) => IrohEndpointAddr;
+			} => result(Ok: void, Err: Error);
+
+			request(peer_report, id: 5) {
+				field(peer) => address;
+			} => result(Ok: text, Err: Error);
 		};
 	};
 

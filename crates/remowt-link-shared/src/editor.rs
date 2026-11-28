@@ -24,11 +24,19 @@ impl<E: EditorBackend + 'static> service::Server<BifConfig> for EditorEndpoints<
 		Ok(self.0.open_editor(socket_path).await)
 	}
 
-	async fn expose_tcp(&self, _from: Address, addr: String) -> Result<Result<u16, Error>, crate::Error> {
+	async fn expose_tcp(
+		&self,
+		_from: Address,
+		addr: String,
+	) -> Result<Result<u16, Error>, crate::Error> {
 		Ok(self.0.expose_tcp(addr).await)
 	}
 
-	async fn expose_udp(&self, _from: Address, addr: String) -> Result<Result<u16, Error>, crate::Error> {
+	async fn expose_udp(
+		&self,
+		_from: Address,
+		addr: String,
+	) -> Result<Result<u16, Error>, crate::Error> {
 		Ok(self.0.expose_udp(addr).await)
 	}
 }

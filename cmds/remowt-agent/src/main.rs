@@ -22,11 +22,11 @@ use remowt_link_shared::generated::remowt::{
 	nix_daemon::service::Server as _, pty::service::Server as _, subprocess::service::Server as _,
 	systemd::service::Server as _,
 };
-use remowt_link_shared::iroh_tunnel::{DatagramRouter, TunnelDialer};
+use remowt_link_shared::iroh_tunnel::{DatagramHub, TunnelDialer};
 use remowt_link_shared::pipe;
 use remowt_link_shared::port::watched_port;
 use remowt_link_shared::session_cookie::{self, CookieHash};
-use remowt_link_shared::{Address, BifConfig, gateway};
+use remowt_link_shared::{Address, BifConfig, ConnId, gateway};
 use remowt_polkit_shared::{Identity, PidDisplay, emphasize};
 use remowt_ui_prompt::bifrost::{PromptEndpointsClient, serve_prompts};
 use remowt_ui_prompt::rofi::RofiPrompter;
@@ -235,6 +235,8 @@ enum Opts {
 	},
 	RealAgent {
 		#[arg(long)]
+		id: ConnId,
+		#[arg(long)]
 		path: Option<PathBuf>,
 		/// Listen for the client on a unix socket instead of serving stdio,
 		/// surviving client disconnects.
@@ -291,12 +293,14 @@ fn main() -> anyhow::Result<()> {
 			runtime.block_on(editor::forward(matches!(proto, ForwardProto::Udp), addr))
 		}
 		Opts::RealAgent {
+			id,
 			path,
 			listen,
 			cookie_hash,
 			privileged,
 			local,
 		} => runtime.block_on(main_real_agent(
+			id,
 			path,
 			listen,
 			cookie_hash,
@@ -322,6 +326,7 @@ async fn main_real() -> anyhow::Result<()> {
 	pending().await
 }
 async fn main_real_agent(
+	id: ConnId,
 	path: Option<PathBuf>,
 	listen: Option<PathBuf>,
 	cookie_hash: Option<String>,
@@ -333,25 +338,24 @@ async fn main_real_agent(
 		.map(session_cookie::parse_hash)
 		.transpose()?;
 	let address = if privileged {
-		Address::AgentPrivileged
+		Address::AgentPrivileged(id)
 	} else {
-		Address::Agent
+		Address::Agent(id)
 	};
 	let rpc = Rpc::<BifConfig>::new(address);
 
-	let router = DatagramRouter::new(&rpc, Address::User);
+	let hub = DatagramHub::new(&rpc);
+	let carriers = Arc::new(pipe::IrohCarriers::default());
+	rpc.add_pipe_carrier(pipe::IROH, pipe::IROH_RANK, carriers.clone());
+	let router = hub.router(Address::User);
 	let dialer = Arc::new(TunnelDialer::new(router.clone()));
-	rpc.add_pipe_carrier(
-		pipe::IROH,
-		pipe::IROH_RANK,
-		pipe::IrohCarrier(dialer.clone()),
-	);
+	carriers.add(Address::User, &dialer);
 	Fs::new().register_endpoints(&rpc);
 	Systemd.register_endpoints(&rpc);
 	Pty::new().register_endpoints(&rpc);
 	Subprocess::new().register_endpoints(&rpc);
 	NixDaemon::new().register_endpoints(&rpc);
-	IrohTunnel::new(dialer, &rpc).register_endpoints(&rpc);
+	IrohTunnel::new(dialer, hub, carriers, &rpc).register_endpoints(&rpc);
 	Forward::new(router).register_endpoints(&rpc);
 
 	remowt_plugin::host::serve(&rpc);

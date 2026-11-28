@@ -1,8 +1,6 @@
-use std::future::pending;
-
 use anyhow::Result;
 use bifrostlink::{Rpc, Rtt};
-use bifrostlink_ports::stdio::from_stdio;
+use remowt_link_shared::port::watched_port;
 use tokio::runtime::Builder;
 
 pub mod host;
@@ -36,11 +34,17 @@ where
 	let index = plugin_index()?;
 	let host = host_address()?;
 	let runtime = Builder::new_current_thread().enable_all().build()?;
-	runtime.block_on(async move {
-		let rpc = Rpc::<BifConfig>::new(Address::Plugin(index));
-		rpc.add_direct(host, from_stdio(), Rtt(0));
+	let result = runtime.block_on(async move {
+		let conn = host
+			.conn()
+			.ok_or_else(|| anyhow::anyhow!("host address {host:?} is not an agent"))?;
+		let rpc = Rpc::<BifConfig>::new(Address::Plugin(conn, index));
+		let (port, closed) = watched_port(tokio::io::stdin(), tokio::io::stdout());
+		rpc.add_direct(host, port, Rtt(0));
 		register(&rpc);
-		let _rpc = rpc;
-		pending::<Result<()>>().await
-	})
+		let _ = closed.await;
+		Ok(())
+	});
+	runtime.shutdown_background();
+	result
 }

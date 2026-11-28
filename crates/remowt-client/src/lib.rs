@@ -9,13 +9,13 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use bifrostlink::{Remote, Rpc, Rtt};
 use camino::{Utf8Path, Utf8PathBuf};
-use remowt_link_shared::iroh_tunnel::{DatagramRouter, TunnelDialer};
+use remowt_link_shared::iroh_tunnel::{DatagramHub, DatagramRouter, TunnelDialer};
 use remowt_link_shared::pipe;
 pub use remowt_link_shared::pipe::{Pipe, PipeAccept, PipeStream};
 use remowt_link_shared::plugin::PluginEndpointsClient;
 use remowt_link_shared::port::{child_port, watched_port};
 use remowt_link_shared::session_cookie::SessionCookie;
-use remowt_link_shared::{Address, BifConfig};
+use remowt_link_shared::{Address, BifConfig, ConnId};
 use russh::client::{ChannelOpenHandle, Config, Handle, Handler, Msg, Session, connect};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
@@ -384,6 +384,7 @@ async fn dial_ssh(target: &SshTarget, subs: Subs) -> Result<Handle<SshHandler>> 
 
 async fn spawn_listen_agent(
 	sess: &Handle<SshHandler>,
+	id: ConnId,
 	agent_path: &Utf8Path,
 	sock: &Utf8Path,
 	cookie: &SessionCookie,
@@ -392,7 +393,7 @@ async fn spawn_listen_agent(
 	ch.exec(
 		true,
 		format!(
-			"setsid {} real-agent --listen {} --cookie-hash {}",
+			"setsid {} real-agent --id {id} --listen {} --cookie-hash {}",
 			sh_quote(agent_path),
 			sh_quote(sock),
 			cookie.hash_hex()
@@ -459,7 +460,22 @@ enum Transport {
 	},
 }
 
+impl Drop for RemowtInner {
+	fn drop(&mut self) {
+		self.net
+			.0
+			.peered
+			.lock()
+			.expect("lock")
+			.retain(|(one, other), _| *one != self.id && *other != self.id);
+		self.rpc.remove_direct(Address::Agent(self.id));
+		self.rpc.remove_direct(Address::AgentPrivileged(self.id));
+	}
+}
+
 struct RemowtInner {
+	id: ConnId,
+	net: Network,
 	transport: Transport,
 	rpc: Rpc<BifConfig>,
 	elevated: tokio::sync::Mutex<Option<PrivilegedLink>>,
@@ -472,19 +488,55 @@ struct RemowtInner {
 	reconnect: Option<ReconnectCtx>,
 }
 
+type Peering = Arc<tokio::sync::Mutex<Option<(u64, u64)>>>;
+
+struct NetworkInner {
+	rpc: Rpc<BifConfig>,
+	datagrams: Arc<DatagramHub>,
+	carriers: Arc<pipe::IrohCarriers>,
+	peered: Mutex<HashMap<(ConnId, ConnId), Peering>>,
+}
+
+/// The user side of one bifrostlink network. Connections opened in the same network share its
+/// `Rpc`, so what the user serves is registered once and every agent has an address the others
+/// could be told about.
+#[derive(Clone)]
+pub struct Network(Arc<NetworkInner>);
+
+impl Network {
+	pub fn new() -> Self {
+		let rpc = Rpc::<BifConfig>::new(Address::User);
+		let datagrams = DatagramHub::new(&rpc);
+		let carriers = Arc::new(pipe::IrohCarriers::default());
+		rpc.add_pipe_carrier(pipe::IROH, pipe::IROH_RANK, carriers.clone());
+		Self(Arc::new(NetworkInner {
+			rpc,
+			datagrams,
+			carriers,
+			peered: Mutex::new(HashMap::new()),
+		}))
+	}
+
+	pub fn rpc(&self) -> Rpc<BifConfig> {
+		self.0.rpc.clone()
+	}
+}
+
+impl Default for Network {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
 struct IrohState {
 	endpoint: Mutex<Option<iroh::Endpoint>>,
 	dialer: Arc<TunnelDialer>,
 }
 
 impl IrohState {
-	fn new(rpc: &Rpc<BifConfig>) -> Self {
-		let dialer = Arc::new(TunnelDialer::new(DatagramRouter::new(rpc, Address::Agent)));
-		rpc.add_pipe_carrier(
-			pipe::IROH,
-			pipe::IROH_RANK,
-			pipe::IrohCarrier(dialer.clone()),
-		);
+	fn new(net: &Network, agent: Address) -> Self {
+		let dialer = Arc::new(TunnelDialer::new(net.0.datagrams.router(agent.clone())));
+		net.0.carriers.add(agent, &dialer);
 		Self {
 			endpoint: Mutex::new(None),
 			dialer,
@@ -513,6 +565,16 @@ impl Remowt {
 	}
 
 	pub async fn connect_with(
+		host: &str,
+		bundle: &AgentBundle,
+		remowt_user: String,
+		options: SshOptions,
+	) -> Result<Self> {
+		Self::connect_in(&Network::new(), host, bundle, remowt_user, options).await
+	}
+
+	pub async fn connect_in(
+		net: &Network,
 		host: &str,
 		bundle: &AgentBundle,
 		remowt_user: String,
@@ -550,7 +612,8 @@ impl Remowt {
 		debug!("runtime dir");
 		let runtime_dir = remote_runtime_dir(&sess).await?;
 
-		let rpc = Rpc::<BifConfig>::new(Address::User);
+		let id = ConnId::generate();
+		let rpc = net.rpc();
 
 		let mut agent_closed = None;
 		let mut reconnect = None;
@@ -558,11 +621,11 @@ impl Remowt {
 			let sock = runtime_dir.join(format!("remowt-agent-{}.sock", Uuid::new_v4()));
 			let cookie = SessionCookie::generate();
 			debug!("starting listening agent");
-			spawn_listen_agent(&sess, &agent_path, &sock, &cookie).await?;
+			spawn_listen_agent(&sess, id, &agent_path, &sock, &cookie).await?;
 			let stream = connect_agent_socket(&sess, &sock, &cookie).await?;
 			let (reader, writer) = tokio::io::split(stream);
 			let (port, closed) = watched_port(reader, writer);
-			rpc.add_direct(Address::Agent, port, Rtt(0));
+			rpc.add_direct(Address::Agent(id), port, Rtt(0));
 			agent_closed = Some(closed);
 			reconnect = Some(ReconnectCtx {
 				target,
@@ -573,20 +636,25 @@ impl Remowt {
 			let cmd_chan = sess.channel_open_session().await?;
 			debug!("starting agent");
 			cmd_chan
-				.exec(true, format!("{} real-agent", sh_quote(&agent_path)))
+				.exec(
+					true,
+					format!("{} real-agent --id {id}", sh_quote(&agent_path)),
+				)
 				.await?;
 
 			let child = SshExecChild::from_exec(cmd_chan);
 			drain_to_tracing(child.stderr, "agent".to_owned(), true);
 			rpc.add_direct(
-				Address::Agent,
+				Address::Agent(id),
 				child_port(child.stdout, child.stdin),
 				Rtt(0),
 			);
 		}
 
-		let iroh = IrohState::new(&rpc);
+		let iroh = IrohState::new(net, Address::Agent(id));
 		let remowt = Self(Arc::new(RemowtInner {
+			id,
+			net: net.clone(),
 			transport: Transport::Ssh {
 				sess: SshSession::new(sess),
 				subs,
@@ -613,9 +681,20 @@ impl Remowt {
 
 	/// "Connect" to the local machine's agent, by starting the agent binary locally.
 	pub async fn connect_local(bundle: &AgentBundle, user: String) -> Result<Self> {
+		Self::connect_local_in(&Network::new(), bundle, user).await
+	}
+
+	pub async fn connect_local_in(
+		net: &Network,
+		bundle: &AgentBundle,
+		user: String,
+	) -> Result<Self> {
 		let agent_path = bundle.local_binary()?;
+		let id = ConnId::generate();
 		let mut child = tokio::process::Command::new(&agent_path)
 			.arg("real-agent")
+			.arg("--id")
+			.arg(id.to_string())
 			.arg("--local")
 			.stdin(std::process::Stdio::piped())
 			.stdout(std::process::Stdio::piped())
@@ -625,13 +704,15 @@ impl Remowt {
 		let stdin = child.stdin.take().expect("stdin piped");
 		let stdout = child.stdout.take().expect("stdout piped");
 
-		let rpc = Rpc::<BifConfig>::new(Address::User);
-		rpc.add_direct(Address::Agent, child_port(stdout, stdin), Rtt(0));
+		let rpc = net.rpc();
+		rpc.add_direct(Address::Agent(id), child_port(stdout, stdin), Rtt(0));
 
 		let (runtime_dir, runtime_tmp) = local_runtime_dir()?;
 
-		let iroh = IrohState::new(&rpc);
+		let iroh = IrohState::new(net, Address::Agent(id));
 		let remowt = Self(Arc::new(RemowtInner {
+			id,
+			net: net.clone(),
 			transport: Transport::Local {
 				agent_path,
 				runtime_dir,
@@ -660,6 +741,19 @@ impl Remowt {
 		self.0.rpc.clone()
 	}
 
+	pub fn id(&self) -> ConnId {
+		self.0.id
+	}
+	pub fn agent(&self) -> Address {
+		Address::Agent(self.0.id)
+	}
+	pub fn privileged_agent(&self) -> Address {
+		Address::AgentPrivileged(self.0.id)
+	}
+	pub fn plugin(&self, id: u16) -> Address {
+		Address::Plugin(self.0.id, id)
+	}
+
 	pub async fn load_plugin(&self, id: u16, name: &str) -> Result<()> {
 		let client: PluginEndpointsClient<BifConfig> = self.endpoints();
 		client
@@ -670,22 +764,22 @@ impl Remowt {
 	pub async fn run0_load_plugin_path(&self, id: u16, path: &str) -> Result<()> {
 		self.ensure_escalated().await?;
 		let client: PluginEndpointsClient<BifConfig> =
-			PluginEndpointsClient::new(self.0.rpc.remote(Address::AgentPrivileged));
+			PluginEndpointsClient::new(self.0.rpc.remote(self.privileged_agent()));
 		client
 			.load_plugin_path(id, path.to_owned())
 			.await?
 			.map_err(|e| anyhow!("privileged agent failed to load plugin: {e}"))
 	}
 	pub fn plugin_endpoints<R: From<Remote<BifConfig>>>(&self, id: u16) -> R {
-		R::from(self.0.rpc.remote(Address::Plugin(id)))
+		R::from(self.0.rpc.remote(self.plugin(id)))
 	}
 
 	pub fn endpoints<R: From<Remote<BifConfig>>>(&self) -> R {
-		R::from(self.0.rpc.remote(Address::Agent))
+		R::from(self.0.rpc.remote(self.agent()))
 	}
 	pub async fn run0_endpoints<R: From<Remote<BifConfig>>>(&self) -> Result<R> {
 		self.ensure_escalated().await?;
-		Ok(R::from(self.0.rpc.remote(Address::AgentPrivileged)))
+		Ok(R::from(self.0.rpc.remote(self.privileged_agent())))
 	}
 
 	fn ensure_escalated(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
@@ -735,6 +829,8 @@ impl Remowt {
 		}
 		args.push(agent_path);
 		args.push("real-agent".to_owned());
+		args.push("--id".to_owned());
+		args.push(self.0.id.to_string());
 		args.push("--privileged".to_owned());
 		if local {
 			args.push("--local".to_owned());
@@ -781,10 +877,8 @@ impl Remowt {
 	fn attach_privileged(&self, stream: RemowtStream) -> oneshot::Receiver<()> {
 		let (reader, writer) = tokio::io::split(stream);
 		let (port, closed) = watched_port(reader, writer);
-		self.0.rpc.remove_direct(Address::AgentPrivileged);
-		self.0
-			.rpc
-			.add_direct(Address::AgentPrivileged, port, Rtt(0));
+		self.0.rpc.remove_direct(self.privileged_agent());
+		self.0.rpc.add_direct(self.privileged_agent(), port, Rtt(0));
 		closed
 	}
 
@@ -865,9 +959,9 @@ impl Remowt {
 	/// Bind a data tunnel, preferring the iroh fast path when it is up.
 	pub async fn pipe(&self, escalated: bool, hint: &str) -> Result<(Pipe, PipeAccept)> {
 		let to = if escalated {
-			Address::AgentPrivileged
+			self.privileged_agent()
 		} else {
-			Address::Agent
+			self.agent()
 		};
 		Ok(self.0.rpc.remote(to).pipe(hint).await?)
 	}
@@ -897,7 +991,7 @@ impl Remowt {
 		let client_id = secret.public();
 		let ep = build_endpoint(secret, false).await?;
 		let client: IrohTunnelClient<BifConfig> =
-			IrohTunnelClient::new(self.0.rpc.remote(Address::Agent));
+			IrohTunnelClient::new(self.0.rpc.remote(self.agent()));
 		let agent = client
 			.setup(client_id)
 			.await?
@@ -908,13 +1002,79 @@ impl Remowt {
 		ensure!(conn.remote_id() == agent_id, "iroh peer identity mismatch");
 		debug!("iroh fast tunnel established");
 		remowt_link_shared::iroh_tunnel::spawn_path_logger(conn.clone(), "client");
-		pipe::serve_iroh(&self.0.rpc, &self.0.iroh.dialer, conn, Address::Agent);
+		pipe::serve_iroh(&self.0.rpc, &self.0.iroh.dialer, conn, self.agent());
 
 		let previous = self.0.iroh.endpoint.lock().expect("lock").replace(ep);
 		if let Some(previous) = previous {
 			tokio::spawn(async move { previous.close().await });
 		}
 		Ok(())
+	}
+
+	/// Has the two agents open an iroh link to each other, so that a pipe brokered between them
+	/// can leave this machine's links. Does nothing when the link for the current connections is
+	/// already set up; the agents fall back to relaying through here when they cannot reach each
+	/// other directly.
+	pub async fn peer(&self, other: &Remowt) -> Result<()> {
+		use remowt_endpoints::iroh_tunnel::IrohTunnelClient;
+
+		ensure!(
+			Arc::ptr_eq(&self.0.net.0, &other.0.net.0),
+			"agents of different networks cannot be peered"
+		);
+		ensure!(
+			self.0.id != other.0.id,
+			"an agent cannot be peered with itself"
+		);
+		if std::env::var_os("REMOWT_NO_IROH").is_some() {
+			return Ok(());
+		}
+		let (accepting, dialing) = if self.0.id.0 < other.0.id.0 {
+			(self, other)
+		} else {
+			(other, self)
+		};
+		let peering = self
+			.0
+			.net
+			.0
+			.peered
+			.lock()
+			.expect("lock")
+			.entry((accepting.0.id, dialing.0.id))
+			.or_default()
+			.clone();
+		let mut peering = peering.lock().await;
+		let epochs = (*accepting.0.epoch.borrow(), *dialing.0.epoch.borrow());
+		if *peering == Some(epochs) {
+			return Ok(());
+		}
+		let acceptor: IrohTunnelClient<BifConfig> = accepting.endpoints();
+		let dialer: IrohTunnelClient<BifConfig> = dialing.endpoints();
+		let failed = |e| anyhow!("agent iroh peering failed: {e}");
+		let accept_addr = acceptor.peer_addr().await?.map_err(failed)?;
+		let dial_addr = dialer.peer_addr().await?.map_err(failed)?;
+		acceptor
+			.peer_allow(dialing.agent(), dial_addr.id)
+			.await?
+			.map_err(failed)?;
+		dialer
+			.peer_dial(accepting.agent(), accept_addr)
+			.await?
+			.map_err(failed)?;
+		*peering = Some(epochs);
+		Ok(())
+	}
+
+	/// What this agent's iroh link to the other one has carried.
+	pub async fn peer_report(&self, other: &Remowt) -> Result<String> {
+		use remowt_endpoints::iroh_tunnel::IrohTunnelClient;
+
+		let client: IrohTunnelClient<BifConfig> = self.endpoints();
+		client
+			.peer_report(other.agent())
+			.await?
+			.map_err(|e| anyhow!("{e}"))
 	}
 
 	pub fn tunnel_report(&self) -> Option<String> {
@@ -948,7 +1108,8 @@ impl Remowt {
 			Ok(stream) => (stream, false),
 			Err(e) => {
 				debug!("agent socket unavailable ({e:#}), respawning agent");
-				spawn_listen_agent(&new_sess, agent_path, &ctx.sock, &ctx.cookie).await?;
+				spawn_listen_agent(&new_sess, self.0.id, agent_path, &ctx.sock, &ctx.cookie)
+					.await?;
 				(
 					connect_agent_socket(&new_sess, &ctx.sock, &ctx.cookie).await?,
 					true,
@@ -961,8 +1122,8 @@ impl Remowt {
 			self.0.iroh.reset();
 		}
 		sess.set(new_sess);
-		self.0.rpc.remove_direct(Address::Agent);
-		self.0.rpc.add_direct(Address::Agent, port, Rtt(0));
+		self.0.rpc.remove_direct(self.agent());
+		self.0.rpc.add_direct(self.agent(), port, Rtt(0));
 		info!(respawned, "agent link reconnected");
 		self.0.epoch.send_modify(|epoch| *epoch += 1);
 

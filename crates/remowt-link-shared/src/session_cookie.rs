@@ -52,9 +52,9 @@ fn hash(cookie: &[u8; 32]) -> CookieHash {
 
 pub fn parse_hash(hex: &str) -> Result<CookieHash> {
 	let bytes = hex::decode(hex).context("session cookie hash is not hex")?;
-	bytes
-		.try_into()
-		.map_err(|bytes: Vec<u8>| anyhow!("session cookie hash is {} bytes, expected 32", bytes.len()))
+	bytes.try_into().map_err(|bytes: Vec<u8>| {
+		anyhow!("session cookie hash is {} bytes, expected 32", bytes.len())
+	})
 }
 
 pub async fn admit(

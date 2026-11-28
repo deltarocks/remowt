@@ -1,8 +1,8 @@
 use anyhow::{Result, anyhow};
 use bifrostlink::Remote;
 use remowt_endpoints::pty::{PtyClient, ShellId};
+use remowt_link_shared::BifConfig;
 use remowt_link_shared::pipe::PipeStream;
-use remowt_link_shared::{Address, BifConfig};
 
 use crate::Remowt;
 
@@ -58,7 +58,7 @@ impl Remowt {
 		Ok(RemowtShell {
 			id,
 			stream,
-			remote: self.0.rpc.remote(Address::Agent),
+			remote: self.0.rpc.remote(self.agent()),
 		})
 	}
 }

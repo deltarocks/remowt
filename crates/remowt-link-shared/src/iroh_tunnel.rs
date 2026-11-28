@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -456,15 +456,58 @@ pub struct DatagramRouter {
 	routes: DatagramRoutes,
 }
 
-impl DatagramRouter {
-	pub fn new(rpc: &Rpc<BifConfig>, peer: Address) -> Arc<Self> {
-		let router = Arc::new(Self {
+pub struct DatagramHub {
+	rpc: WeakRpc<BifConfig>,
+	routers: Mutex<HashMap<Address, Weak<DatagramRouter>>>,
+}
+
+impl DatagramHub {
+	pub fn new(rpc: &Rpc<BifConfig>) -> Arc<Self> {
+		let hub = Arc::new(Self {
 			rpc: rpc.clone().downgrade(),
+			routers: Mutex::new(HashMap::new()),
+		});
+		let weak = Arc::downgrade(&hub);
+		rpc.on_datagram(DATAGRAM_CHANNEL, move |from, datagram| {
+			let Some(hub) = weak.upgrade() else {
+				return;
+			};
+			let router = hub
+				.routers
+				.lock()
+				.expect("lock")
+				.get(&from)
+				.and_then(Weak::upgrade);
+			match router {
+				Some(router) => router.deliver(datagram),
+				None => debug!("dropping a datagram from {from:?}, which has no router"),
+			}
+		});
+		hub
+	}
+
+	pub fn router(&self, peer: Address) -> Arc<DatagramRouter> {
+		let router = DatagramRouter::detached(self.rpc.clone(), peer.clone());
+		let mut routers = self.routers.lock().expect("lock");
+		routers.retain(|_, router| router.strong_count() != 0);
+		routers.insert(peer, Arc::downgrade(&router));
+		router
+	}
+}
+
+impl DatagramRouter {
+	fn detached(rpc: WeakRpc<BifConfig>, peer: Address) -> Arc<Self> {
+		Arc::new(Self {
+			rpc,
 			peer,
 			conn: Mutex::new(None),
 			direct: AtomicBool::new(false),
 			routes: Arc::new(Mutex::new(HashMap::new())),
-		});
+		})
+	}
+
+	pub fn new(rpc: &Rpc<BifConfig>, peer: Address) -> Arc<Self> {
+		let router = Self::detached(rpc.clone().downgrade(), peer);
 		let weak = Arc::downgrade(&router);
 		rpc.on_datagram(DATAGRAM_CHANNEL, move |from, datagram| {
 			let Some(router) = weak.upgrade() else {
@@ -510,6 +553,10 @@ impl DatagramRouter {
 
 	pub fn set_direct(&self, direct: bool) {
 		self.direct.store(direct, Ordering::Relaxed);
+	}
+
+	pub fn is_direct(&self) -> bool {
+		self.direct.load(Ordering::Relaxed)
 	}
 
 	fn deliver(&self, datagram: Bytes) {
@@ -659,7 +706,7 @@ pub(crate) mod tests {
 	async fn dialer_opens_streams_on_the_live_connection() {
 		let (_client, _agent, client_conn, agent_conn) = connected_pair().await;
 		let rpc = Rpc::<BifConfig>::new(Address::User);
-		let dialer = TunnelDialer::new(DatagramRouter::new(&rpc, Address::Agent));
+		let dialer = TunnelDialer::new(DatagramRouter::new(&rpc, crate::TEST_AGENT));
 		assert!(dialer.open("test").await.is_err());
 		dialer.set_conn(client_conn);
 		let acceptor = tokio::spawn(async move {
@@ -686,7 +733,7 @@ pub(crate) mod tests {
 	async fn datagrams_use_iroh_when_direct() {
 		let (_client, _agent, client_conn, agent_conn) = connected_pair().await;
 		let rpc = Rpc::<BifConfig>::new(Address::User);
-		let router = DatagramRouter::new(&rpc, Address::Agent);
+		let router = DatagramRouter::new(&rpc, crate::TEST_AGENT);
 		router.set_conn(client_conn);
 		router.set_direct(true);
 		router.send(7, 42, b"ping").expect("send");
@@ -701,8 +748,8 @@ pub(crate) mod tests {
 	#[tokio::test]
 	async fn datagrams_fall_back_inband_from_the_peer_only() {
 		let user = Rpc::<BifConfig>::new(Address::User);
-		let agent = Rpc::<BifConfig>::new(Address::Agent);
-		let plugin = Rpc::<BifConfig>::new(Address::Plugin(1));
+		let agent = Rpc::<BifConfig>::new(crate::TEST_AGENT);
+		let plugin = Rpc::<BifConfig>::new(Address::Plugin(crate::TEST_CONN, 1));
 		let link = |a: &Rpc<BifConfig>, b: &Rpc<BifConfig>| {
 			let (x, y) = tokio::io::duplex(1 << 16);
 			let (xr, xw) = tokio::io::split(x);
@@ -712,9 +759,9 @@ pub(crate) mod tests {
 		};
 		link(&user, &agent);
 		link(&plugin, &agent);
-		let at_user = DatagramRouter::new(&user, Address::Agent);
+		let at_user = DatagramRouter::new(&user, crate::TEST_AGENT);
 		let at_agent = DatagramRouter::new(&agent, Address::User);
-		let at_plugin = DatagramRouter::new(&plugin, Address::Agent);
+		let at_plugin = DatagramRouter::new(&plugin, crate::TEST_AGENT);
 		let mut sessions = at_agent.register(7);
 		tokio::time::sleep(Duration::from_millis(200)).await;
 		at_plugin.send(7, 1, b"forged").expect("send");
