@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub mod editor;
 mod errors;
 mod fs;
+#[cfg(unix)]
 pub mod gateway;
 pub mod iroh_tunnel;
 pub mod pipe;

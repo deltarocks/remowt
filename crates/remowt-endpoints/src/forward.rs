@@ -10,7 +10,9 @@ use remowt_link_shared::iroh_tunnel::DatagramRouter;
 use remowt_link_shared::pipe::Pipe;
 use remowt_link_shared::{Address, BifConfig};
 use std::result::Result;
-use tokio::net::{TcpStream, UdpSocket, UnixStream};
+#[cfg(unix)]
+use tokio::net::UnixStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tracing::warn;
 
 fn connect_failed(addr: String, error: std::io::Error) -> Error {
@@ -101,6 +103,7 @@ impl Forward {
 		Ok(session)
 	}
 
+	#[cfg(unix)]
 	async fn connect_unix(&self, tunnel: Pipe, path: String) -> Result<(), Error> {
 		let stream = tunnel
 			.connect()
@@ -115,6 +118,17 @@ impl Forward {
 			let _ = tokio::io::copy_bidirectional(&mut stream, &mut unix).await;
 		});
 		Ok(())
+	}
+
+	#[cfg(not(unix))]
+	async fn connect_unix(&self, _tunnel: Pipe, path: String) -> Result<(), Error> {
+		Err(connect_failed(
+			path,
+			std::io::Error::new(
+				std::io::ErrorKind::Unsupported,
+				"unix sockets are not supported here",
+			),
+		))
 	}
 }
 

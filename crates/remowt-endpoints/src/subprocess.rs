@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(unix)]
 use nix::sys::signal::{self, Signal};
+#[cfg(unix)]
 use nix::unistd::Pid;
 use remowt_link_shared::generated::remowt::subprocess::service;
 pub use remowt_link_shared::generated::remowt::subprocess::service::Client as SubprocessClient;
@@ -23,6 +25,7 @@ const EXITED_RETENTION: Duration = Duration::from_secs(60 * 60);
 struct ChildState {
 	pid: u32,
 	exit_rx: watch::Receiver<Option<Option<i32>>>,
+	terminate: mpsc::UnboundedSender<()>,
 }
 
 #[derive(Clone, Default)]
@@ -134,16 +137,30 @@ impl Subprocess {
 		}
 
 		let (exit_tx, exit_rx) = watch::channel(None);
+		let (terminate, mut terminate_rx) = mpsc::unbounded_channel::<()>();
 		let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-		self.children
-			.lock()
-			.expect("not poisoned")
-			.insert(id, ChildState { pid, exit_rx });
+		self.children.lock().expect("not poisoned").insert(
+			id,
+			ChildState {
+				pid,
+				exit_rx,
+				terminate,
+			},
+		);
 
 		debug!(id, pid, program, "subprocess spawned");
 		let children = self.children.clone();
 		tokio::spawn(async move {
-			let result = child.wait().await;
+			let result = loop {
+				tokio::select! {
+					result = child.wait() => break result,
+					Some(()) = terminate_rx.recv() => {
+						if let Err(e) = child.start_kill() {
+							warn!(id, "terminating the child failed: {e}");
+						}
+					}
+				}
+			};
 			let code = match result {
 				Ok(status) => status.code(),
 				Err(e) => {
@@ -173,17 +190,15 @@ impl Subprocess {
 	}
 
 	async fn kill(&self, id: ProcId, signal: i32) -> Result<(), Error> {
-		let pid = {
+		let (pid, terminate) = {
 			let map = self.children.lock().expect("not poisoned");
 			let entry = map.get(&id).ok_or(Error::NoSuchProcess)?;
 			if entry.exit_rx.borrow().is_some() {
 				return Ok(());
 			}
-			entry.pid
+			(entry.pid, entry.terminate.clone())
 		};
-		let sig = Signal::try_from(signal).map_err(|_| Error::BadSignal(signal))?;
-		signal::kill(Pid::from_raw(pid as i32), sig).map_err(|e| Error::Kill(e.to_string()))?;
-		Ok(())
+		send_signal(pid, &terminate, signal)
 	}
 }
 
@@ -262,4 +277,23 @@ async fn merge_to_sock(mut stdout: ChildStdout, mut stderr: ChildStderr, sock: P
 	let _ = out_pump.await;
 	let _ = err_pump.await;
 	let _ = sw.shutdown().await;
+}
+
+#[cfg(unix)]
+fn send_signal(pid: u32, _terminate: &mpsc::UnboundedSender<()>, signal: i32) -> Result<(), Error> {
+	let sig = Signal::try_from(signal).map_err(|_| Error::BadSignal(signal))?;
+	signal::kill(Pid::from_raw(pid as i32), sig).map_err(|e| Error::Kill(e.to_string()))
+}
+
+#[cfg(not(unix))]
+fn send_signal(_pid: u32, terminate: &mpsc::UnboundedSender<()>, signal: i32) -> Result<(), Error> {
+	if signal < 0 {
+		return Err(Error::BadSignal(signal));
+	}
+	if signal == 0 {
+		return Ok(());
+	}
+	terminate
+		.send(())
+		.map_err(|_| Error::Kill("the child is gone".to_owned()))
 }

@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::result;
 
+#[cfg(unix)]
 pub mod auto;
 pub mod bifrost;
 pub mod rofi;

@@ -8,20 +8,21 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 bifrostlink.workspace = true
-bifrostlink-ports.workspace = true
 clap = { workspace = true, features = ["derive"] }
-futures.workspace = true
-nix = { workspace = true, features = ["resource"] }
 remowt-endpoints.workspace = true
 remowt-link-shared.workspace = true
 remowt-plugin.workspace = true
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+futures.workspace = true
+nix = { workspace = true, features = ["fs", "resource"] }
 remowt-polkit-shared.workspace = true
 remowt-ui-prompt.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "time"] }
 tokio-util = { workspace = true, features = ["codec"] }
-tracing.workspace = true
-tracing-subscriber.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 zbus = { workspace = true, features = ["tokio"] }
 zbus_polkit = { workspace = true, features = ["tokio"] }
@@ -29,5 +30,12 @@ zbus_polkit = { workspace = true, features = ["tokio"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio-vsock.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+	"Win32_Foundation",
+	"Win32_Storage_FileSystem",
+] }
+
 [dev-dependencies]
 camino.workspace = true
+tempfile.workspace = true
