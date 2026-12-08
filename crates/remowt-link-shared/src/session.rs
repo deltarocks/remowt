@@ -10,8 +10,12 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::select;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::{debug, warn};
 
+use crate::generated::remowt::session::service::{
+	Client as SessionClient, Server as SessionServer,
+};
 use crate::{Address, BifConfig, ConnId};
 
 pub const HOST_HELLO: [u8; 8] = *b"\xffrmwt-h\x01";
@@ -23,6 +27,8 @@ pub const MAX_FRAME: usize = 64 << 20;
 const SERIAL_POLL: Duration = Duration::from_millis(200);
 const HANDSHAKE_RETRY: Duration = Duration::from_secs(3);
 const PORT_QUEUE: usize = 16;
+const PING_INTERVAL: Duration = Duration::from_secs(5);
+pub const HOST_SILENCE: Duration = Duration::from_secs(15);
 
 #[derive(Debug, PartialEq)]
 enum Event {
@@ -32,6 +38,7 @@ enum Event {
 	Garbage,
 	Eof,
 	PortClosed,
+	HostGone,
 }
 
 pub fn host_hello(nonce: u64) -> Bytes {
@@ -90,6 +97,7 @@ fn frame(msg: &[u8]) -> io::Result<Bytes> {
 struct Reader<R> {
 	inner: R,
 	buf: BytesMut,
+	heard: Instant,
 }
 
 impl<R: AsyncRead + Unpin> Reader<R> {
@@ -97,12 +105,17 @@ impl<R: AsyncRead + Unpin> Reader<R> {
 		Self {
 			inner,
 			buf: BytesMut::new(),
+			heard: Instant::now(),
 		}
 	}
 
 	async fn fill(&mut self, want: usize) -> io::Result<bool> {
 		self.buf.reserve(want.max(4096));
-		Ok(self.inner.read_buf(&mut self.buf).await? > 0)
+		let read = self.inner.read_buf(&mut self.buf).await?;
+		if read > 0 {
+			self.heard = Instant::now();
+		}
+		Ok(read > 0)
 	}
 
 	async fn need(&mut self, n: usize) -> io::Result<bool> {
@@ -228,6 +241,15 @@ impl Drop for Writer {
 struct Session {
 	incoming: mpsc::Sender<Bytes>,
 	closed: oneshot::Receiver<()>,
+	keepalive: Option<JoinHandle<()>>,
+}
+
+impl Drop for Session {
+	fn drop(&mut self) {
+		if let Some(task) = &self.keepalive {
+			task.abort();
+		}
+	}
 }
 
 fn session_port(epoch: u64, out: mpsc::Sender<Outgoing>) -> (Port, Session) {
@@ -261,21 +283,65 @@ fn session_port(epoch: u64, out: mpsc::Sender<Outgoing>) -> (Port, Session) {
 			_ = recv => {},
 		}
 	});
-	(port, Session { incoming, closed })
+	(
+		port,
+		Session {
+			incoming,
+			closed,
+			keepalive: None,
+		},
+	)
+}
+
+async fn silent_until(deadline: Option<Instant>) {
+	match deadline {
+		Some(deadline) => sleep_until(deadline).await,
+		None => std::future::pending().await,
+	}
 }
 
 async fn next_event<R: AsyncRead + Unpin>(
 	reader: &mut Reader<R>,
-	session: Option<&mut oneshot::Receiver<()>>,
+	session: &mut Session,
 ) -> io::Result<Event> {
-	match session {
-		Some(closed) => select! {
+	loop {
+		let deadline = session
+			.keepalive
+			.as_ref()
+			.map(|_| reader.heard + HOST_SILENCE);
+		select! {
 			biased;
-			_ = closed => Ok(Event::PortClosed),
-			event = reader.next() => event,
-		},
-		None => reader.next().await,
+			_ = &mut session.closed => return Ok(Event::PortClosed),
+			event = reader.next() => return event,
+			_ = silent_until(deadline) => {
+				if reader.heard + HOST_SILENCE <= Instant::now() {
+					return Ok(Event::HostGone);
+				}
+			}
+		}
 	}
+}
+
+fn keepalive(rpc: &Rpc<BifConfig>) -> JoinHandle<()> {
+	let client = SessionClient::<BifConfig>::new(rpc.remote(Address::User));
+	tokio::spawn(async move {
+		loop {
+			sleep(PING_INTERVAL).await;
+			let _ = timeout(HOST_SILENCE, client.ping()).await;
+		}
+	})
+}
+
+struct Keepalive;
+
+impl SessionServer<BifConfig> for Keepalive {
+	async fn ping(&self, _from: Address) -> Result<(), crate::Error> {
+		Ok(())
+	}
+}
+
+pub fn serve_keepalive(rpc: &Rpc<BifConfig>) {
+	Keepalive.register_endpoints(rpc);
 }
 
 pub fn attach(rpc: &Rpc<BifConfig>, to: Address, port: Port) {
@@ -317,7 +383,7 @@ where
 	let result: io::Result<()> = async {
 		loop {
 			let event = if let Some(current) = &mut session {
-				next_event(&mut reader, Some(&mut current.closed)).await?
+				next_event(&mut reader, current).await?
 			} else {
 				match reader.scan(&HOST_HELLO, HOST_HELLO_LEN).await? {
 					Some(mut hello) => {
@@ -332,8 +398,11 @@ where
 					end(&mut session);
 					let epoch = writer.next_epoch();
 					writer.send(epoch, agent_hello(nonce, &me)?).await;
-					let (port, next) = session_port(epoch, writer.tx.clone());
+					let (port, mut next) = session_port(epoch, writer.tx.clone());
 					attach(rpc, Address::User, port);
+					if medium == Medium::Serial {
+						next.keepalive = Some(keepalive(rpc));
+					}
 					session = Some(next);
 					debug!("session {epoch} started");
 				}
@@ -346,6 +415,11 @@ where
 				}
 				Event::PortClosed => {
 					debug!("the link dropped the session, asking the host to start over");
+					end(&mut session);
+					writer.send(writer.next_epoch(), announce.clone()).await;
+				}
+				Event::HostGone => {
+					warn!("nothing from the host for {HOST_SILENCE:?}, ending the session");
 					end(&mut session);
 					writer.send(writer.next_epoch(), announce.clone()).await;
 				}
@@ -423,11 +497,9 @@ where
 	let mut session: Option<(Address, Session)> = None;
 	loop {
 		let event = if let Some((_, current)) = &mut session {
-			next_event(&mut reader, Some(&mut current.closed)).await?
+			next_event(&mut reader, current).await?
 		} else {
-			match tokio::time::timeout(HANDSHAKE_RETRY, reader.scan(&AGENT_HELLO, AGENT_HELLO_LEN))
-				.await
-			{
+			match timeout(HANDSHAKE_RETRY, reader.scan(&AGENT_HELLO, AGENT_HELLO_LEN)).await {
 				Ok(Ok(Some(hello))) => match parse_agent_hello(&hello) {
 					Some((echo, agent)) => Event::AgentHello { echo, agent },
 					None => Event::Garbage,
@@ -475,7 +547,11 @@ where
 				agent_tx.send_replace(None);
 				return Ok(());
 			}
-			Event::AgentHello { .. } | Event::HostHello(_) | Event::Garbage | Event::PortClosed => {
+			Event::AgentHello { .. }
+			| Event::HostHello(_)
+			| Event::Garbage
+			| Event::PortClosed
+			| Event::HostGone => {
 				if let Some((agent, _)) = session.take() {
 					debug!("{agent:?} started over");
 					rpc.remove_direct(agent);
@@ -490,6 +566,7 @@ where
 
 #[cfg(test)]
 mod tests {
+	use std::sync::atomic::AtomicUsize;
 	use std::time::Duration;
 
 	use bifrostlink::Rpc;
@@ -776,6 +853,101 @@ mod tests {
 			.expect("joined")
 			.expect("clean end");
 		assert_eq!(ended.load(Ordering::SeqCst), 2);
+	}
+
+	fn counting_agent(
+		stream: DuplexStream,
+		medium: Medium,
+	) -> (Arc<AtomicUsize>, JoinHandle<io::Result<()>>) {
+		let ended = Arc::new(AtomicUsize::new(0));
+		let counter = ended.clone();
+		let agent = Rpc::<BifConfig>::new(TEST_AGENT);
+		let task = tokio::spawn(async move {
+			let (r, w) = tokio::io::split(stream);
+			let on_end = move || {
+				counter.fetch_add(1, Ordering::SeqCst);
+			};
+			serve_agent(&agent, r, w, medium, &on_end).await
+		});
+		(ended, task)
+	}
+
+	async fn ends_within(ended: &AtomicUsize, bound: Duration) -> bool {
+		timeout(bound, async {
+			while ended.load(Ordering::SeqCst) == 0 {
+				sleep(Duration::from_millis(100)).await;
+			}
+		})
+		.await
+		.is_ok()
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_silent_host_ends_a_serial_session_and_the_agent_announces_itself() {
+		let (mut host_end, agent_end) = duplex(1 << 16);
+		let (ended, _task) = counting_agent(agent_end, Medium::Serial);
+		assert_eq!(read_agent_hello(&mut host_end).await, (0, TEST_AGENT));
+		host_end.write_all(&host_hello(1)).await.expect("write");
+		assert_eq!(read_agent_hello(&mut host_end).await, (1, TEST_AGENT));
+		sleep(HOST_SILENCE - Duration::from_secs(1)).await;
+		assert_eq!(ended.load(Ordering::SeqCst), 0);
+		assert!(ends_within(&ended, Duration::from_secs(2)).await);
+		assert_eq!(read_agent_hello(&mut host_end).await, (0, TEST_AGENT));
+		assert_eq!(ended.load(Ordering::SeqCst), 1);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_frame_trickling_in_keeps_a_serial_session() {
+		let (mut host_end, agent_end) = duplex(1 << 16);
+		let (ended, _task) = counting_agent(agent_end, Medium::Serial);
+		assert_eq!(read_agent_hello(&mut host_end).await, (0, TEST_AGENT));
+		host_end.write_all(&host_hello(1)).await.expect("write");
+		assert_eq!(read_agent_hello(&mut host_end).await, (1, TEST_AGENT));
+		host_end.write_all(&[0, 0, 0, 100]).await.expect("write");
+		for _ in 0..12 {
+			sleep(HOST_SILENCE / 2).await;
+			host_end.write_all(&[0]).await.expect("write");
+		}
+		assert_eq!(ended.load(Ordering::SeqCst), 0);
+		assert!(ends_within(&ended, HOST_SILENCE + Duration::from_secs(1)).await);
+	}
+
+	async fn a_linked_host_keeps_a_serial_session(answers_pings: bool) {
+		let (host_end, agent_end) = duplex(1 << 16);
+		let (ended, _task) = counting_agent(agent_end, Medium::Serial);
+		let host = Rpc::<BifConfig>::new(Address::User);
+		if answers_pings {
+			serve_keepalive(&host);
+		}
+		let (r, w) = tokio::io::split(host_end);
+		let mut link = connect_host(host, r, w);
+		assert_eq!(
+			timeout(WAIT, link.connected()).await.expect("in time"),
+			Some(TEST_AGENT)
+		);
+		sleep(HOST_SILENCE * 4).await;
+		assert_eq!(ended.load(Ordering::SeqCst), 0);
+		assert_eq!(*link.agent.borrow(), Some(TEST_AGENT));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_host_that_answers_pings_keeps_a_serial_session() {
+		a_linked_host_keeps_a_serial_session(true).await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_host_without_the_ping_handler_keeps_a_serial_session() {
+		a_linked_host_keeps_a_serial_session(false).await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_silent_host_keeps_a_connection_session() {
+		let (mut host_end, agent_end) = duplex(1 << 16);
+		let (ended, _task) = counting_agent(agent_end, Medium::Connection);
+		host_end.write_all(&host_hello(1)).await.expect("write");
+		assert_eq!(read_agent_hello(&mut host_end).await, (1, TEST_AGENT));
+		sleep(HOST_SILENCE * 4).await;
+		assert_eq!(ended.load(Ordering::SeqCst), 0);
 	}
 
 	#[test]

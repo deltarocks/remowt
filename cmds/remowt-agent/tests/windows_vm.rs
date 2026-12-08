@@ -10,10 +10,14 @@ use remowt_endpoints::subprocess::{
 	ExitStatus, Lifetime, SpawnSpec, StderrSpec, StdioSpec, SubprocessClient,
 };
 use remowt_link_shared::port::child_port;
+#[cfg(unix)]
+use remowt_link_shared::session::{HOST_SILENCE, serve_keepalive};
 use remowt_link_shared::session::{HostLink, connect_host};
 use remowt_link_shared::{Address, BifConfig, ConnId};
 use tokio::io::AsyncReadExt as _;
 use tokio::process::{Child, Command};
+#[cfg(unix)]
+use tokio::time::Instant;
 use tokio::time::{sleep, timeout};
 
 const STEP: Duration = Duration::from_secs(60);
@@ -305,6 +309,7 @@ async fn the_windows_agent_serves_a_virtio_serial_port() {
 	prepare(&vm).await;
 	start_in_background(&vm, "--serial org.remowt.agent", "serial").await;
 	let rpc = Rpc::<BifConfig>::new(Address::User);
+	serve_keepalive(&rpc);
 	let serial_link = || async {
 		let stream = tokio::net::UnixStream::connect(&socket)
 			.await
@@ -318,13 +323,32 @@ async fn the_windows_agent_serves_a_virtio_serial_port() {
 	exercise(&rpc, &agent).await;
 	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(agent.clone()));
 	families(&vm, &sub, 603, 604).await;
+	sleep(HOST_SILENCE + Duration::from_secs(5)).await;
+	assert_eq!(
+		pings(&vm, 603).await,
+		2,
+		"an idle host lost its serial session"
+	);
 
 	drop(link);
-	sleep(Duration::from_secs(3)).await;
+	let detached_at = Instant::now();
+	let deadline = detached_at + HOST_SILENCE + Duration::from_secs(15);
+	while pings(&vm, 603).await != 0 {
+		assert!(
+			Instant::now() < deadline,
+			"link children outlived a detached host; the agent logged:\n{}",
+			guest_log(&vm, "serial").await
+		);
+		sleep(Duration::from_secs(1)).await;
+	}
 	eprintln!(
-		"with the host detached: {} linked and {} detached pings are left",
-		pings(&vm, 603).await,
-		pings(&vm, 604).await
+		"link children were gone {:?} after the host detached",
+		detached_at.elapsed()
+	);
+	assert_eq!(
+		pings(&vm, 604).await,
+		2,
+		"detached children died with the serial session"
 	);
 
 	let mut link = serial_link().await;

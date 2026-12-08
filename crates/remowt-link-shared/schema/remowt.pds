@@ -30,6 +30,12 @@ def(paths) {
 } => array(Count: varint) => path;
 
 namespace(remowt) {
+	namespace(session) {
+		service(Service) {
+			request(ping, id: 1) {} => void;
+		};
+	};
+
 	namespace(fs) {
 		def(Error) {
 			export;

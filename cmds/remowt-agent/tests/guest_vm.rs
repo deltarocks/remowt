@@ -8,7 +8,7 @@ use bifrostlink::Rpc;
 use camino::Utf8PathBuf;
 use remowt_endpoints::fs::FsClient;
 use remowt_endpoints::subprocess::{Lifetime, SpawnSpec, StderrSpec, StdioSpec, SubprocessClient};
-use remowt_link_shared::session::{HostLink, connect_host};
+use remowt_link_shared::session::{AGENT_HELLO, HOST_SILENCE, HostLink, connect_host};
 use remowt_link_shared::{Address, BifConfig};
 use tokio::io::AsyncReadExt as _;
 use tokio::net::UnixStream;
@@ -106,7 +106,7 @@ fn boot(rig: &Path, agent: &Path, dir: &Path) -> Vm {
 	}
 }
 
-async fn serial_link(rpc: &Rpc<BifConfig>, vm: &Vm) -> HostLink {
+async fn serial_stream(vm: &Vm) -> UnixStream {
 	timeout(BOOT, async {
 		while !vm.serial.exists() {
 			sleep(Duration::from_millis(50)).await;
@@ -114,11 +114,40 @@ async fn serial_link(rpc: &Rpc<BifConfig>, vm: &Vm) -> HostLink {
 	})
 	.await
 	.expect("qemu made the serial socket");
-	let stream = UnixStream::connect(&vm.serial)
+	UnixStream::connect(&vm.serial)
 		.await
-		.expect("connect serial");
-	let (r, w) = stream.into_split();
+		.expect("connect serial")
+}
+
+async fn serial_link(rpc: &Rpc<BifConfig>, vm: &Vm) -> HostLink {
+	let (r, w) = serial_stream(vm).await.into_split();
 	connect_host(rpc.clone(), r, w)
+}
+
+async fn held_serial_link(rpc: &Rpc<BifConfig>, vm: &Vm) -> (HostLink, UnixStream) {
+	let stream = serial_stream(vm).await.into_std().expect("std stream");
+	let held = stream.try_clone().expect("clone the serial socket");
+	let (r, w) = tokio::io::split(UnixStream::from_std(stream).expect("tokio stream"));
+	(
+		connect_host(rpc.clone(), r, w),
+		UnixStream::from_std(held).expect("tokio stream"),
+	)
+}
+
+async fn announced(stream: &mut UnixStream) -> bool {
+	let mut wanted = AGENT_HELLO.to_vec();
+	wanted.extend_from_slice(&0u64.to_be_bytes());
+	let mut seen = Vec::new();
+	let mut buf = [0u8; 4096];
+	loop {
+		match stream.read(&mut buf).await {
+			Ok(0) | Err(_) => return false,
+			Ok(n) => seen.extend_from_slice(&buf[..n]),
+		}
+		if seen.windows(wanted.len()).any(|w| w == wanted) {
+			return true;
+		}
+	}
 }
 
 async fn vsock_link(rpc: &Rpc<BifConfig>, vm: &Vm) -> HostLink {
@@ -305,11 +334,41 @@ async fn the_agent_serves_a_vm_host_over_virtio_serial_and_vsock() {
 
 	guest_ready(&vm).await;
 	sleep(Duration::from_secs(2)).await;
-	let mut serial = serial_link(&rpc, &vm).await;
+	let (mut serial, mut held) = held_serial_link(&rpc, &vm).await;
 	let first = agent_of(&mut serial, &vm).await;
 	exercise(&rpc, &first).await;
 	let linked = spawn_sleeper(&rpc, &first, "linked", Lifetime::Link).await;
 	let detached = spawn_sleeper(&rpc, &first, "detached", Lifetime::Detached).await;
+	sleep(HOST_SILENCE + Duration::from_secs(5)).await;
+	assert!(
+		process_alive(&rpc, &first, linked).await,
+		"an idle host without the ping handler lost its serial session"
+	);
+
+	drop(serial);
+	let silent_since = tokio::time::Instant::now();
+	assert!(
+		timeout(HOST_SILENCE + Duration::from_secs(10), announced(&mut held))
+			.await
+			.unwrap_or(false),
+		"the agent kept the session of a silent host"
+	);
+	eprintln!(
+		"the agent ended the session {:?} after the host went silent",
+		silent_since.elapsed()
+	);
+	let (r, w) = held.into_split();
+	let mut serial = connect_host(rpc.clone(), r, w);
+	assert_eq!(agent_of(&mut serial, &vm).await, first);
+	assert!(
+		!process_alive(&rpc, &first, linked).await,
+		"a link child outlived the session of a silent host"
+	);
+	assert!(
+		process_alive(&rpc, &first, detached).await,
+		"a detached child died with the session"
+	);
+	let linked = spawn_sleeper(&rpc, &first, "linked-again", Lifetime::Link).await;
 
 	drop(serial);
 	sleep(Duration::from_secs(2)).await;
