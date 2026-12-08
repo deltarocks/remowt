@@ -1,0 +1,28 @@
+{
+	"name": "@deltarocks/remowt",
+	"version": "0.1.0",
+	"description": "Client for remowt's agent over bifrostlink",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/CertainLach/fleet"
+	},
+	"license": "MIT",
+	"type": "module",
+	"exports": {
+		".": "./mod.ts"
+	},
+	"scripts": {
+		"prepack": "raphus"
+	},
+	"dependencies": {
+		"@deltarocks/bifrostlink": "catalog:"
+	},
+	"devDependencies": {
+		"@std/assert": "catalog:"
+	},
+	"publishConfig": {
+		"access": "public",
+		"directory": "dist",
+		"linkDirectory": false
+	}
+}

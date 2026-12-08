@@ -1,0 +1,14 @@
+{
+	"name": "@deltarocks/remowt-workspace",
+	"private": true,
+	"type": "module",
+	"workspaces": [
+		"remowt"
+	],
+	"scripts": {
+		"build": "pnpm -r run prepack"
+	},
+	"devDependencies": {
+		"@deltarocks/raphus": "^0.1.1"
+	}
+}

@@ -1,0 +1,201 @@
+import {
+	assert,
+	assertEquals,
+	assertNotEquals,
+	assertRejects,
+} from '@std/assert';
+import { type Duplex, duplexPair, Rpc } from '@deltarocks/bifrostlink';
+import { type Address, rpcOptions, USER } from './address.ts';
+import { remowt } from './generated/mod.ts';
+import {
+	AGENT_HELLO,
+	agentHello,
+	connectHost,
+	HOST_HELLO,
+	HOST_HELLO_LEN,
+	type HostLink,
+	MAX_FRAME,
+	parseAgentHello,
+} from './session.ts';
+import { sleep, within } from './testing.ts';
+
+const AGENT: Address = {
+	kind: 'agent',
+	conn: '00000000-0000-0000-0000-000000000001',
+};
+const OTHER: Address = {
+	kind: 'agentPrivileged',
+	conn: '00000000-0000-0000-0000-000000000007',
+};
+class FakeAgent {
+	#reader: ReadableStreamDefaultReader<Uint8Array>;
+	#writer: WritableStreamDefaultWriter<Uint8Array>;
+	#buf: number[] = [];
+
+	constructor(end: Duplex) {
+		this.#reader = end.readable.getReader();
+		this.#writer = end.writable.getWriter();
+	}
+
+	async read(n: number): Promise<Uint8Array> {
+		while (this.#buf.length < n) {
+			const { done, value } = await within(this.#reader.read());
+			if (done) {
+				throw new Error('the host closed the stream');
+			}
+			this.#buf.push(...value);
+		}
+		return new Uint8Array(this.#buf.splice(0, n));
+	}
+
+	async hostHello(): Promise<bigint> {
+		const hello = await this.read(HOST_HELLO_LEN);
+		assertEquals(hello.subarray(0, 8), HOST_HELLO);
+		return new DataView(hello.buffer).getBigUint64(8);
+	}
+
+	async write(bytes: Uint8Array | number[]): Promise<void> {
+		await this.#writer.write(new Uint8Array(bytes));
+	}
+
+	async close(): Promise<void> {
+		await this.#writer.close().catch(() => {});
+		await this.#reader.cancel().catch(() => {});
+	}
+}
+
+function setUp() {
+	const [host, agent] = duplexPair();
+	const rpc = new Rpc<Address>(USER, rpcOptions);
+	const link = connectHost(rpc, host);
+	const fake = new FakeAgent(agent);
+	return {
+		rpc,
+		link,
+		fake,
+		async [Symbol.asyncDispose]() {
+			link.close();
+			await fake.close();
+			await link.closed.catch(() => {});
+			rpc.close();
+		},
+	};
+}
+
+async function linked(link: HostLink, fake: FakeAgent, agent = AGENT) {
+	const nonce = await fake.hostHello();
+	await fake.write(agentHello(nonce, agent));
+	assertEquals(await within(link.connected()), agent);
+	return nonce;
+}
+
+Deno.test('hellos have the bytes of the Rust session', () => {
+	const hello = agentHello(0x0102030405060708n, OTHER);
+	assertEquals(hello.subarray(0, 8), AGENT_HELLO);
+	assertEquals([...hello.subarray(8, 17)], [1, 2, 3, 4, 5, 6, 7, 8, 1]);
+	assertEquals(hello[32], 7);
+	assertEquals(parseAgentHello(hello), {
+		echo: 0x0102030405060708n,
+		agent: OTHER,
+	});
+	assert(
+		new DataView(HOST_HELLO.buffer).getUint32(0) > MAX_FRAME &&
+			new DataView(AGENT_HELLO.buffer).getUint32(0) > MAX_FRAME,
+	);
+});
+
+Deno.test('the host links to the agent that echoes its nonce', async () => {
+	await using t = setUp();
+	const nonce = await t.fake.hostHello();
+	await t.fake.write([0, 0, 0, 3, 1, 2, 3, 0xfe, 0x72]);
+	await t.fake.write(agentHello(nonce + 1n, OTHER));
+	assertEquals(t.link.agent, null);
+	const hello = agentHello(nonce, AGENT);
+	for (const byte of hello) {
+		await t.fake.write([byte]);
+	}
+	assertEquals(await within(t.link.connected()), AGENT);
+});
+
+Deno.test('the host says hello again until answered', async () => {
+	await using t = setUp();
+	const first = await t.fake.hostHello();
+	const second = await t.fake.hostHello();
+	assertNotEquals(first, second);
+	await t.fake.write(agentHello(first, AGENT));
+	await t.fake.write(agentHello(second, AGENT));
+	assertEquals(await within(t.link.connected()), AGENT);
+});
+
+Deno.test('an agent that starts over is linked again', async () => {
+	await using t = setUp();
+	const first = await linked(t.link, t.fake);
+	await t.fake.write(agentHello(0n, OTHER));
+	const second = await t.fake.hostHello();
+	assertNotEquals(first, second);
+	assertEquals(t.link.agent, null);
+	await t.fake.write(agentHello(second, OTHER));
+	assertEquals(
+		await within(t.link.waitFor((a) => a?.kind === 'agentPrivileged')),
+		OTHER,
+	);
+});
+
+Deno.test('an oversize length makes the host start over', async () => {
+	await using t = setUp();
+	await linked(t.link, t.fake);
+	await t.fake.write([0x7f, 0xff, 0xff, 0xff, 1, 2, 3]);
+	await t.fake.hostHello();
+	assertEquals(t.link.agent, null);
+});
+
+Deno.test('requests leave the host as frames', async () => {
+	await using t = setUp();
+	await linked(t.link, t.fake);
+	const abort = new AbortController();
+	const client = new remowt.session.Service.Client(t.rpc.remote(AGENT));
+	const pinged = client.ping(abort.signal).catch(() => null);
+	const header = await t.fake.read(4);
+	const len = new DataView(header.buffer).getUint32(0);
+	assert(len > 0 && len < 1024, `a frame of ${len} bytes`);
+	await t.fake.read(len);
+	abort.abort();
+	await pinged;
+});
+
+Deno.test('the link ends with the stream', async () => {
+	await using t = setUp();
+	await linked(t.link, t.fake);
+	await t.fake.close();
+	await within(t.link.closed);
+	assertEquals(t.link.agent, null);
+});
+
+Deno.test('a broken stream ends the link without an unhandled rejection', async () => {
+	const rpc = new Rpc<Address>(USER, rpcOptions);
+	const link = connectHost(rpc, {
+		readable: new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.error(new Error('connection reset'));
+			},
+		}),
+		writable: new WritableStream<Uint8Array>(),
+	});
+	await assertRejects(() => within(link.closed), Error, 'connection reset');
+	await assertRejects(() => link.connected(), Error, 'the link is closed');
+	rpc.close();
+});
+
+Deno.test('close does not wait for an agent that stopped reading', async () => {
+	const [host, agent] = duplexPair();
+	const rpc = new Rpc<Address>(USER, rpcOptions);
+	const link = connectHost(rpc, host);
+	const waiting = link.connected().catch((e: Error) => e.message);
+	await sleep(50);
+	link.close();
+	await within(link.closed);
+	assertEquals(await waiting, 'the link is closed');
+	await agent.writable.close().catch(() => {});
+	await agent.readable.cancel().catch(() => {});
+	rpc.close();
+});

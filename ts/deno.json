@@ -1,0 +1,25 @@
+{
+	"nodeModulesDir": "manual",
+	"unstable": [
+		"vsock"
+	],
+	"exclude": [
+		"**/dist"
+	],
+	"fmt": {
+		"useTabs": true,
+		"singleQuote": true,
+		"exclude": [
+			"remowt/generated"
+		]
+	},
+	"lint": {
+		"exclude": [
+			"remowt/generated"
+		]
+	},
+	"test": {
+		"sanitizeOps": true,
+		"sanitizeResources": true
+	}
+}
