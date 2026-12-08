@@ -32,6 +32,8 @@ pub mod editor;
 mod guest;
 #[cfg(unix)]
 pub mod helper;
+#[cfg(any(windows, test))]
+mod service;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -91,6 +93,27 @@ enum Opts {
 	},
 	#[cfg(unix)]
 	LocalAgent,
+	#[cfg(windows)]
+	#[command(
+		about = "Install, remove or run the agent as the Windows service remowt-agent, running as SYSTEM"
+	)]
+	Service {
+		#[command(subcommand)]
+		command: ServiceCommand,
+	},
+}
+
+#[cfg(windows)]
+#[derive(clap::Subcommand)]
+enum ServiceCommand {
+	#[command(
+		about = "Install the service, started with Windows and again after a failure, and start it"
+	)]
+	Install(service::ServiceArgs),
+	#[command(about = "Stop and remove the service")]
+	Uninstall,
+	#[command(about = "Run as the service; the service control manager starts this")]
+	Run(service::ServiceArgs),
 }
 
 #[cfg(unix)]
@@ -130,11 +153,32 @@ impl Transport {
 }
 
 fn main() -> anyhow::Result<()> {
-	tracing_subscriber::fmt()
-		.with_writer(io::stderr)
-		.without_time()
-		.init();
 	let opts = Opts::parse();
+	#[cfg(windows)]
+	let log = match &opts {
+		Opts::Service {
+			command: ServiceCommand::Run(args),
+		} => args.log.clone(),
+		_ => None,
+	};
+	#[cfg(not(windows))]
+	let log: Option<PathBuf> = None;
+	match log {
+		Some(log) => {
+			let file = std::fs::OpenOptions::new()
+				.create(true)
+				.append(true)
+				.open(&log)?;
+			tracing_subscriber::fmt()
+				.with_writer(std::sync::Mutex::new(file))
+				.with_ansi(false)
+				.init();
+		}
+		None => tracing_subscriber::fmt()
+			.with_writer(io::stderr)
+			.without_time()
+			.init(),
+	}
 	#[cfg(unix)]
 	unix::raise_nofile_limit();
 
@@ -148,6 +192,12 @@ fn main() -> anyhow::Result<()> {
 		} => runtime.block_on(askpass::ask(&prompt, description)),
 		#[cfg(unix)]
 		Opts::LocalAgent => runtime.block_on(unix::main_real()),
+		#[cfg(windows)]
+		Opts::Service { command } => match command {
+			ServiceCommand::Install(args) => windows::install_service(&args),
+			ServiceCommand::Uninstall => windows::uninstall_service(),
+			ServiceCommand::Run(args) => windows::run_service(args),
+		},
 		#[cfg(unix)]
 		Opts::Editor { path } => runtime.block_on(editor::edit(path)),
 		#[cfg(unix)]

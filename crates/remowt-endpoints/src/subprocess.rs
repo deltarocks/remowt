@@ -387,13 +387,10 @@ impl LinkScope {
 		_pid: u32,
 		child: &tokio::process::Child,
 	) -> std::io::Result<()> {
-		let handle = child
-			.raw_handle()
-			.ok_or_else(|| std::io::Error::other("the child has no handle"))?;
 		if self.job.is_none() {
 			self.job = Some(job::Job::new()?);
 		}
-		self.job.as_ref().expect("made").assign(handle)
+		self.job.as_ref().expect("made").assign(child)
 	}
 
 	fn forget(&mut self, _id: ProcId) {}
@@ -445,9 +442,8 @@ fn exit_status(status: std::process::ExitStatus) -> ExitStatus {
 }
 
 #[cfg(windows)]
-mod job {
+pub mod job {
 	use std::io;
-	use std::os::windows::io::RawHandle;
 
 	use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 	use windows_sys::Win32::System::JobObjects::{
@@ -483,7 +479,10 @@ mod job {
 			Ok(job)
 		}
 
-		pub fn assign(&self, process: RawHandle) -> io::Result<()> {
+		pub fn assign(&self, child: &tokio::process::Child) -> io::Result<()> {
+			let process = child
+				.raw_handle()
+				.ok_or_else(|| io::Error::other("the child has no handle"))?;
 			if unsafe { AssignProcessToJobObject(self.0, process) } == 0 {
 				return Err(io::Error::last_os_error());
 			}

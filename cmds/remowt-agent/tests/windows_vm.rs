@@ -109,6 +109,28 @@ async fn status(client: &SubprocessClient<BifConfig>, id: u64) -> ExitStatus {
 		.expect("waited")
 }
 
+async fn output_of(rpc: &Rpc<BifConfig>, agent: &Address, line: &str) -> String {
+	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(agent.clone()));
+	let (pipe, accept) = timeout(STEP, rpc.remote(agent.clone()).pipe("stdout"))
+		.await
+		.expect("in time")
+		.expect("pipe");
+	let mut spec = cmd(line);
+	spec.stdout = StdioSpec::Tunnel(pipe);
+	let id = spawned(&sub, spec, Lifetime::Detached).await;
+	let mut stream = timeout(STEP, accept.accept())
+		.await
+		.expect("in time")
+		.expect("accepted");
+	let mut out = String::new();
+	timeout(STEP, stream.read_to_string(&mut out))
+		.await
+		.expect("in time")
+		.expect("read");
+	assert_eq!(status(&sub, id).await, ExitStatus::Code(0));
+	out.trim_end().to_owned()
+}
+
 async fn exercise(rpc: &Rpc<BifConfig>, agent: &Address) {
 	let fs: FsClient<BifConfig> = FsClient::new(rpc.remote(agent.clone()));
 	let hosts = timeout(
@@ -121,26 +143,9 @@ async fn exercise(rpc: &Rpc<BifConfig>, agent: &Address) {
 	.expect("read");
 	assert!(!hosts.is_empty());
 
-	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(agent.clone()));
-	let (pipe, accept) = timeout(STEP, rpc.remote(agent.clone()).pipe("stdout"))
-		.await
-		.expect("in time")
-		.expect("pipe");
-	let mut echo = cmd("echo win-42");
-	echo.stdout = StdioSpec::Tunnel(pipe);
-	let id = spawned(&sub, echo, Lifetime::Detached).await;
-	let mut stream = timeout(STEP, accept.accept())
-		.await
-		.expect("in time")
-		.expect("accepted");
-	let mut out = String::new();
-	timeout(STEP, stream.read_to_string(&mut out))
-		.await
-		.expect("in time")
-		.expect("read");
-	assert_eq!(out.trim_end(), "win-42");
-	assert_eq!(status(&sub, id).await, ExitStatus::Code(0));
+	assert_eq!(output_of(rpc, agent, "echo win-42").await, "win-42");
 
+	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(agent.clone()));
 	let id = spawned(&sub, cmd("exit 7"), Lifetime::Detached).await;
 	assert_eq!(status(&sub, id).await, ExitStatus::Code(7));
 
@@ -168,7 +173,7 @@ async fn copy_relay(vm: &Vm) -> String {
 
 static VM_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-const CLEAN_UP: &str = "Get-CimInstance Win32_Process | Where-Object { ($_.ExecutablePath -eq 'C:\\sbx\\remowt-agent.exe') -or ($_.Name -eq 'PING.EXE' -and $_.CommandLine -match '-n 60[0-4] ') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+const CLEAN_UP: &str = "if (Get-Service remowt-agent -ErrorAction SilentlyContinue) { sc.exe delete remowt-agent | Out-Null; Stop-Service remowt-agent -Force -ErrorAction SilentlyContinue }; Get-CimInstance Win32_Process | Where-Object { ($_.ExecutablePath -eq 'C:\\sbx\\remowt-agent.exe') -or ($_.Name -eq 'PING.EXE' -and $_.CommandLine -match '-n 60[0-9] ') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
 
 async fn prepare(vm: &Vm) {
 	vm.run(&encoded(CLEAN_UP)).await;
@@ -275,6 +280,31 @@ async fn the_windows_agent_serves_stdio_and_a_named_pipe() {
 	assert_eq!(linked, 0, "link children outlived the link");
 
 	start_in_background(&vm, &format!("--pipe {PIPE}"), "pipe").await;
+	let mut answer = String::new();
+	let acl = timeout(STEP, async {
+		loop {
+			answer = vm
+				.run(&encoded(&format!(
+					"try {{ (Get-Acl -Path '\\\\.\\pipe\\{PIPE}').Sddl }} catch {{ $_.Exception.Message }}"
+				)))
+				.await;
+			if answer.contains("D:") {
+				return answer.trim().to_owned();
+			}
+			sleep(Duration::from_millis(500)).await;
+		}
+	})
+	.await
+	.unwrap_or_else(|_| panic!("no ACL of the pipe; Get-Acl answered: {answer}"));
+	eprintln!("the pipe's security descriptor: {acl}");
+	assert!(
+		acl.contains("D:P") && acl.contains(";;;SY)") && acl.contains(";;;BA)"),
+		"{acl}"
+	);
+	assert!(
+		!acl.contains(";;;WD)") && !acl.contains(";;;AN)") && !acl.contains(";;;BU)"),
+		"{acl}"
+	);
 	let relay = copy_relay(&vm).await;
 	let mut first_agent = None;
 	for round in 0..2 {
@@ -371,5 +401,214 @@ async fn the_windows_agent_serves_a_virtio_serial_port() {
 	exercise(&rpc, &agent).await;
 
 	drop(link);
+	vm.run(&encoded(CLEAN_UP)).await;
+}
+
+#[cfg(unix)]
+async fn agent_exe(vm: &Vm, args: &str) -> String {
+	vm.run(&encoded(&format!(
+		"& '{AGENT}' {args} 2>&1 | Out-String; \"exit $LASTEXITCODE\""
+	)))
+	.await
+}
+
+#[cfg(unix)]
+fn powershell(script: &str) -> SpawnSpec {
+	let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+	let mut spec = cmd("");
+	spec.program = "powershell".to_owned();
+	spec.args = vec![
+		"-NoProfile".to_owned(),
+		"-EncodedCommand".to_owned(),
+		base64::engine::general_purpose::STANDARD.encode(utf16),
+	];
+	spec
+}
+
+#[cfg(unix)]
+async fn service_processes(vm: &Vm) -> Vec<u32> {
+	vm.run(&encoded(
+		"Get-Process remowt-agent -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }",
+	))
+	.await
+	.lines()
+	.filter_map(|l| l.trim().parse().ok())
+	.collect()
+}
+
+#[cfg(unix)]
+async fn next_agent(vm: &Vm, link: &mut HostLink, other_than: &Address) -> Address {
+	let next = timeout(
+		STEP,
+		link.agent
+			.wait_for(|a| a.as_ref().is_some_and(|a| a != other_than)),
+	)
+	.await;
+	match next {
+		Ok(Ok(agent)) => agent.clone().expect("an agent"),
+		_ => panic!(
+			"no new session; the service logged:\n{}",
+			guest_log(vm, "service").await
+		),
+	}
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_windows_agent_runs_as_a_service_on_a_virtio_serial_port() {
+	let (Some(vm), Some(socket)) = (Vm::from_env(), std::env::var_os("SBX_WIN_VM_SERIAL")) else {
+		eprintln!("skipped: SBX_WIN_VM, SBX_WIN_VM_DIR and SBX_WIN_VM_SERIAL are not set");
+		return;
+	};
+	let _vm = VM_LOCK.lock().await;
+	prepare(&vm).await;
+	let installed = agent_exe(
+		&vm,
+		"service install --serial org.remowt.agent --log C:\\Windows\\Temp\\remowt-service.log",
+	)
+	.await;
+	assert!(installed.contains("exit 0"), "{installed}");
+	let config = vm.run("sc.exe qc remowt-agent").await;
+	eprintln!("{config}");
+	assert!(
+		config.contains("AUTO_START") && config.contains("LocalSystem"),
+		"{config}"
+	);
+	assert!(
+		config.contains("service run --serial=org.remowt.agent"),
+		"{config}"
+	);
+
+	let rpc = Rpc::<BifConfig>::new(Address::User);
+	serve_keepalive(&rpc);
+	let stream = tokio::net::UnixStream::connect(&socket)
+		.await
+		.expect("the serial socket of the run");
+	let (reader, writer) = stream.into_split();
+	let mut link = connect_host(rpc.clone(), reader, writer);
+	let agent = session(&vm, &mut link, "service").await;
+	assert!(
+		matches!(agent, Address::AgentPrivileged(_)),
+		"the service answered as {agent:?}"
+	);
+	assert_eq!(
+		output_of(&rpc, &agent, "whoami").await,
+		"nt authority\\system"
+	);
+	exercise(&rpc, &agent).await;
+	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(agent.clone()));
+	families(&vm, &sub, 605, 606).await;
+
+	vm.run(&encoded("Stop-Service remowt-agent")).await;
+	sleep(Duration::from_secs(2)).await;
+	assert!(
+		service_processes(&vm).await.is_empty(),
+		"the agent outlived its stopped service"
+	);
+	assert_eq!(
+		pings(&vm, 605).await,
+		0,
+		"link children outlived the stopped service"
+	);
+	assert_eq!(
+		pings(&vm, 606).await,
+		2,
+		"detached children died with the service"
+	);
+
+	vm.run(&encoded("Start-Service remowt-agent")).await;
+	let restarted = next_agent(&vm, &mut link, &agent).await;
+	exercise(&rpc, &restarted).await;
+
+	let killed = service_processes(&vm).await;
+	assert_eq!(killed.len(), 1, "{killed:?}");
+	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(restarted.clone()));
+	spawned(
+		&sub,
+		cmd(&format!("taskkill /F /PID {}", killed[0])),
+		Lifetime::Detached,
+	)
+	.await;
+	let recovered = next_agent(&vm, &mut link, &restarted).await;
+	exercise(&rpc, &recovered).await;
+
+	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(recovered.clone()));
+	let id = spawned(
+		&sub,
+		powershell(
+			"Get-CimInstance Win32_Process -Filter \"Name='PING.EXE'\" | Where-Object { $_.CommandLine -match '-n 60[0-9] ' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }",
+		),
+		Lifetime::Detached,
+	)
+	.await;
+	assert_eq!(status(&sub, id).await, ExitStatus::Code(0));
+	assert_eq!(
+		pings(&vm, 606).await,
+		0,
+		"the service's detached children are left"
+	);
+	drop(link);
+
+	if std::env::var_os("REMOWT_SERVICE_KEEP").is_some() {
+		eprintln!("the service stays installed for a boot cycle");
+		return;
+	}
+	uninstall(&vm).await;
+	vm.run(&encoded(CLEAN_UP)).await;
+}
+
+#[cfg(unix)]
+async fn uninstall(vm: &Vm) {
+	let removed = agent_exe(vm, "service uninstall").await;
+	assert!(removed.contains("exit 0"), "{removed}");
+	let query = vm.run("sc.exe query remowt-agent").await;
+	assert!(
+		query.contains("1060"),
+		"the service is still there: {query}"
+	);
+	assert!(service_processes(vm).await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_installed_service_started_with_windows() {
+	let (Some(vm), Some(socket), Some(_)) = (
+		Vm::from_env(),
+		std::env::var_os("SBX_WIN_VM_SERIAL"),
+		std::env::var_os("REMOWT_SERVICE_AFTER_BOOT"),
+	) else {
+		eprintln!(
+			"skipped: SBX_WIN_VM, SBX_WIN_VM_DIR, SBX_WIN_VM_SERIAL and REMOWT_SERVICE_AFTER_BOOT are not set"
+		);
+		return;
+	};
+	let _vm = VM_LOCK.lock().await;
+	let state = vm
+		.run(&encoded(
+			"$s = Get-Service remowt-agent; \"$($s.Status) $($s.StartType)\"",
+		))
+		.await;
+	eprintln!("after the boot the service is {}", state.trim());
+	assert_eq!(state.trim(), "Running Automatic");
+
+	let rpc = Rpc::<BifConfig>::new(Address::User);
+	serve_keepalive(&rpc);
+	let stream = tokio::net::UnixStream::connect(&socket)
+		.await
+		.expect("the serial socket of the run");
+	let (reader, writer) = stream.into_split();
+	let mut link = connect_host(rpc.clone(), reader, writer);
+	let agent = session(&vm, &mut link, "service").await;
+	assert!(
+		matches!(agent, Address::AgentPrivileged(_)),
+		"the service answered as {agent:?}"
+	);
+	assert_eq!(
+		output_of(&rpc, &agent, "whoami").await,
+		"nt authority\\system"
+	);
+	drop(link);
+
+	uninstall(&vm).await;
 	vm.run(&encoded(CLEAN_UP)).await;
 }
