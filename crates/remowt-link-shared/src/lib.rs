@@ -12,6 +12,7 @@ pub mod gateway;
 pub mod iroh_tunnel;
 pub mod pipe;
 pub mod port;
+pub mod session;
 pub mod session_cookie;
 pub mod stream_ledger;
 

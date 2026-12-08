@@ -45,6 +45,8 @@ use self::helper::{Helper, SocketHelper, SuidHelper};
 
 pub mod askpass;
 pub mod editor;
+#[cfg(target_os = "linux")]
+mod guest;
 pub mod helper;
 
 struct CancelTaskOnDrop {
@@ -234,8 +236,8 @@ enum Opts {
 		addr: String,
 	},
 	RealAgent {
-		#[arg(long)]
-		id: ConnId,
+		#[arg(long, required_unless_present_any = ["serial", "vsock"])]
+		id: Option<ConnId>,
 		#[arg(long)]
 		path: Option<PathBuf>,
 		/// Listen for the client on a unix socket instead of serving stdio,
@@ -244,6 +246,18 @@ enum Opts {
 		listen: Option<PathBuf>,
 		#[arg(long)]
 		cookie_hash: Option<String>,
+		#[arg(
+			long,
+			conflicts_with_all = ["path", "listen"],
+			help = "Serve the link on a virtio-serial port, by name or device path, across host reconnects"
+		)]
+		serial: Option<String>,
+		#[arg(
+			long,
+			conflicts_with_all = ["path", "listen", "serial"],
+			help = "Serve the link to the VM host on a vsock port, across host reconnects"
+		)]
+		vsock: Option<u32>,
 		/// Expect own address to be AgentPrivileged, skip installing polkit agent
 		#[arg(long)]
 		privileged: bool,
@@ -297,13 +311,19 @@ fn main() -> anyhow::Result<()> {
 			path,
 			listen,
 			cookie_hash,
+			serial,
+			vsock,
 			privileged,
 			local,
 		} => runtime.block_on(main_real_agent(
-			id,
-			path,
-			listen,
-			cookie_hash,
+			id.unwrap_or_else(ConnId::generate),
+			Link {
+				path,
+				listen,
+				cookie_hash,
+				serial,
+				vsock,
+			},
 			privileged,
 			local,
 		)),
@@ -325,14 +345,27 @@ async fn main_real() -> anyhow::Result<()> {
 	let _keep_alive = (system_conn, rpc);
 	pending().await
 }
-async fn main_real_agent(
-	id: ConnId,
+struct Link {
 	path: Option<PathBuf>,
 	listen: Option<PathBuf>,
 	cookie_hash: Option<String>,
+	serial: Option<String>,
+	vsock: Option<u32>,
+}
+
+async fn main_real_agent(
+	id: ConnId,
+	link: Link,
 	privileged: bool,
 	local: bool,
 ) -> anyhow::Result<()> {
+	let Link {
+		path,
+		listen,
+		cookie_hash,
+		serial,
+		vsock,
+	} = link;
 	let cookie_hash = cookie_hash
 		.as_deref()
 		.map(session_cookie::parse_hash)
@@ -404,8 +437,9 @@ async fn main_real_agent(
 		std::env::set_var(gateway::SOCKET_ENV, &gateway_socket);
 	}
 
+	let guest = serial.is_some() || vsock.is_some();
 	let mut stdio_closed = None;
-	if listen.is_none() {
+	if listen.is_none() && !guest {
 		let port = match path {
 			Some(path) => from_socket(UnixStream::connect(path).await?),
 			None => {
@@ -441,12 +475,14 @@ async fn main_real_agent(
 	};
 
 	let _keep_alive = (helpers, polkit_conn);
-	match listen {
-		Some(listen) => {
+	match (listen, serial, vsock) {
+		(Some(listen), _, _) => {
 			let cookie_hash = cookie_hash.context("--listen needs --cookie-hash")?;
 			serve_client_socket(rpc, listen, cookie_hash).await
 		}
-		None => {
+		(None, Some(serial), _) => guest::serve_serial(&rpc, &serial).await,
+		(None, None, Some(port)) => guest::serve_vsock(&rpc, port).await,
+		(None, None, None) => {
 			match stdio_closed {
 				Some(closed) => {
 					let _ = closed.await;
