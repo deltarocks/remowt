@@ -43,7 +43,8 @@ impl Host {
 
 		let conn = self.me.conn().ok_or(Error::Gone)?;
 		let addr = Address::Plugin(conn, id);
-		rpc.add_direct(addr.clone(), child_port(stdout, stdin), Rtt(0));
+		rpc.add_direct(addr.clone(), child_port(stdout, stdin), Rtt(0))
+			.map_err(|e| Error::Spawn(e.to_string()))?;
 
 		select! {
 			e = rpc.wait_for_connection_to(addr) => {

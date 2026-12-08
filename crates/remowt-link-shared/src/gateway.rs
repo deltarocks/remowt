@@ -69,11 +69,13 @@ pub async fn serve(rpc: Rpc<BifConfig>, path: &Path) -> anyhow::Result<()> {
 			}
 			debug!("gateway client {id:032x}");
 			let (rx, tx) = stream.into_split();
-			rpc.add_direct(
+			if let Err(e) = rpc.add_direct(
 				Address::Ephemeral(conn, Uuid::from_u128(id)),
 				child_port(rx, tx),
 				Rtt(0),
-			);
+			) {
+				warn!("gateway client {id:032x}: {e}");
+			}
 		}
 	});
 	Ok(())
@@ -103,7 +105,7 @@ pub async fn connect(path: &Path) -> anyhow::Result<Rpc<BifConfig>> {
 
 	let (rx, tx) = stream.into_split();
 	let rpc = Rpc::<BifConfig>::new(Address::Ephemeral(peer.conn(), Uuid::from_u128(id)));
-	rpc.add_direct(peer, child_port(rx, tx), Rtt(0));
+	rpc.add_direct(peer, child_port(rx, tx), Rtt(0))?;
 	rpc.wait_for_connection_to(Address::User)
 		.await
 		.map_err(|_| anyhow!("no route to the User through the agent"))?;

@@ -157,8 +157,11 @@ mod tests {
 		let (u, a) = tokio::io::duplex(1 << 20);
 		let (ur, uw) = tokio::io::split(u);
 		let (ar, aw) = tokio::io::split(a);
-		user.add_direct(crate::TEST_AGENT, child_port(ur, uw), Rtt(0));
-		agent.add_direct(Address::User, child_port(ar, aw), Rtt(0));
+		user.add_direct(crate::TEST_AGENT, child_port(ur, uw), Rtt(0))
+			.expect("fresh link");
+		agent
+			.add_direct(Address::User, child_port(ar, aw), Rtt(0))
+			.expect("fresh link");
 		(user, agent)
 	}
 
@@ -222,8 +225,11 @@ mod tests {
 			let (u, g) = tokio::io::duplex(1 << 20);
 			let (ur, uw) = tokio::io::split(u);
 			let (gr, gw) = tokio::io::split(g);
-			user.add_direct(agent.me(), child_port(ur, uw), Rtt(0));
-			agent.add_direct(Address::User, child_port(gr, gw), Rtt(0));
+			user.add_direct(agent.me(), child_port(ur, uw), Rtt(0))
+				.expect("fresh link");
+			agent
+				.add_direct(Address::User, child_port(gr, gw), Rtt(0))
+				.expect("fresh link");
 		}
 		service::Server::register_endpoints(Echo, &a);
 		service::Server::register_endpoints(Echo, &b);
@@ -294,8 +300,11 @@ mod tests {
 			let (u, g) = tokio::io::duplex(1 << 20);
 			let (ur, uw) = tokio::io::split(u);
 			let (gr, gw) = tokio::io::split(g);
-			user.add_direct(agent.me(), child_port(ur, uw), Rtt(0));
-			agent.add_direct(Address::User, child_port(gr, gw), Rtt(0));
+			user.add_direct(agent.me(), child_port(ur, uw), Rtt(0))
+				.expect("fresh link");
+			agent
+				.add_direct(Address::User, child_port(gr, gw), Rtt(0))
+				.expect("fresh link");
 		}
 		let (stash, mut stashed) = tokio::sync::mpsc::unbounded_channel();
 		service::Server::register_endpoints(Stash(stash), &a);
@@ -351,8 +360,11 @@ mod tests {
 			let (u, g) = tokio::io::duplex(1 << 20);
 			let (ur, uw) = tokio::io::split(u);
 			let (gr, gw) = tokio::io::split(g);
-			user.add_direct(agent.me(), child_port(ur, uw), Rtt(0));
-			agent.add_direct(Address::User, child_port(gr, gw), Rtt(0));
+			user.add_direct(agent.me(), child_port(ur, uw), Rtt(0))
+				.expect("fresh link");
+			agent
+				.add_direct(Address::User, child_port(gr, gw), Rtt(0))
+				.expect("fresh link");
 		}
 		let a_dialer = peer_dialer(&a, second.clone());
 		let b_dialer = peer_dialer(&b, first.clone());

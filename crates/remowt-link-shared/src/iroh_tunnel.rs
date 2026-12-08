@@ -754,8 +754,10 @@ pub(crate) mod tests {
 			let (x, y) = tokio::io::duplex(1 << 16);
 			let (xr, xw) = tokio::io::split(x);
 			let (yr, yw) = tokio::io::split(y);
-			a.add_direct(b.me(), crate::port::child_port(xr, xw), bifrostlink::Rtt(0));
-			b.add_direct(a.me(), crate::port::child_port(yr, yw), bifrostlink::Rtt(0));
+			a.add_direct(b.me(), crate::port::child_port(xr, xw), bifrostlink::Rtt(0))
+				.expect("fresh link");
+			b.add_direct(a.me(), crate::port::child_port(yr, yw), bifrostlink::Rtt(0))
+				.expect("fresh link");
 		};
 		link(&user, &agent);
 		link(&plugin, &agent);

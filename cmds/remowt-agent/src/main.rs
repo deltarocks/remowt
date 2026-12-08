@@ -414,7 +414,7 @@ async fn main_real_agent(
 				port
 			}
 		};
-		rpc.add_direct(Address::User, port, bifrostlink::Rtt(0));
+		rpc.add_direct(Address::User, port, bifrostlink::Rtt(0))?;
 	}
 
 	gateway::serve(rpc.clone(), &gateway_socket).await?;
@@ -540,8 +540,7 @@ async fn client_accept_loop(
 		}
 		let (reader, writer) = stream.into_split();
 		let (port, closed) = watched_port(reader, writer);
-		rpc.remove_direct(Address::User);
-		rpc.add_direct(Address::User, port, bifrostlink::Rtt(0));
+		rpc.replace_direct(Address::User, port, bifrostlink::Rtt(0));
 		current = Some(closed);
 	}
 }

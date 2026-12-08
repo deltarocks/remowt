@@ -40,7 +40,7 @@ where
 			.ok_or_else(|| anyhow::anyhow!("host address {host:?} is not an agent"))?;
 		let rpc = Rpc::<BifConfig>::new(Address::Plugin(conn, index));
 		let (port, closed) = watched_port(tokio::io::stdin(), tokio::io::stdout());
-		rpc.add_direct(host, port, Rtt(0));
+		rpc.add_direct(host, port, Rtt(0))?;
 		register(&rpc);
 		let _ = closed.await;
 		Ok(())

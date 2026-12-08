@@ -625,7 +625,7 @@ impl Remowt {
 			let stream = connect_agent_socket(&sess, &sock, &cookie).await?;
 			let (reader, writer) = tokio::io::split(stream);
 			let (port, closed) = watched_port(reader, writer);
-			rpc.add_direct(Address::Agent(id), port, Rtt(0));
+			rpc.add_direct(Address::Agent(id), port, Rtt(0))?;
 			agent_closed = Some(closed);
 			reconnect = Some(ReconnectCtx {
 				target,
@@ -648,7 +648,7 @@ impl Remowt {
 				Address::Agent(id),
 				child_port(child.stdout, child.stdin),
 				Rtt(0),
-			);
+			)?;
 		}
 
 		let iroh = IrohState::new(net, Address::Agent(id));
@@ -705,7 +705,7 @@ impl Remowt {
 		let stdout = child.stdout.take().expect("stdout piped");
 
 		let rpc = net.rpc();
-		rpc.add_direct(Address::Agent(id), child_port(stdout, stdin), Rtt(0));
+		rpc.add_direct(Address::Agent(id), child_port(stdout, stdin), Rtt(0))?;
 
 		let (runtime_dir, runtime_tmp) = local_runtime_dir()?;
 
@@ -877,8 +877,9 @@ impl Remowt {
 	fn attach_privileged(&self, stream: RemowtStream) -> oneshot::Receiver<()> {
 		let (reader, writer) = tokio::io::split(stream);
 		let (port, closed) = watched_port(reader, writer);
-		self.0.rpc.remove_direct(self.privileged_agent());
-		self.0.rpc.add_direct(self.privileged_agent(), port, Rtt(0));
+		self.0
+			.rpc
+			.replace_direct(self.privileged_agent(), port, Rtt(0));
 		closed
 	}
 
@@ -1122,8 +1123,7 @@ impl Remowt {
 			self.0.iroh.reset();
 		}
 		sess.set(new_sess);
-		self.0.rpc.remove_direct(self.agent());
-		self.0.rpc.add_direct(self.agent(), port, Rtt(0));
+		self.0.rpc.replace_direct(self.agent(), port, Rtt(0));
 		info!(respawned, "agent link reconnected");
 		self.0.epoch.send_modify(|epoch| *epoch += 1);
 
