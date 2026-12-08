@@ -100,6 +100,8 @@ enum ForwardProto {
 	Udp,
 }
 
+pub(crate) type LinkEnded = Arc<dyn Fn() + Send + Sync>;
+
 enum Transport {
 	Stdio,
 	#[cfg_attr(not(unix), allow(dead_code))]
@@ -209,7 +211,9 @@ async fn main_real_agent(
 		Systemd.register_endpoints(&rpc);
 		Pty::new().register_endpoints(&rpc);
 	}
-	Subprocess::new().register_endpoints(&rpc);
+	let subprocess = Subprocess::new();
+	subprocess.clone().register_endpoints(&rpc);
+	let link_ended: LinkEnded = Arc::new(move || subprocess.end_link());
 	#[cfg(unix)]
 	NixDaemon::new().register_endpoints(&rpc);
 	IrohTunnel::new(dialer, hub, carriers, &rpc).register_endpoints(&rpc);
@@ -230,8 +234,13 @@ async fn main_real_agent(
 		#[cfg(unix)]
 		Transport::Path(path) => {
 			let (reader, writer) = tokio::net::UnixStream::connect(path).await?.into_split();
-			let port = remowt_link_shared::port::child_port(reader, writer);
+			let (port, closed) = watched_port(reader, writer);
 			rpc.add_direct(Address::User, port, bifrostlink::Rtt(0))?;
+			let link_ended = link_ended.clone();
+			tokio::spawn(async move {
+				let _ = closed.await;
+				link_ended();
+			});
 		}
 		_ => {}
 	}
@@ -245,6 +254,7 @@ async fn main_real_agent(
 		Transport::Stdio => {
 			if let Some(closed) = stdio_closed {
 				let _ = closed.await;
+				link_ended();
 				debug!("client link closed, exiting");
 			}
 			Ok(())
@@ -252,15 +262,17 @@ async fn main_real_agent(
 		#[cfg(unix)]
 		Transport::Path(_) => std::future::pending().await,
 		#[cfg(unix)]
-		Transport::Listen(path, cookie_hash) => unix::serve_client_socket(rpc, path, cookie_hash).await,
+		Transport::Listen(path, cookie_hash) => {
+			unix::serve_client_socket(rpc, path, cookie_hash, link_ended).await
+		}
 		#[cfg(target_os = "linux")]
-		Transport::Serial(name) => guest::serve_serial(&rpc, &name).await,
+		Transport::Serial(name) => guest::serve_serial(&rpc, &name, link_ended).await,
 		#[cfg(target_os = "linux")]
-		Transport::Vsock(port) => guest::serve_vsock(&rpc, port).await,
+		Transport::Vsock(port) => guest::serve_vsock(&rpc, port, link_ended).await,
 		#[cfg(windows)]
-		Transport::Serial(name) => windows::serve_serial(&rpc, &name).await,
+		Transport::Serial(name) => windows::serve_serial(&rpc, &name, link_ended).await,
 		#[cfg(windows)]
-		Transport::Pipe(name) => windows::serve_pipe(&rpc, &name).await,
+		Transport::Pipe(name) => windows::serve_pipe(&rpc, &name, link_ended).await,
 		other => bail!("{} is not supported on this system", other.flag()),
 	}
 }

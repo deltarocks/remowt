@@ -11,7 +11,7 @@ use nix::unistd::Pid;
 use remowt_link_shared::generated::remowt::subprocess::service;
 pub use remowt_link_shared::generated::remowt::subprocess::service::Client as SubprocessClient;
 pub use remowt_link_shared::generated::remowt::subprocess::{
-	EnvVar, Error, ProcId, SpawnSpec, StderrSpec, StdioSpec,
+	EnvVar, Error, ExitStatus, Lifetime, ProcId, SpawnSpec, StderrSpec, StdioSpec,
 };
 use remowt_link_shared::pipe::PipeStream;
 use remowt_link_shared::{Address, BifConfig};
@@ -24,7 +24,7 @@ const EXITED_RETENTION: Duration = Duration::from_secs(60 * 60);
 
 struct ChildState {
 	pid: u32,
-	exit_rx: watch::Receiver<Option<Option<i32>>>,
+	exit_rx: watch::Receiver<Option<ExitStatus>>,
 	terminate: mpsc::UnboundedSender<()>,
 }
 
@@ -32,6 +32,7 @@ struct ChildState {
 pub struct Subprocess {
 	children: Arc<Mutex<HashMap<ProcId, ChildState>>>,
 	next_id: Arc<AtomicU64>,
+	links: Arc<Mutex<LinkScope>>,
 }
 
 impl Subprocess {
@@ -41,7 +42,7 @@ impl Subprocess {
 }
 
 impl Subprocess {
-	async fn spawn(&self, spec: SpawnSpec) -> Result<ProcId, Error> {
+	async fn spawn(&self, spec: SpawnSpec, lifetime: Lifetime) -> Result<ProcId, Error> {
 		let SpawnSpec {
 			program,
 			args,
@@ -82,11 +83,28 @@ impl Subprocess {
 			StderrSpec::Null => Stdio::null(),
 		});
 		cmd.kill_on_drop(false);
+		let linked = lifetime == Lifetime::Link;
+		#[cfg(unix)]
+		if linked {
+			die_with_agent(&mut cmd);
+		}
 
 		let mut child = cmd.spawn().map_err(|e| Error::Spawn(e.to_string()))?;
 		let pid = child
 			.id()
 			.ok_or_else(|| Error::Spawn("child exited before pid available".to_owned()))?;
+		let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+		if linked {
+			let adopted = self
+				.links
+				.lock()
+				.expect("not poisoned")
+				.adopt(id, pid, &child);
+			if let Err(e) = adopted {
+				let _ = child.start_kill();
+				return Err(Error::Spawn(format!("tying the child to the link: {e}")));
+			}
+		}
 
 		if let StdioSpec::Tunnel(pipe) = stdin {
 			let sock = pipe
@@ -138,7 +156,6 @@ impl Subprocess {
 
 		let (exit_tx, exit_rx) = watch::channel(None);
 		let (terminate, mut terminate_rx) = mpsc::unbounded_channel::<()>();
-		let id = self.next_id.fetch_add(1, Ordering::Relaxed);
 		self.children.lock().expect("not poisoned").insert(
 			id,
 			ChildState {
@@ -150,6 +167,7 @@ impl Subprocess {
 
 		debug!(id, pid, program, "subprocess spawned");
 		let children = self.children.clone();
+		let links = self.links.clone();
 		tokio::spawn(async move {
 			let result = loop {
 				tokio::select! {
@@ -161,14 +179,15 @@ impl Subprocess {
 					}
 				}
 			};
-			let code = match result {
-				Ok(status) => status.code(),
+			let status = match result {
+				Ok(status) => exit_status(status),
 				Err(e) => {
 					warn!(id, "child.wait failed: {e}");
-					None
+					ExitStatus::Unknown
 				}
 			};
-			let _ = exit_tx.send(Some(code));
+			links.lock().expect("not poisoned").forget(id);
+			let _ = exit_tx.send(Some(status));
 			tokio::time::sleep(EXITED_RETENTION).await;
 			children.lock().expect("not poisoned").remove(&id);
 		});
@@ -177,6 +196,13 @@ impl Subprocess {
 	}
 
 	async fn wait(&self, id: ProcId) -> Result<Option<i32>, Error> {
+		Ok(match self.wait_status(id).await? {
+			ExitStatus::Code(code) => Some(code),
+			ExitStatus::Signal(_) | ExitStatus::Unknown => None,
+		})
+	}
+
+	async fn wait_status(&self, id: ProcId) -> Result<ExitStatus, Error> {
 		let mut rx = {
 			let map = self.children.lock().expect("not poisoned");
 			let entry = map.get(&id).ok_or(Error::NoSuchProcess)?;
@@ -185,8 +211,8 @@ impl Subprocess {
 		rx.wait_for(|v| v.is_some())
 			.await
 			.map_err(|_| Error::Io("exit channel closed".to_owned()))?;
-		let code = rx.borrow().flatten();
-		Ok(code)
+		let status = rx.borrow().clone().unwrap_or(ExitStatus::Unknown);
+		Ok(status)
 	}
 
 	async fn kill(&self, id: ProcId, signal: i32) -> Result<(), Error> {
@@ -200,6 +226,10 @@ impl Subprocess {
 		};
 		send_signal(pid, &terminate, signal)
 	}
+
+	pub fn end_link(&self) {
+		self.links.lock().expect("not poisoned").end();
+	}
 }
 
 impl service::Server<BifConfig> for Subprocess {
@@ -208,7 +238,7 @@ impl service::Server<BifConfig> for Subprocess {
 		_from: Address,
 		spec: SpawnSpec,
 	) -> Result<Result<ProcId, Error>, remowt_link_shared::Error> {
-		Ok(Subprocess::spawn(self, spec).await)
+		Ok(Subprocess::spawn(self, spec, Lifetime::Detached).await)
 	}
 	async fn wait(
 		&self,
@@ -224,6 +254,21 @@ impl service::Server<BifConfig> for Subprocess {
 		signal: i32,
 	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
 		Ok(Subprocess::kill(self, id, signal).await)
+	}
+	async fn spawn_with(
+		&self,
+		_from: Address,
+		spec: SpawnSpec,
+		lifetime: Lifetime,
+	) -> Result<Result<ProcId, Error>, remowt_link_shared::Error> {
+		Ok(Subprocess::spawn(self, spec, lifetime).await)
+	}
+	async fn wait_status(
+		&self,
+		_from: Address,
+		id: ProcId,
+	) -> Result<Result<ExitStatus, Error>, remowt_link_shared::Error> {
+		Ok(Subprocess::wait_status(self, id).await)
 	}
 }
 
@@ -296,4 +341,163 @@ fn send_signal(_pid: u32, terminate: &mpsc::UnboundedSender<()>, signal: i32) ->
 	terminate
 		.send(())
 		.map_err(|_| Error::Kill("the child is gone".to_owned()))
+}
+
+#[derive(Default)]
+struct LinkScope {
+	#[cfg(unix)]
+	groups: HashMap<ProcId, u32>,
+	#[cfg(windows)]
+	job: Option<job::Job>,
+}
+
+#[cfg(unix)]
+impl LinkScope {
+	fn adopt(
+		&mut self,
+		id: ProcId,
+		pid: u32,
+		_child: &tokio::process::Child,
+	) -> std::io::Result<()> {
+		self.groups.insert(id, pid);
+		Ok(())
+	}
+
+	fn forget(&mut self, id: ProcId) {
+		self.groups.remove(&id);
+	}
+
+	fn end(&mut self) {
+		for (id, group) in self.groups.drain() {
+			debug!(id, group, "the link ended, killing the process group");
+			if let Err(e) = signal::killpg(Pid::from_raw(group as i32), Signal::SIGKILL)
+				&& e != nix::errno::Errno::ESRCH
+			{
+				warn!(id, group, "killing the process group failed: {e}");
+			}
+		}
+	}
+}
+
+#[cfg(windows)]
+impl LinkScope {
+	fn adopt(
+		&mut self,
+		_id: ProcId,
+		_pid: u32,
+		child: &tokio::process::Child,
+	) -> std::io::Result<()> {
+		let handle = child
+			.raw_handle()
+			.ok_or_else(|| std::io::Error::other("the child has no handle"))?;
+		if self.job.is_none() {
+			self.job = Some(job::Job::new()?);
+		}
+		self.job.as_ref().expect("made").assign(handle)
+	}
+
+	fn forget(&mut self, _id: ProcId) {}
+
+	fn end(&mut self) {
+		if let Some(job) = self.job.take() {
+			debug!("the link ended, terminating its job");
+			job.terminate();
+		}
+	}
+}
+
+#[cfg(unix)]
+fn die_with_agent(cmd: &mut Command) {
+	let agent = std::process::id();
+	unsafe {
+		cmd.pre_exec(move || {
+			nix::unistd::setpgid(Pid::from_raw(0), Pid::from_raw(0))?;
+			#[cfg(target_os = "linux")]
+			{
+				nix::sys::prctl::set_pdeathsig(Signal::SIGKILL)?;
+				if nix::unistd::getppid().as_raw() as u32 != agent {
+					return Err(std::io::Error::other("the agent is gone"));
+				}
+			}
+			#[cfg(not(target_os = "linux"))]
+			let _ = agent;
+			Ok(())
+		});
+	}
+}
+
+#[cfg(unix)]
+fn exit_status(status: std::process::ExitStatus) -> ExitStatus {
+	use std::os::unix::process::ExitStatusExt as _;
+	match (status.code(), status.signal()) {
+		(Some(code), _) => ExitStatus::Code(code),
+		(None, Some(signal)) => ExitStatus::Signal(signal),
+		(None, None) => ExitStatus::Unknown,
+	}
+}
+
+#[cfg(not(unix))]
+fn exit_status(status: std::process::ExitStatus) -> ExitStatus {
+	match status.code() {
+		Some(code) => ExitStatus::Code(code),
+		None => ExitStatus::Unknown,
+	}
+}
+
+#[cfg(windows)]
+mod job {
+	use std::io;
+	use std::os::windows::io::RawHandle;
+
+	use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+	use windows_sys::Win32::System::JobObjects::{
+		AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+		JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+		SetInformationJobObject, TerminateJobObject,
+	};
+
+	pub struct Job(HANDLE);
+
+	unsafe impl Send for Job {}
+
+	impl Job {
+		pub fn new() -> io::Result<Self> {
+			let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+			if handle.is_null() {
+				return Err(io::Error::last_os_error());
+			}
+			let job = Self(handle);
+			let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+			info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+			let set = unsafe {
+				SetInformationJobObject(
+					job.0,
+					JobObjectExtendedLimitInformation,
+					(&raw const info).cast(),
+					size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+				)
+			};
+			if set == 0 {
+				return Err(io::Error::last_os_error());
+			}
+			Ok(job)
+		}
+
+		pub fn assign(&self, process: RawHandle) -> io::Result<()> {
+			if unsafe { AssignProcessToJobObject(self.0, process) } == 0 {
+				return Err(io::Error::last_os_error());
+			}
+			Ok(())
+		}
+
+		pub fn terminate(self) {
+			unsafe { TerminateJobObject(self.0, 1) };
+		}
+	}
+
+	impl Drop for Job {
+		fn drop(&mut self) {
+			unsafe { CloseHandle(self.0) };
+		}
+	}
 }

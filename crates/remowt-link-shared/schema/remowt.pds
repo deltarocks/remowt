@@ -293,6 +293,24 @@ namespace(remowt) {
 			export;
 		} => option => i32;
 
+		def(Lifetime) {
+			export;
+		} => union(Tag: u8) {
+			variant(detached, match: 0);
+
+			variant(link, match: 1);
+		};
+
+		def(ExitStatus) {
+			export;
+		} => union(Tag: u8) {
+			variant(code, match: 0) => i32;
+
+			variant(signal, match: 1) => i32;
+
+			variant(unknown, match: 2);
+		};
+
 		service(Service) {
 			request(spawn, id: 1) {
 				field(spec) => SpawnSpec;
@@ -306,6 +324,15 @@ namespace(remowt) {
 				field(id) => ProcId;
 				field(signal) => i32;
 			} => result(Ok: void, Err: Error);
+
+			request(spawn_with, id: 4) {
+				field(spec) => SpawnSpec;
+				field(lifetime) => Lifetime;
+			} => result(Ok: ProcId, Err: Error);
+
+			request(wait_status, id: 5) {
+				field(id) => ProcId;
+			} => result(Ok: ExitStatus, Err: Error);
 		};
 	};
 

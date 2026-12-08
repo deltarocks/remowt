@@ -2,6 +2,7 @@ use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::IntoRawHandle as _;
 use std::time::Duration;
 
+use crate::LinkEnded;
 use anyhow::{Context as _, Result};
 use bifrostlink::Rpc;
 use remowt_link_shared::BifConfig;
@@ -31,20 +32,20 @@ fn open_serial(path: &str) -> Result<NamedPipeClient> {
 	Ok(unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }?)
 }
 
-pub async fn serve_serial(rpc: &Rpc<BifConfig>, name: &str) -> Result<()> {
+pub async fn serve_serial(rpc: &Rpc<BifConfig>, name: &str, on_end: LinkEnded) -> Result<()> {
 	let path = serial_path(name);
 	debug!("serving the link on {path}");
 	loop {
 		let port = open_serial(&path)?;
 		let (reader, writer) = tokio::io::split(port);
-		if let Err(e) = serve_agent(rpc, reader, writer, Medium::Serial).await {
+		if let Err(e) = serve_agent(rpc, reader, writer, Medium::Serial, &*on_end).await {
 			warn!("serial session on {path} failed, opening it again: {e}");
 		}
 		tokio::time::sleep(REOPEN).await;
 	}
 }
 
-pub async fn serve_pipe(rpc: &Rpc<BifConfig>, name: &str) -> Result<()> {
+pub async fn serve_pipe(rpc: &Rpc<BifConfig>, name: &str, on_end: LinkEnded) -> Result<()> {
 	let path = format!(r"\\.\pipe\{name}");
 	let mut server = ServerOptions::new()
 		.first_pipe_instance(true)
@@ -63,11 +64,13 @@ pub async fn serve_pipe(rpc: &Rpc<BifConfig>, name: &str) -> Result<()> {
 		if let Some(previous) = current.take() {
 			debug!("host reconnected, replacing the previous session");
 			previous.abort();
+			on_end();
 		}
 		let rpc = rpc.clone();
+		let on_end = on_end.clone();
 		current = Some(tokio::spawn(async move {
 			let (reader, writer) = tokio::io::split(connected);
-			if let Err(e) = serve_agent(&rpc, reader, writer, Medium::Connection).await {
+			if let Err(e) = serve_agent(&rpc, reader, writer, Medium::Connection, &*on_end).await {
 				warn!("named pipe session failed: {e}");
 			}
 		}));

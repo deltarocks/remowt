@@ -7,7 +7,7 @@ use std::time::Duration;
 use bifrostlink::Rpc;
 use camino::Utf8PathBuf;
 use remowt_endpoints::fs::FsClient;
-use remowt_endpoints::subprocess::{SpawnSpec, StderrSpec, StdioSpec, SubprocessClient};
+use remowt_endpoints::subprocess::{Lifetime, SpawnSpec, StderrSpec, StdioSpec, SubprocessClient};
 use remowt_link_shared::session::{HostLink, connect_host};
 use remowt_link_shared::{Address, BifConfig};
 use tokio::io::AsyncReadExt as _;
@@ -180,6 +180,69 @@ async fn guest_ready(vm: &Vm) {
 	.expect("the guest boots");
 }
 
+async fn spawn_sleeper(
+	rpc: &Rpc<BifConfig>,
+	agent: &Address,
+	name: &str,
+	lifetime: Lifetime,
+) -> u32 {
+	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(agent.clone()));
+	timeout(
+		STEP,
+		sub.spawn_with(
+			SpawnSpec {
+				program: "sh".to_owned(),
+				args: vec![
+					"-c".to_owned(),
+					format!("echo $$ > /tmp/{name}; exec sleep 600"),
+				],
+				env: vec![],
+				env_clear: false,
+				cwd: None,
+				stdin: StdioSpec::Null,
+				stdout: StdioSpec::Null,
+				stderr: StderrSpec::Null,
+			},
+			lifetime,
+		),
+	)
+	.await
+	.expect("in time")
+	.expect("linked")
+	.expect("spawned");
+	timeout(STEP, async {
+		loop {
+			let fs: FsClient<BifConfig> = FsClient::new(rpc.remote(agent.clone()));
+			if let Ok(Ok(pid)) = fs
+				.read_file_tiny(Utf8PathBuf::from(format!("/tmp/{name}")))
+				.await && let Ok(pid) = String::from_utf8_lossy(&pid).trim().parse()
+			{
+				return pid;
+			}
+			sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("the child wrote its pid")
+}
+
+async fn process_alive(rpc: &Rpc<BifConfig>, agent: &Address, pid: u32) -> bool {
+	let fs: FsClient<BifConfig> = FsClient::new(rpc.remote(agent.clone()));
+	match timeout(
+		STEP,
+		fs.read_file_tiny(Utf8PathBuf::from(format!("/proc/{pid}/stat"))),
+	)
+	.await
+	.expect("in time")
+	.expect("linked")
+	{
+		Ok(stat) => String::from_utf8_lossy(&stat)
+			.rsplit_once(')')
+			.is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z')),
+		Err(_) => false,
+	}
+}
+
 async fn exercise(rpc: &Rpc<BifConfig>, agent: &Address) {
 	let cmdline = read(rpc, agent, "/proc/cmdline").await;
 	assert!(
@@ -245,12 +308,22 @@ async fn the_agent_serves_a_vm_host_over_virtio_serial_and_vsock() {
 	let mut serial = serial_link(&rpc, &vm).await;
 	let first = agent_of(&mut serial, &vm).await;
 	exercise(&rpc, &first).await;
+	let linked = spawn_sleeper(&rpc, &first, "linked", Lifetime::Link).await;
+	let detached = spawn_sleeper(&rpc, &first, "detached", Lifetime::Detached).await;
 
 	drop(serial);
 	sleep(Duration::from_secs(2)).await;
 	let mut serial = serial_link(&rpc, &vm).await;
 	assert_eq!(agent_of(&mut serial, &vm).await, first);
 	exercise(&rpc, &first).await;
+	assert!(
+		!process_alive(&rpc, &first, linked).await,
+		"a link child outlived its session"
+	);
+	assert!(
+		process_alive(&rpc, &first, detached).await,
+		"a detached child died with the session"
+	);
 	let ticks = cpu_ticks(&rpc, &first).await;
 	eprintln!("the serial agent used {ticks} cpu ticks");
 	assert!(

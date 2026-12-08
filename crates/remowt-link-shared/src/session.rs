@@ -293,6 +293,7 @@ pub async fn serve_agent<R, W>(
 	reader: R,
 	writer: W,
 	medium: Medium,
+	on_end: &(dyn Fn() + Sync),
 ) -> io::Result<()>
 where
 	R: AsyncRead + Unpin,
@@ -309,55 +310,62 @@ where
 	let end = |session: &mut Option<Session>| {
 		if session.take().is_some() {
 			rpc.remove_direct(Address::User);
+			on_end();
 			debug!("session ended");
 		}
 	};
-	loop {
-		let event = if let Some(current) = &mut session {
-			next_event(&mut reader, Some(&mut current.closed)).await?
-		} else {
-			match reader.scan(&HOST_HELLO, HOST_HELLO_LEN).await? {
-				Some(mut hello) => {
-					hello.advance(8);
-					Event::HostHello(hello.get_u64())
+	let result: io::Result<()> = async {
+		loop {
+			let event = if let Some(current) = &mut session {
+				next_event(&mut reader, Some(&mut current.closed)).await?
+			} else {
+				match reader.scan(&HOST_HELLO, HOST_HELLO_LEN).await? {
+					Some(mut hello) => {
+						hello.advance(8);
+						Event::HostHello(hello.get_u64())
+					}
+					None => Event::Eof,
 				}
-				None => Event::Eof,
-			}
-		};
-		match event {
-			Event::HostHello(nonce) => {
-				let epoch = writer.next_epoch();
-				writer.send(epoch, agent_hello(nonce, &me)?).await;
-				let (port, next) = session_port(epoch, writer.tx.clone());
-				attach(rpc, Address::User, port);
-				session = Some(next);
-				debug!("session {epoch} started");
-			}
-			Event::Frame(msg) => {
-				if let Some(current) = &session
-					&& current.incoming.send(msg).await.is_err()
-				{
+			};
+			match event {
+				Event::HostHello(nonce) => {
+					end(&mut session);
+					let epoch = writer.next_epoch();
+					writer.send(epoch, agent_hello(nonce, &me)?).await;
+					let (port, next) = session_port(epoch, writer.tx.clone());
+					attach(rpc, Address::User, port);
+					session = Some(next);
+					debug!("session {epoch} started");
+				}
+				Event::Frame(msg) => {
+					if let Some(current) = &session
+						&& current.incoming.send(msg).await.is_err()
+					{
+						end(&mut session);
+					}
+				}
+				Event::PortClosed => {
+					debug!("the link dropped the session, asking the host to start over");
+					end(&mut session);
+					writer.send(writer.next_epoch(), announce.clone()).await;
+				}
+				Event::AgentHello { .. } | Event::Garbage => {
+					warn!("unexpected bytes on the session, waiting for the host to start over");
 					end(&mut session);
 				}
-			}
-			Event::PortClosed => {
-				debug!("the link dropped the session, asking the host to start over");
-				end(&mut session);
-				writer.send(writer.next_epoch(), announce.clone()).await;
-			}
-			Event::AgentHello { .. } | Event::Garbage => {
-				warn!("unexpected bytes on the session, waiting for the host to start over");
-				end(&mut session);
-			}
-			Event::Eof => {
-				end(&mut session);
-				match medium {
-					Medium::Connection => return Ok(()),
-					Medium::Serial => tokio::time::sleep(SERIAL_POLL).await,
+				Event::Eof => {
+					end(&mut session);
+					match medium {
+						Medium::Connection => return Ok(()),
+						Medium::Serial => tokio::time::sleep(SERIAL_POLL).await,
+					}
 				}
 			}
 		}
 	}
+	.await;
+	end(&mut session);
+	result
 }
 
 pub struct HostLink {
@@ -537,7 +545,7 @@ mod tests {
 	) -> JoinHandle<io::Result<()>> {
 		tokio::spawn(async move {
 			let (r, w) = tokio::io::split(stream);
-			serve_agent(&rpc, r, w, medium).await
+			serve_agent(&rpc, r, w, medium, &|| {}).await
 		})
 	}
 
@@ -740,6 +748,34 @@ mod tests {
 			.expect("in time");
 		assert_ne!(first, second);
 		assert_eq!(*link.agent.borrow(), None);
+	}
+
+	#[tokio::test]
+	async fn a_session_that_ends_or_is_replaced_tells_the_agent() {
+		let (mut host_end, agent_end) = duplex(1 << 16);
+		let agent = Rpc::<BifConfig>::new(TEST_AGENT);
+		let ended = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let counter = ended.clone();
+		let task = tokio::spawn(async move {
+			let (r, w) = tokio::io::split(agent_end);
+			let on_end = move || {
+				counter.fetch_add(1, Ordering::SeqCst);
+			};
+			serve_agent(&agent, r, w, Medium::Connection, &on_end).await
+		});
+		host_end.write_all(&host_hello(1)).await.expect("write");
+		assert_eq!(read_agent_hello(&mut host_end).await, (1, TEST_AGENT));
+		assert_eq!(ended.load(Ordering::SeqCst), 0);
+		host_end.write_all(&host_hello(2)).await.expect("write");
+		assert_eq!(read_agent_hello(&mut host_end).await, (2, TEST_AGENT));
+		assert_eq!(ended.load(Ordering::SeqCst), 1);
+		drop(host_end);
+		timeout(WAIT, task)
+			.await
+			.expect("in time")
+			.expect("joined")
+			.expect("clean end");
+		assert_eq!(ended.load(Ordering::SeqCst), 2);
 	}
 
 	#[test]
