@@ -4,7 +4,10 @@ use std::os::windows::io::IntoRawHandle as _;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::service::{self, ServiceArgs, keep_layout};
+use crate::service::{self, ServiceArgs, keep_layout, keep_share};
+use crate::share::ShareState;
+use crate::share_layout::LayoutStore;
+use crate::share_watch::os_watcher;
 use crate::{LinkEnded, Transport};
 use anyhow::{Context as _, Result, bail};
 use bifrostlink::Rpc;
@@ -33,6 +36,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
 const REOPEN: Duration = Duration::from_millis(500);
 const PIPE_ACL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)";
 const STOP_WAIT: Duration = Duration::from_secs(30);
+const STOP_WAIT_HINT: Duration = Duration::from_secs(10);
 const SERVICE_NAME: &str = "remowt-agent";
 
 fn serial_path(name: &str) -> String {
@@ -256,13 +260,20 @@ fn serve_as_service() -> Result<()> {
 				_ => ServiceControlAccept::empty(),
 			},
 			exit_code,
-			checkpoint: 0,
-			wait_hint: Duration::default(),
+			checkpoint: u32::from(state == ServiceState::StopPending),
+			wait_hint: match state {
+				ServiceState::StopPending => STOP_WAIT_HINT,
+				_ => Duration::default(),
+			},
 			process_id: None,
 		})
 	};
 	report(ServiceState::Running, ServiceExitCode::Win32(0))?;
-	let result = serve_until_stopped(args, stop);
+	let result = serve_until_stopped(args, stop, || {
+		if let Err(e) = report(ServiceState::StopPending, ServiceExitCode::Win32(0)) {
+			warn!("reporting the stop as pending failed: {e}");
+		}
+	});
 	let exit_code = match &result {
 		Ok(()) => ServiceExitCode::Win32(0),
 		Err(_) => ServiceExitCode::ServiceSpecific(1),
@@ -271,26 +282,55 @@ fn serve_as_service() -> Result<()> {
 	result
 }
 
-fn serve_until_stopped(args: ServiceArgs, stop: Arc<Notify>) -> Result<()> {
+fn serve_until_stopped(args: ServiceArgs, stop: Arc<Notify>, stopping: impl Fn()) -> Result<()> {
 	let transport = match (args.serial.clone(), args.pipe.clone()) {
 		(Some(name), _) => Transport::Serial(name),
 		(None, Some(name)) => Transport::Pipe(name),
 		(None, None) => bail!("the service has neither --serial nor --pipe"),
 	};
 	let runtime = Builder::new_current_thread().enable_all().build()?;
-	let (_share_secret, share_secret) = tokio::sync::watch::channel(None);
+	let fixed = args.layout();
+	let share = match (&fixed, &args.guestfs) {
+		(Some(_), _) => args
+			.share_server
+			.is_some()
+			.then(|| ShareState::fixed(args.share_layout())),
+		(None, Some(_)) => Some(ShareState::configurable()),
+		(None, None) => None,
+	};
 	let result = runtime.block_on(async {
 		let layout = async {
-			match args.layout() {
-				Some(layout) => keep_layout(layout, share_secret, service::RESTART).await,
-				None => std::future::pending().await,
+			match (fixed, &args.guestfs) {
+				(Some(layout), _) => {
+					keep_layout(
+						layout,
+						share.clone().unwrap_or_else(ShareState::new),
+						service::TIMING,
+					)
+					.await
+				}
+				(None, Some(program)) => {
+					let store = LayoutStore::system();
+					let kept = store.load();
+					keep_share(
+						program.clone(),
+						kept,
+						share.clone().expect("a configurable share"),
+						Some(store),
+						service::TIMING,
+						os_watcher(),
+					)
+					.await
+				}
+				(None, None) => std::future::pending().await,
 			}
 		};
 		info!("the service started");
 		tokio::select! {
-			served = crate::main_real_agent(ConnId::generate(), transport, true, false) => served,
+			served = crate::main_real_agent(ConnId::generate(), transport, true, false, share.clone()) => served,
 			_ = stop.notified() => {
 				info!("the service is stopping");
+				stopping();
 				Ok(())
 			}
 			_ = layout => Ok(()),

@@ -36,6 +36,42 @@ namespace(remowt) {
 		};
 	};
 
+	namespace(guest) {
+		def(Error) {
+			export;
+		} => union(Tag: u8) {
+			variant(not_host, match: 0);
+
+			variant(no_share, match: 1);
+
+			variant(map, match: 2) => text;
+
+			variant(invalid, match: 3) => text;
+		};
+
+		def(ShareBacking) {
+			export;
+		} => container {
+			field(server) => text;
+			field(port) => option => u16;
+			field(share) => text;
+			field(user) => text;
+		};
+
+		service(Service) {
+			request(map_share, id: 1) {
+				field(secret) => text;
+			} => result(Ok: text, Err: Error);
+
+			request(configure_share, id: 2) {
+				field(root) => text;
+				field(backing) => ShareBacking;
+				field(owned) => texts;
+				field(secret) => text;
+			} => result(Ok: text, Err: Error);
+		};
+	};
+
 	namespace(fs) {
 		def(Error) {
 			export;

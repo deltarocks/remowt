@@ -236,6 +236,7 @@ export class HostLink {
 	readonly #events = new Events();
 	readonly #writer: Writer;
 	readonly #listeners = new Set<() => void>();
+	readonly #sessionListeners = new Set<(agent: Address) => void>();
 	readonly #reader: ReadableStreamDefaultReader<Uint8Array>;
 	#agent: Address | null = null;
 	#session: Session | null = null;
@@ -295,6 +296,11 @@ export class HostLink {
 			this.#listeners.add(check);
 			signal?.addEventListener('abort', abort, { once: true });
 		});
+	}
+
+	onSession(listener: (agent: Address) => void): () => void {
+		this.#sessionListeners.add(listener);
+		return () => this.#sessionListeners.delete(listener);
 	}
 
 	async connected(signal?: AbortSignal): Promise<Address> {
@@ -400,6 +406,9 @@ export class HostLink {
 		};
 		this.#rpc.replaceDirect(agent, port);
 		this.#setAgent(agent);
+		for (const listener of [...this.#sessionListeners]) {
+			queueMicrotask(() => listener(agent));
+		}
 	}
 
 	#endSession(): void {
@@ -522,6 +531,32 @@ export class HostLink {
 
 export function connectHost(rpc: Rpc<Address>, stream: Stream): HostLink {
 	return new HostLink(rpc, stream);
+}
+
+export type ShareResult = remowt.guest.Service.map_share.Response.Ty;
+
+export function keepShareMapped(
+	rpc: Rpc<Address>,
+	link: HostLink,
+	secret: string,
+	onResult?: (agent: Address, result: ShareResult | Error) => void,
+): () => void {
+	const send = (agent: Address) => {
+		new remowt.guest.Service.Client(rpc.remote(agent)).map_share({ secret })
+			.then(
+				(result) => onResult?.(agent, result),
+				(error) =>
+					onResult?.(
+						agent,
+						error instanceof Error ? error : new Error(String(error)),
+					),
+			);
+	};
+	const stop = link.onSession(send);
+	if (link.agent !== null) {
+		send(link.agent);
+	}
+	return stop;
 }
 
 export function serveKeepalive(rpc: Rpc<Address>): void {

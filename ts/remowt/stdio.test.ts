@@ -1,4 +1,4 @@
-import { assertEquals } from '@std/assert';
+import { assertEquals, assertRejects, assertStringIncludes } from '@std/assert';
 import { lengthPrefixed, Rpc } from '@deltarocks/bifrostlink';
 import { type Address, rpcOptions, USER } from './address.ts';
 import { remowt } from './generated/mod.ts';
@@ -9,9 +9,9 @@ const AGENT = Deno.env.get('REMOWT_TEST_AGENT') ??
 
 type Spec = remowt.subprocess.SpawnSpec.Ty;
 
-function overStdio() {
+function overStdio(binary = AGENT) {
 	const conn = crypto.randomUUID();
-	const child = new Deno.Command(AGENT, {
+	const child = new Deno.Command(binary, {
 		args: ['real-agent', '--local', '--id', conn],
 		stdin: 'piped',
 		stdout: 'piped',
@@ -96,4 +96,26 @@ Deno.test('stdout comes through a pipe', async () => {
 		kind: 'ok',
 		value: { kind: 'code', value: 0 },
 	});
+});
+
+Deno.test('an agent without a share answers map_share with no_share', async () => {
+	await using link = overStdio();
+	const guest = new remowt.guest.Service.Client(link.rpc.remote(link.agent));
+	assertEquals(await guest.map_share({ secret: 'hunter2' }), {
+		kind: 'err',
+		value: { kind: 'no_share' },
+	});
+});
+
+Deno.test({
+	name: 'an old agent answers map_share with an error',
+	ignore: Deno.env.get('REMOWT_OLD_AGENT') === undefined,
+	async fn() {
+		await using link = overStdio(Deno.env.get('REMOWT_OLD_AGENT'));
+		const guest = new remowt.guest.Service.Client(link.rpc.remote(link.agent));
+		const error = await assertRejects(() =>
+			guest.map_share({ secret: 'hunter2' })
+		);
+		assertStringIncludes(String(error), 'no handler defined');
+	},
 });

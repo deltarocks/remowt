@@ -166,10 +166,10 @@ impl AsyncPty {
 			if libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
 				return Err(io::Error::last_os_error());
 			}
+			Ok(Self {
+				fd: AsyncFd::register(fd)?,
+			})
 		}
-		Ok(Self {
-			fd: AsyncFd::new(fd)?,
-		})
 	}
 }
 

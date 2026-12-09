@@ -14,6 +14,7 @@ import {
 	HOST_HELLO,
 	HOST_HELLO_LEN,
 	type HostLink,
+	keepShareMapped,
 	MAX_FRAME,
 	parseAgentHello,
 } from './session.ts';
@@ -198,4 +199,47 @@ Deno.test('close does not wait for an agent that stopped reading', async () => {
 	await agent.writable.close().catch(() => {});
 	await agent.readable.cancel().catch(() => {});
 	rpc.close();
+});
+
+async function frameWith(fake: FakeAgent, needle: string): Promise<void> {
+	const wanted = new TextEncoder().encode(needle);
+	while (true) {
+		const header = await fake.read(4);
+		const body = await fake.read(new DataView(header.buffer).getUint32(0));
+		for (let at = 0; at + wanted.length <= body.length; at++) {
+			if (wanted.every((byte, i) => body[at + i] === byte)) {
+				return;
+			}
+		}
+	}
+}
+
+Deno.test('the share secret goes to every new session', async () => {
+	await using t = setUp();
+	const results: unknown[] = [];
+	const stop = keepShareMapped(
+		t.rpc,
+		t.link,
+		'hunter2',
+		(_agent, result) => results.push(result),
+	);
+	await linked(t.link, t.fake);
+	await within(frameWith(t.fake, 'hunter2'));
+	await t.fake.write(agentHello(0n, OTHER));
+	const second = await t.fake.hostHello();
+	await t.fake.write(agentHello(second, OTHER));
+	assertEquals(
+		await within(t.link.waitFor((a) => a?.kind === 'agentPrivileged')),
+		OTHER,
+	);
+	await within(frameWith(t.fake, 'hunter2'));
+	stop();
+});
+
+Deno.test('the share secret goes at once to a session that is already up', async () => {
+	await using t = setUp();
+	await linked(t.link, t.fake);
+	const stop = keepShareMapped(t.rpc, t.link, 'hunter2');
+	await within(frameWith(t.fake, 'hunter2'));
+	stop();
 });

@@ -2,7 +2,13 @@ import { assert, assertEquals } from '@std/assert';
 import { Rpc } from '@deltarocks/bifrostlink';
 import { type Address, rpcOptions, USER } from './address.ts';
 import { remowt } from './generated/mod.ts';
-import { connectHost, type HostLink, serveKeepalive } from './session.ts';
+import {
+	connectHost,
+	type HostLink,
+	keepShareMapped,
+	serveKeepalive,
+	type ShareResult,
+} from './session.ts';
 import { sleep, within } from './testing.ts';
 
 const SCRIPT = Deno.env.get('SBX_WIN_VM');
@@ -277,5 +283,1246 @@ Deno.test({
 			rpc.close();
 			await run(CLEAN_UP);
 		}
+	},
+});
+
+const FLEET = new URL('../../..', import.meta.url).pathname;
+
+async function fromFlake(attr: string, path: string): Promise<string> {
+	const built = await new Deno.Command('nix', {
+		args: ['build', '--no-link', '--print-out-paths', `${FLEET}#${attr}`],
+		stdin: 'null',
+		stdout: 'piped',
+		stderr: 'piped',
+	}).output();
+	if (!built.success) {
+		throw new Error(
+			`nix build .#${attr} failed: ${new TextDecoder().decode(built.stderr)}`,
+		);
+	}
+	return `${new TextDecoder().decode(built.stdout).trim()}/${path}`;
+}
+
+const shareVm = !ignore && SERIAL !== undefined;
+const SHARE_EXE = Deno.env.get('SBX_SHARE') ??
+	(shareVm ? await fromFlake('sbx-share', 'bin/sbx-share') : undefined);
+const GUESTFS_EXE = Deno.env.get('SBX_GUESTFS_WINDOWS') ??
+	(shareVm
+		? await fromFlake('sbx-guestfs-windows', 'bin/sbx-guestfs.exe')
+		: undefined);
+const WK = 'C:\\Windows\\Temp\\remowt-wk42';
+const ROOT = `${WK}\\root`;
+const GUESTFS = `${WK}\\sbx-guestfs.exe`;
+const TRACE = 'C:\\Windows\\Temp\\remowt-wk42-trace';
+const SERVER = '192.168.49.1';
+const SHARE_PORT = 8447;
+const BACKING = `\\\\${SERVER}\\remowt\\project`;
+const SHARE_ARGS =
+	`--server=${SERVER} --share=remowt --port=${SHARE_PORT} --user=remowt`;
+const HELLO = `${ROOT}\\hello.txt`;
+const LOG_DIR = Deno.env.get('REMOWT_SHARE_LOG_DIR');
+
+async function outputOf(
+	rpc: Rpc<Address>,
+	agent: Address,
+	line: string,
+): Promise<string> {
+	const [pipe, accept] = await within(rpc.remote(agent).pipe('stdout'), STEP);
+	const id = await spawned(
+		rpc,
+		agent,
+		cmd(line, { kind: 'tunnel', value: pipe }),
+		{
+			kind: 'detached',
+		},
+	);
+	const stream = await within(accept.accept(), STEP);
+	const out = await within(new Response(stream.readable).text(), STEP);
+	await stream.writable.close().catch(() => {});
+	await status(rpc, agent, id);
+	return out.trim();
+}
+
+async function readThrough(
+	rpc: Rpc<Address>,
+	agent: Address,
+	path: string,
+): Promise<string | null> {
+	const fs = new remowt.fs.Service.Client(rpc.remote(agent));
+	const read = await within(fs.read_file_tiny({ path }), STEP);
+	return read.kind === 'ok' ? new TextDecoder().decode(read.value) : null;
+}
+
+function readsHello(rpc: Rpc<Address>, agent: Address): Promise<boolean> {
+	return within(readThrough(rpc, agent, HELLO), 30_000).then(
+		(read) => read === 'from the host',
+		() => false,
+	);
+}
+
+async function eventually(
+	check: () => Promise<boolean>,
+	ms: number,
+): Promise<boolean> {
+	const deadline = Date.now() + ms;
+	while (Date.now() < deadline) {
+		if (await check()) {
+			return true;
+		}
+		await sleep(1000);
+	}
+	return false;
+}
+
+function randomSecret(): string {
+	return btoa(
+		String.fromCharCode(...crypto.getRandomValues(new Uint8Array(18))),
+	).replaceAll(/[^A-Za-z0-9]/g, 'x');
+}
+
+function failureCode(text: string): string {
+	return text.match(/failed \((\d+|no code)\)/)?.[1] ??
+		text.match(/failed: (\d+)/)?.[1] ??
+		text.match(/did not finish within [^ ]+/)?.[0] ?? text.slice(0, 80);
+}
+
+const SERVICE_EVENTS: Array<[RegExp, (m: RegExpMatchArray) => string]> = [
+	[
+		/sbx-guestfs reports the share lost.*code=(Some\((\d+)\)|None)(.*started_ms=Some\((\d+)\))?/,
+		(m) =>
+			`share-lost code=${m[2] ?? 'null'}${
+				m[4]
+					? ` started ${new Date(Number(m[4])).toISOString().slice(11, 22)}`
+					: ''
+			}`,
+	],
+	[
+		/mapping the share failed, trying again in ([^:]+): (.*)/,
+		(m) => `map failed (${failureCode(m[2])})`,
+	],
+	[
+		/the share rejected the password, trying it again in ([^ ]+) unless the host sends another: (.*)/,
+		(m) => `map rejected (${failureCode(m[2])}): retry in ${m[1]}`,
+	],
+	[
+		/the share locked the user out, trying the newest password in ([^:]+)(: (.*))?/,
+		(m) =>
+			`locked out (${m[3] ? failureCode(m[3]) : 'share-lost'}): retry in ${
+				m[1]
+			}`,
+	],
+	[
+		/the share locked the user out, cancelling the connection and trying the newest password in (.*)/,
+		(m) => `share-lost 1909: cancelling the connection, retry in ${m[1]}`,
+	],
+	[
+		/sbx-guestfs is older than ([0-9a-f]+)/,
+		(m) => `sbx-guestfs older than ${m[1]}: no retry`,
+	],
+	[
+		/the share rejects the password, cancelling the connection/,
+		() => 'share-lost 1326: cancelling the connection, retry later',
+	],
+	[
+		/the share is connected with another password/,
+		() => '1219: cancelling the connection',
+	],
+	[/cancelled the share's connection/, () => 'connection cancelled'],
+	[
+		/cancelling the share's connection failed: (.*)/,
+		(m) => `unmap failed (${failureCode(m[1])})`,
+	],
+	[
+		/a newer secret replaces the running map/,
+		() => 'a newer secret replaces the running map',
+	],
+	[/mapped the share/, () => 'mapped'],
+	[/sbx-guestfs made the bind links/, () => 'links made'],
+	[
+		/share-lost from a check that started before the last map(?:.*code=Some\((\d+)\))?/,
+		(m) => `share-lost ignored${m[1] ? ` (${m[1]})` : ''}`,
+	],
+	[/sbx-guestfs kept the bind links in place/, () => 'links kept'],
+	[
+		/sbx-guestfs could not apply the layout.*code=(Some\((\d+)\)|None)/,
+		(m) => `apply-failed code=${m[2] ?? 'null'}`,
+	],
+	[
+		/the share is lost, mapping it again with the same password/,
+		() => 'lost: remap with the same password',
+	],
+	[/sbx-guestfs[^ ]* ended/, () => 'watch ended'],
+	[
+		/sbx-guestfs reported an error.*message=(.*)/,
+		(m) => `error event: ${m[1].slice(0, 80)}`,
+	],
+	[/the service (started|is stopping)/, (m) => `service ${m[1]}`],
+];
+
+function serviceEvents(log: string, from = 0): string[] {
+	const out: string[] = [];
+	for (const line of log.split(/\r?\n/).slice(from)) {
+		const time = line.match(/T(\d\d:\d\d:\d\d(\.\d)?)/)?.[1] ?? '?';
+		for (const [re, show] of SERVICE_EVENTS) {
+			const m = line.match(re);
+			if (m) {
+				out.push(`${time} ${show(m)}`);
+				break;
+			}
+		}
+	}
+	return out;
+}
+
+function lines(text: string): number {
+	return (text.match(/\n/g) ?? []).length;
+}
+
+function squeezed(entries: string[]): string[] {
+	const out: string[] = [];
+	let last = '';
+	let first = '';
+	let n = 0;
+	const flush = () => {
+		if (n > 0) {
+			out.push(n === 1 ? `${first} ${last}` : `${first} ${last} x${n}`);
+		}
+	};
+	for (const entry of entries) {
+		const [time, ...rest] = entry.split(' ');
+		const what = rest.join(' ').replace(/ \d+ms$/, '');
+		if (what === last) {
+			n++;
+		} else {
+			flush();
+			first = time;
+			last = what;
+			n = 1;
+		}
+	}
+	flush();
+	return out;
+}
+
+function hangingListener(port: number) {
+	const listener = Deno.listen({ hostname: '127.0.0.1', port });
+	const held: Deno.Conn[] = [];
+	const accepting = (async () => {
+		for await (const conn of listener) {
+			held.push(conn);
+		}
+	})().catch(() => {});
+	return {
+		accepted: () => held.length,
+		async close() {
+			listener.close();
+			for (const conn of held) {
+				try {
+					conn.close();
+				} catch (_) {
+					continue;
+				}
+			}
+			await accepting;
+		},
+	};
+}
+
+const PS_CODE =
+	"function code($e) { while ($e.InnerException) { $e = $e.InnerException }; 'win32=' + ($e.HResult -band 0xFFFF) };";
+
+const HOLDER = (name: string) =>
+	`$log = '${WK}\\holder-${name}.log'
+function say($m) { $m | Out-File -Append -Encoding ascii $log }
+${PS_CODE}
+try {
+	$f = New-Object IO.FileStream('${ROOT}\\big.bin', [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite, 1, [IO.FileOptions]::WriteThrough)
+	$buf = New-Object byte[] 4096
+	$n = $f.Read($buf, 0, 4096)
+	say "opened through the link, read $n bytes at 0"
+	while (-not (Test-Path '${WK}\\${name}.go')) { Start-Sleep -Milliseconds 200 }
+	try { $f.Position = 6MB; $n = $f.Read($buf, 0, 4096); say "uncached read at 6 MB: $n bytes" } catch { say ('uncached read at 6 MB failed: ' + (code $_.Exception)) }
+	try { $f.Position = 7MB; $w = [Text.Encoding]::ASCII.GetBytes('held-${name}'); $f.Write($w, 0, $w.Length); $f.Flush($true); say 'write at 7 MB: ok' } catch { say ('write at 7 MB failed: ' + (code $_.Exception)) }
+	try { $f.Close(); say 'closed' } catch { say ('close failed: ' + (code $_.Exception)) }
+} catch { say ('open failed: ' + (code $_.Exception)) }`;
+
+const PROBE = (name: string, interval: number) =>
+	`$log = '${WK}\\probe-${name}.log'
+function code($e) { while ($e.InnerException) { $e = $e.InnerException }; 'win32=' + ($e.HResult -band 0xFFFF) }
+while (-not (Test-Path '${WK}\\probe-${name}.stop')) {
+	$t = (Get-Date).ToUniversalTime().ToString('HH:mm:ss.f')
+	$w = [Diagnostics.Stopwatch]::StartNew()
+	try { [IO.File]::ReadAllText('${HELLO}') | Out-Null; $l = 'ok' } catch { $l = code $_.Exception }
+	$lm = $w.ElapsedMilliseconds; $w.Restart()
+	try { [IO.Directory]::GetFileSystemEntries('${BACKING}') | Out-Null; $b = 'ok' } catch { $b = code $_.Exception }
+	"$t link=$l backing=$b $($lm + $w.ElapsedMilliseconds)ms" | Out-File -Append -Encoding ascii $log
+	Start-Sleep -Milliseconds ${interval}
+}`;
+
+type Server =
+	| { kind: 'none' }
+	| { kind: 'share'; process: Deno.ChildProcess; secret: string }
+	| { kind: 'hanging'; listener: ReturnType<typeof hangingListener> };
+
+class ShareRig {
+	server: Server = { kind: 'none' };
+	agent: Address | null = null;
+	link: HostLink | null = null;
+	installed = false;
+	tracing = false;
+	readonly rpc = new Rpc<Address>(USER, rpcOptions);
+	readonly notes: string[] = [];
+	readonly failures: string[] = [];
+	readonly marker = `remowt-marker-${crypto.randomUUID()}`;
+	readonly cmdlines: string[] = [];
+	readonly holders = new Set<string>();
+	readonly started = Date.now();
+
+	constructor(readonly host: string, readonly secrets: string[]) {
+		serveKeepalive(this.rpc);
+	}
+
+	get shared(): string {
+		return `${this.host}/share`;
+	}
+
+	note(line: string) {
+		const stamped = `[${
+			((Date.now() - this.started) / 1000).toFixed(0)
+		}s] ${line}`;
+		this.notes.push(stamped);
+		console.log(stamped);
+	}
+
+	async stopServer() {
+		const server = this.server;
+		this.server = { kind: 'none' };
+		if (server.kind === 'share') {
+			try {
+				server.process.kill('SIGTERM');
+			} catch (_) {
+				return;
+			}
+			await server.process.status;
+		} else if (server.kind === 'hanging') {
+			await server.listener.close();
+		}
+	}
+
+	async serve(secret: string) {
+		await this.stopServer();
+		const process = new Deno.Command(SHARE_EXE!, {
+			args: [
+				'--dir',
+				this.shared,
+				'--listen',
+				`127.0.0.1:${SHARE_PORT}`,
+				'--share',
+				'remowt',
+				'--user',
+				'remowt',
+			],
+			env: { SBX_SHARE_SECRET: secret },
+			stdin: 'null',
+			stdout: 'null',
+			stderr: 'null',
+		}).spawn();
+		this.server = { kind: 'share', process, secret };
+		await sleep(1000);
+		const cmdline = await new Deno.Command('cat', {
+			args: [`/proc/${process.pid}/cmdline`],
+			stdout: 'piped',
+			stderr: 'piped',
+		}).output().then(
+			(out) =>
+				out.success
+					? new TextDecoder().decode(out.stdout).split('\0').join(' ').trim()
+					: `unreadable: ${new TextDecoder().decode(out.stderr).trim()}`,
+			(e) => `unreadable: ${e}`,
+		);
+		this.cmdlines.push(cmdline.replaceAll(secret, '<SECRET>'));
+		if (cmdline.includes(secret)) {
+			this.failures.push('the host sbx-share command line held the password');
+		}
+	}
+
+	async system(script: string): Promise<string> {
+		return await outputOf(this.rpc, this.agent!, encoded(script));
+	}
+
+	tryWrite(path: string): Promise<string> {
+		return this.system(
+			`${PS_CODE} try { [IO.File]::WriteAllText('${path}', 'x'); 'ok' } catch { code $_.Exception }`,
+		);
+	}
+
+	tryMkdir(path: string): Promise<string> {
+		return this.system(
+			`${PS_CODE} try { [IO.Directory]::CreateDirectory('${path}') | Out-Null; 'ok' } catch { code $_.Exception }`,
+		);
+	}
+
+	tryRead(path: string): Promise<string> {
+		return this.system(
+			`${PS_CODE} try { [IO.File]::ReadAllText('${path}') | Out-Null; 'ok' } catch { code $_.Exception }`,
+		);
+	}
+
+	async holderLog(name: string): Promise<string> {
+		const read = await readThrough(
+			this.rpc,
+			this.agent!,
+			`${WK}\\holder-${name}.log`,
+		);
+		return (read ?? '').trim().replaceAll(/\r?\n/g, ' | ');
+	}
+
+	async holder(name: string) {
+		this.holders.add(name);
+		await spawned(
+			this.rpc,
+			this.agent!,
+			{
+				program: 'powershell',
+				args: [
+					'-NoProfile',
+					'-NonInteractive',
+					'-EncodedCommand',
+					encoded(HOLDER(name)).split(' ').pop()!,
+				],
+				env: [],
+				env_clear: false,
+				cwd: null,
+				stdin: { kind: 'null' },
+				stdout: { kind: 'null' },
+				stderr: { kind: 'null' },
+			},
+			{ kind: 'detached' },
+		);
+		await eventually(
+			async () => /opened|failed/.test(await this.holderLog(name)),
+			30_000,
+		);
+	}
+
+	async release(name: string): Promise<string> {
+		this.holders.delete(name);
+		await outputOf(this.rpc, this.agent!, `echo go> ${WK}\\${name}.go`);
+		await eventually(
+			async () => /closed|failed/.test(await this.holderLog(name)),
+			60_000,
+		);
+		return await this.holderLog(name);
+	}
+
+	async hang() {
+		await this.stopServer();
+		const listener = hangingListener(SHARE_PORT);
+		this.server = { kind: 'hanging', listener };
+		return listener;
+	}
+
+	log(): Promise<string> {
+		return guestLog('service');
+	}
+
+	guest() {
+		return new remowt.guest.Service.Client(this.rpc.remote(this.agent!));
+	}
+
+	async guestfsPids(verb: string): Promise<string[]> {
+		const out = await run(
+			`@(Get-CimInstance Win32_Process -Filter "Name='sbx-guestfs.exe'" | Where-Object { $_.CommandLine -match ' ${verb} ' } | ForEach-Object { $_.ProcessId }) -join ','`,
+		);
+		return out.trim().split(',').filter((p) => p !== '');
+	}
+
+	async probe(name: string, interval: number) {
+		const probe = await within(
+			new remowt.subprocess.Service.Client(this.rpc.remote(this.agent!))
+				.spawn_with({
+					spec: {
+						program: 'powershell',
+						args: [
+							'-NoProfile',
+							'-NonInteractive',
+							'-EncodedCommand',
+							encoded(PROBE(name, interval)).split(' ').pop()!,
+						],
+						env: [],
+						env_clear: false,
+						cwd: null,
+						stdin: { kind: 'null' },
+						stdout: { kind: 'null' },
+						stderr: { kind: 'null' },
+					},
+					lifetime: { kind: 'link' },
+				}),
+			STEP,
+		);
+		assert(probe.kind === 'ok', 'the probe did not start');
+		return {
+			stop: async () => {
+				await outputOf(
+					this.rpc,
+					this.agent!,
+					`echo stop> ${WK}\\probe-${name}.stop`,
+				);
+				await sleep(interval + 3000);
+				const read = await readThrough(
+					this.rpc,
+					this.agent!,
+					`${WK}\\probe-${name}.log`,
+				);
+				return squeezed((read ?? '').split(/\r?\n/).filter((l) => l !== ''));
+			},
+		};
+	}
+
+	async install() {
+		assertEquals(
+			(await run('sc.exe query remowt-agent | Select-Object -First 1'))
+				.includes('1060'),
+			true,
+			'a remowt-agent service is already installed',
+		);
+		await Deno.mkdir(`${this.shared}/project`, { recursive: true });
+		await Deno.writeTextFile(
+			`${this.shared}/project/hello.txt`,
+			'from the host',
+		);
+		const big = new Uint8Array(8 << 20);
+		for (let at = 0; at < big.length; at += 65536) {
+			crypto.getRandomValues(big.subarray(at, at + 65536));
+		}
+		await Deno.writeFile(`${this.shared}/project/big.bin`, big);
+		await prepare();
+		await run(`New-Item -ItemType Directory -Force ${WK},${TRACE} | Out-Null`);
+		const copied = await vm([
+			'scp-to',
+			'C:/Windows/Temp/remowt-wk42/',
+			GUESTFS_EXE!,
+		]);
+		assert(copied.success, 'copying sbx-guestfs.exe');
+		const traced = await run(
+			`logman start "NT Kernel Logger" -p "Windows Kernel Trace" "(process)" -o ${TRACE}\\proc.etl -ets`,
+		);
+		this.tracing = traced.includes('successfully');
+		assert(this.tracing, `the process trace did not start: ${traced}`);
+		this.installed = true;
+		const installedText = await run(
+			`& '${AGENT}' service install --serial org.remowt.agent --log C:\\Windows\\Temp\\remowt-service.log --guestfs ${GUESTFS} --layout-root ${ROOT} --layout-backing ${BACKING} --layout-owned target --share-server ${SERVER} --share-name remowt --share-port ${SHARE_PORT} --share-user remowt 2>&1 | Out-String; "exit $LASTEXITCODE"`,
+		);
+		assert(installedText.includes('exit 0'), installedText);
+		this.link = connectHost(
+			this.rpc,
+			await Deno.connect({ transport: 'unix', path: SERIAL! }),
+		);
+		this.agent = await session(this.link, 'service');
+		await outputOf(this.rpc, this.agent, `echo ${this.marker}`);
+	}
+
+	async teardown() {
+		const teardown: string[] = [];
+		const step = async (what: string, f: () => Promise<string | void>) => {
+			try {
+				const result = await f();
+				teardown.push(`${what}: ${result ?? 'ok'}`);
+			} catch (e) {
+				teardown.push(`${what}: FAILED ${e}`);
+			}
+		};
+		for (const name of [...this.holders]) {
+			await step(`release holder ${name}`, () => this.release(name));
+		}
+		teardown.push(
+			`host sbx-share command lines: ${this.cmdlines.join(' || ')}`,
+		);
+		if (this.tracing) {
+			await step(
+				'stop the trace',
+				() => run('logman stop "NT Kernel Logger" -ets'),
+			);
+			await step('scan the trace', async () => {
+				const secrets = this.secrets.map((s, i) =>
+					`"secret${i}=" + ([regex]::Matches($x, [regex]::Escape('${s}'))).Count`
+				).join('; ');
+				const scan = await run(
+					`tracerpt ${TRACE}\\proc.etl -o ${TRACE}\\proc.xml -of XML -y | Out-Null; $x = Get-Content -Raw ${TRACE}\\proc.xml; "maps=" + ([regex]::Matches($x, 'sbx-guestfs.exe[^<]* map ')).Count; ${secrets}; "marker=" + ([regex]::Matches($x, [regex]::Escape('${this.marker}'))).Count; "commandlines=" + ([regex]::Matches($x, 'CommandLine')).Count`,
+				);
+				const found = scan.trim().replaceAll(/\r?\n/g, ', ');
+				this.note(`process trace: ${found}`);
+				if (/secret\d+=[1-9]/.test(scan)) {
+					this.failures.push('a process command line held a password');
+				}
+				if (!/marker=[1-9]/.test(scan)) {
+					this.failures.push('the trace missed the marker process');
+				}
+				if (!/maps=[1-9]/.test(scan)) {
+					this.failures.push('the trace saw no sbx-guestfs map');
+				}
+				return found;
+			});
+		}
+		let linkGone = false;
+		if (this.installed) {
+			const layoutAgent = this.link?.agent ?? null;
+			await step(
+				'stop the service and its watch',
+				() =>
+					run(
+						'Stop-Service remowt-agent -Force; (Get-Service remowt-agent).Status; $left = @(Get-Process sbx-guestfs -ErrorAction SilentlyContinue); "sbx-guestfs left: $($left.Count)"; $left | Stop-Process -Force; "sbx-guestfs after: $(@(Get-Process sbx-guestfs -ErrorAction SilentlyContinue).Count)"',
+					),
+			);
+			if (LOG_DIR !== undefined) {
+				await step('keep the service log', async () => {
+					const log = await this.log();
+					const path = `${LOG_DIR}/service-${this.started}.log`;
+					await Deno.writeTextFile(path, log);
+					return `${lines(log)} lines in ${path}`;
+				});
+			}
+			await step(
+				'uninstall the layout service',
+				() => run(`& '${AGENT}' service uninstall 2>&1 | Out-String`),
+			);
+			await step('install a plain service for the teardown', async () => {
+				for (let attempt = 0; attempt < 10; attempt++) {
+					const out = await run(
+						`& '${AGENT}' service install --serial org.remowt.agent --log C:\\Windows\\Temp\\remowt-service.log 2>&1 | Out-String; "exit $LASTEXITCODE"`,
+					);
+					if (out.includes('exit 0')) {
+						return out.trim();
+					}
+					await sleep(2000);
+				}
+				throw new Error('the plain service would not install');
+			});
+			if (this.link === null) {
+				this.link = connectHost(
+					this.rpc,
+					await Deno.connect({ transport: 'unix', path: SERIAL! }),
+				);
+			}
+			let plain: Address | null = null;
+			await step('reach the plain service', async () => {
+				const found = (await within(
+					this.link!.waitFor((a) =>
+						a !== null && (layoutAgent === null ||
+							('conn' in a && 'conn' in layoutAgent &&
+								a.conn !== layoutAgent.conn))
+					),
+					STEP * 2,
+				))!;
+				const guest = new remowt.guest.Service.Client(this.rpc.remote(found));
+				const answer = await within(guest.map_share({ secret: 'x' }), STEP);
+				assertEquals(answer, { kind: 'err', value: { kind: 'no_share' } });
+				plain = found;
+				return JSON.stringify(found);
+			});
+			if (plain !== null) {
+				const agent: Address = plain;
+				await step(
+					'remove the bind link',
+					() =>
+						outputOf(
+							this.rpc,
+							agent,
+							`${GUESTFS} remove --root ${ROOT} --backing ${BACKING} 2>&1`,
+						),
+				);
+				await step('remove it again', async () => {
+					const again = await outputOf(
+						this.rpc,
+						agent,
+						`${GUESTFS} remove --root ${ROOT} --backing ${BACKING} 2>&1`,
+					);
+					assert(again.includes('"removed":false'), again);
+					return again;
+				});
+				await step('root lists only target', async () => {
+					const fs = new remowt.fs.Service.Client(this.rpc.remote(agent));
+					const list = await within(fs.read_dir_raw({ path: ROOT }), STEP);
+					const names = list.kind === 'ok'
+						? list.value.map((p) => p.split('\\').pop())
+						: [];
+					assertEquals(names, ['target']);
+					linkGone = true;
+					return JSON.stringify(names);
+				});
+				await step(
+					'unmap',
+					() =>
+						outputOf(
+							this.rpc,
+							agent,
+							`${GUESTFS} unmap ${SHARE_ARGS.replaceAll('=', ' ')} 2>&1`,
+						),
+				);
+				if (linkGone) {
+					await step('delete the scratch directory', async () => {
+						await outputOf(this.rpc, agent, `rmdir /s /q ${WK}`);
+						return (await run(`Test-Path ${WK}`)).trim();
+					});
+				}
+			}
+			await step(
+				'uninstall the plain service',
+				() => run(`& '${AGENT}' service uninstall 2>&1 | Out-String`),
+			);
+			await step('no service left', async () => {
+				const query = await run('sc.exe query remowt-agent | Out-String');
+				if (!query.includes('1060')) {
+					await run('sc.exe stop remowt-agent; sc.exe delete remowt-agent');
+				}
+				return (await run('sc.exe query remowt-agent | Out-String')).includes(
+						'1060',
+					)
+					? '1060'
+					: 'STILL INSTALLED';
+			});
+		}
+		await step('delete the trace', async () => {
+			await run(
+				`Remove-Item -Recurse -Force ${TRACE} -ErrorAction SilentlyContinue`,
+			);
+			return (await run(`Test-Path ${TRACE}`)).trim();
+		});
+		if (!linkGone) {
+			teardown.push(`left ${WK} in place: the link was not verified gone`);
+		}
+		await this.link?.[Symbol.asyncDispose]();
+		this.rpc.close();
+		await run(CLEAN_UP);
+		await step('stop the host server', async () => {
+			const kind = this.server.kind;
+			await this.stopServer();
+			return `stopped ${kind}`;
+		});
+		await Deno.remove(this.host, { recursive: true });
+		console.log(`teardown:\n  ${teardown.join('\n  ')}`);
+		console.log(`notes:\n  ${this.notes.join('\n  ')}`);
+	}
+}
+
+async function withRig(
+	secrets: string[],
+	body: (rig: ShareRig) => Promise<void>,
+) {
+	const rig = new ShareRig(await Deno.makeTempDir(), secrets);
+	try {
+		await rig.install();
+		await body(rig);
+	} catch (e) {
+		rig.failures.push(`stopped: ${e instanceof Error ? e.message : e}`);
+		rig.note(`STOPPED: ${e instanceof Error ? e.stack : e}`);
+	} finally {
+		await rig.teardown();
+	}
+	assertEquals(rig.failures, []);
+}
+
+const shareTest = {
+	ignore: ignore || SERIAL === undefined || SHARE_EXE === undefined ||
+		GUESTFS_EXE === undefined,
+	sanitizeResources: false,
+	sanitizeOps: false,
+};
+
+function since(start: number): string {
+	return `${((Date.now() - start) / 1000).toFixed(1)} s`;
+}
+
+async function readsWithin(rig: ShareRig, ms: number): Promise<boolean> {
+	const deadline = Date.now() + ms;
+	while (Date.now() < deadline) {
+		if (await readsHello(rig.rpc, rig.agent!)) {
+			return true;
+		}
+		await sleep(1000);
+	}
+	return false;
+}
+
+async function newSession(rig: ShareRig, previous: Address): Promise<Address> {
+	try {
+		return (await within(
+			rig.link!.waitFor((a) =>
+				a !== null && 'conn' in a && 'conn' in previous &&
+				a.conn !== previous.conn
+			),
+			STEP * 2,
+		))!;
+	} catch (e) {
+		rig.note(
+			`no new session (${e}): ${
+				(await run(
+					"(Get-Service remowt-agent).Status; Get-CimInstance Win32_Process -Filter \"Name='remowt-agent.exe'\" | ForEach-Object { 'agent ' + $_.ProcessId + ' ' + $_.CreationDate }; Get-CimInstance Win32_Process -Filter \"Name='sbx-guestfs.exe'\" | ForEach-Object { 'guestfs ' + $_.ProcessId + ' ' + $_.CommandLine }; Get-Content C:\\Windows\\Temp\\remowt-service.log -Tail 8",
+				)).trim().replaceAll(/\r?\n/g, ' | ')
+			}`,
+		);
+		throw e;
+	}
+}
+
+async function restartService(rig: ShareRig): Promise<string> {
+	const out = await run(
+		'$t = [Diagnostics.Stopwatch]::StartNew(); Stop-Service remowt-agent; $stopped = $t.ElapsedMilliseconds; $status = (Get-Service remowt-agent).Status; $left = @(Get-Process remowt-agent -ErrorAction SilentlyContinue).Count; "Stop-Service returned after $stopped ms: $status, $left agent processes"; $t.Restart(); Start-Service remowt-agent; "Start-Service returned after $($t.ElapsedMilliseconds) ms: $((Get-Service remowt-agent).Status)"',
+	);
+	const text = out.trim().replaceAll(/\r?\n/g, ' | ');
+	rig.note(`restart: ${text}`);
+	if (
+		!/Stop-Service returned after \d+ ms: Stopped, 0 agent processes/.test(text)
+	) {
+		rig.failures.push(
+			`Stop-Service returned before the service stopped: ${text}`,
+		);
+	}
+	return text;
+}
+
+function answers(rig: ShareRig, secret: string) {
+	const results: Array<{ result: ShareResult | Error; at: number }> = [];
+	const stop = keepShareMapped(
+		rig.rpc,
+		rig.link!,
+		secret,
+		(_agent, result) => results.push({ result, at: Date.now() }),
+	);
+	const next = async (n: number, ms: number) =>
+		await eventually(() => Promise.resolve(results.length >= n), ms)
+			? results[n - 1]
+			: null;
+	return { results, stop, next };
+}
+
+Deno.test({
+	...shareTest,
+	name: 'the Windows service maps its share from the host secret',
+	async fn() {
+		const secret = randomSecret();
+		const wrongs = ['hang-a', 'hang-b', 'not-the-password'];
+		await withRig([secret, ...wrongs], async (rig) => {
+			const listener = await rig.hang();
+			const timed = (value: string) => {
+				const at = Date.now();
+				return rig.guest().map_share({ secret: value }).then((r) => ({
+					r,
+					ms: Date.now() - at,
+				}));
+			};
+			const first = timed('hang-a');
+			let running: string[] = [];
+			assert(
+				await eventually(async () => {
+					running = await rig.guestfsPids('map');
+					return running.length > 0;
+				}, 20_000),
+				'no map started',
+			);
+			await sleep(3000);
+			const replacedAt = Date.now();
+			const second = timed('hang-b');
+			const replaced = await eventually(
+				async () => !(await rig.guestfsPids('map')).includes(running[0]),
+				10_000,
+			);
+			rig.note(
+				`a new secret stopped the running map: ${replaced} within ${
+					since(replacedAt)
+				}`,
+			);
+			if (!replaced) {
+				rig.failures.push('a new secret did not stop the running map');
+			}
+			const one = await within(first, 120_000);
+			const two = await within(second, 120_000);
+			rig.note(
+				`first map answered after ${one.ms} ms: ${JSON.stringify(one.r)}`,
+			);
+			rig.note(
+				`second map answered after ${two.ms} ms: ${JSON.stringify(two.r)}`,
+			);
+			rig.note(
+				`map processes right after: [${await rig.guestfsPids(
+					'map',
+				)}], the silent listener held ${listener.accepted()} connections`,
+			);
+
+			await rig.serve(secret);
+			const wrongFrom = lines(await rig.log());
+			const wrong = await within(
+				rig.guest().map_share({ secret: 'not-the-password' }),
+				120_000,
+			);
+			rig.note(`wrong password answered: ${JSON.stringify(wrong)}`);
+			await sleep(25_000);
+			const afterWrong = serviceEvents(await rig.log(), wrongFrom);
+			rig.note(`25 s after the wrong password: ${afterWrong.join('; ')}`);
+
+			const right = answers(rig, secret);
+			const answeredRight = await right.next(1, 120_000);
+			rig.note(
+				`right password answered: ${JSON.stringify(answeredRight?.result)}`,
+			);
+			assert(
+				await readsWithin(rig, STEP),
+				`no bind link; the service logged:\n${await rig.log()}`,
+			);
+			await outputOf(
+				rig.rpc,
+				rig.agent!,
+				`echo guest> ${ROOT}\\from-guest.txt`,
+			);
+			await outputOf(
+				rig.rpc,
+				rig.agent!,
+				`echo local> ${ROOT}\\target\\local.txt`,
+			);
+			assertEquals(
+				(await Deno.readTextFile(`${rig.shared}/project/from-guest.txt`))
+					.trim(),
+				'guest',
+			);
+			assertEquals(
+				await Deno.stat(`${rig.shared}/project/target/local.txt`).then(
+					() => true,
+					() => false,
+				),
+				false,
+				'a file in the owned target reached the share',
+			);
+			rig.note('mapped, linked, read and written through the link');
+
+			const restartFrom = lines(await rig.log());
+			await rig.holder('h1');
+			rig.note(`holder h1: ${await rig.holderLog('h1')}`);
+			const before = right.results.length;
+			const restartAt = Date.now();
+			const previous = rig.agent!;
+			await restartService(rig);
+			rig.agent = await newSession(rig, previous);
+			const reSent = await right.next(before + 1, 120_000);
+			rig.note(
+				`Stop/Start-Service: re-sent password answered after ${
+					reSent ? ((reSent.at - restartAt) / 1000).toFixed(1) : '?'
+				} s: ${JSON.stringify(reSent?.result)}; reads ${await readsWithin(
+					rig,
+					STEP,
+				)}`,
+			);
+			rig.note(`holder h1 after the restart: ${await rig.release('h1')}`);
+			const held = new TextDecoder().decode(
+				(await Deno.readFile(`${rig.shared}/project/big.bin`)).subarray(
+					7 << 20,
+					(7 << 20) + 7,
+				),
+			);
+			rig.note(`host bytes at 7 MB: ${JSON.stringify(held)}`);
+			if (held !== 'held-h1') {
+				rig.failures.push('the held handle did not write after the restart');
+			}
+			const killedPrevious = rig.agent!;
+			const killedAt = Date.now();
+			const pid = (await run('(Get-Process remowt-agent).Id')).trim();
+			await spawned(rig.rpc, rig.agent!, cmd(`taskkill /F /PID ${pid}`), {
+				kind: 'detached',
+			});
+			rig.agent = await newSession(rig, killedPrevious);
+			const reSentKill = await right.next(before + 2, 120_000);
+			rig.note(
+				`killed process: re-sent password answered after ${
+					reSentKill ? ((reSentKill.at - killedAt) / 1000).toFixed(1) : '?'
+				} s: ${JSON.stringify(reSentKill?.result)}; reads ${await readsWithin(
+					rig,
+					STEP,
+				)}`,
+			);
+			const restartEvents = serviceEvents(await rig.log(), restartFrom);
+			rig.note(`restarts: ${restartEvents.join('; ')}`);
+			if (
+				restartEvents.some((e) =>
+					e.includes('1219') || e.includes('links made')
+				)
+			) {
+				rig.failures.push(
+					'a restart cancelled the connection or made the link again',
+				);
+			}
+
+			const outageFrom = lines(await rig.log());
+			const outage = await rig.probe('outage', 1000);
+			await sleep(3000);
+			await rig.stopServer();
+			const down = Date.now();
+			rig.note('sbx-share stopped');
+			await sleep(10_000);
+			rig.note(
+				`10 s into the outage, as SYSTEM: write ${await rig.tryWrite(
+					`${ROOT}\\outage.txt`,
+				)}, read ${await rig.tryRead(HELLO)}`,
+			);
+			await sleep(Math.max(0, 30_000 - (Date.now() - down)));
+			await rig.serve(secret);
+			const up = Date.now();
+			rig.note('sbx-share started again');
+			const back = await readsWithin(rig, 90_000);
+			rig.note(
+				`the link reads again: ${back}, ${
+					since(up)
+				} after the server came back`,
+			);
+			await sleep(15_000);
+			rig.note(
+				`outage, service: ${
+					serviceEvents(await rig.log(), outageFrom).join('; ')
+				}`,
+			);
+			const outageProbe = await outage.stop();
+			rig.note(`outage, probe: ${outageProbe.join('; ')}`);
+			const outageWritten = await Deno.stat(`${rig.shared}/project/outage.txt`)
+				.then(
+					() => true,
+					() => false,
+				);
+			rig.note(`outage.txt reached the host afterwards: ${outageWritten}`);
+			if (
+				outageProbe.some((e) =>
+					e.includes('link=win32=2 ') || e.includes('link=win32=3 ')
+				)
+			) {
+				rig.failures.push('the link was gone during the outage');
+			}
+			if (!back) {
+				rig.failures.push('the link did not read after the outage');
+			}
+
+			const duringFrom = lines(await rig.log());
+			await rig.stopServer();
+			rig.note('sbx-share stopped for a restart during the outage');
+			await sleep(5000);
+			const duringBefore = right.results.length;
+			const duringAt = Date.now();
+			const duringPrevious = rig.agent!;
+			await restartService(rig);
+			rig.agent = await newSession(rig, duringPrevious);
+			const duringAnswer = await right.next(duringBefore + 1, 120_000);
+			rig.note(
+				`restart during the outage: answered after ${
+					duringAnswer ? ((duringAnswer.at - duringAt) / 1000).toFixed(1) : '?'
+				} s: ${JSON.stringify(duringAnswer?.result)}; read as SYSTEM ${await rig
+					.tryRead(HELLO)}`,
+			);
+			await rig.serve(secret);
+			const duringUp = Date.now();
+			const duringBack = await readsWithin(rig, 90_000);
+			rig.note(
+				`the link reads again: ${duringBack}, ${
+					since(duringUp)
+				} after the server came back`,
+			);
+			const duringEvents = serviceEvents(await rig.log(), duringFrom);
+			rig.note(
+				`restart during the outage, service: ${duringEvents.join('; ')}`,
+			);
+			if (!duringEvents.some((e) => e.includes('links kept'))) {
+				rig.failures.push(
+					'no applied with kept:true after the restart during the outage',
+				);
+			}
+			if (duringEvents.some((e) => e.includes('links made'))) {
+				rig.failures.push('the restart during the outage made the link again');
+			}
+			if (!duringBack) {
+				rig.failures.push(
+					'the link did not read after the restart during the outage',
+				);
+			}
+			right.stop();
+		});
+	},
+});
+
+Deno.test({
+	...shareTest,
+	name: 'the Windows service maps its share again after its password changes',
+	async fn() {
+		const a = randomSecret();
+		const b = randomSecret();
+		const c = randomSecret();
+		await withRig([a, b, c], async (rig) => {
+			await rig.serve(a);
+			const withA = answers(rig, a);
+			rig.note(
+				`A answered: ${JSON.stringify((await withA.next(1, 120_000))?.result)}`,
+			);
+			assert(await readsWithin(rig, STEP), 'the link does not read with A');
+			const probe = await rig.probe('password', 1000);
+			await sleep(3000);
+
+			const fastFrom = lines(await rig.log());
+			await rig.serve(b);
+			withA.stop();
+			const sentB = Date.now();
+			const withB = answers(rig, b);
+			const answerB = await withB.next(1, 150_000);
+			rig.note(
+				`B sent at once: answered after ${
+					answerB ? ((answerB.at - sentB) / 1000).toFixed(1) : '?'
+				} s: ${JSON.stringify(answerB?.result)}`,
+			);
+			const readsB = await readsWithin(rig, 180_000);
+			rig.note(`B: the link reads ${readsB}, ${since(sentB)} after B was sent`);
+			await sleep(15_000);
+			rig.note(
+				`B, service: ${serviceEvents(await rig.log(), fastFrom).join('; ')}`,
+			);
+
+			const slowFrom = lines(await rig.log());
+			await rig.serve(c);
+			const changedC = Date.now();
+			rig.note(
+				'sbx-share now has password C; the host waits 75 s before sending it',
+			);
+			const noticedC = (async () => {
+				while (Date.now() - changedC < 74_000) {
+					if (
+						serviceEvents(await rig.log(), slowFrom).some((e) =>
+							e.includes('share-lost')
+						)
+					) {
+						return Date.now() - changedC;
+					}
+					await sleep(1000);
+				}
+				return undefined;
+			})();
+			await sleep(10_000);
+			rig.note(
+				`10 s after the change, as SYSTEM: read ${await rig.tryRead(
+					HELLO,
+				)}, write ${await rig
+					.tryWrite(`${ROOT}\\changed.txt`)}`,
+			);
+			await sleep(Math.max(0, 75_000 - (Date.now() - changedC)));
+			const noticed = await noticedC;
+			rig.note(
+				`the change to C was noticed ${
+					noticed === undefined
+						? 'not within 74 s'
+						: `${(noticed / 1000).toFixed(1)} s after it`
+				}`,
+			);
+			if (noticed === undefined || noticed > 15_000) {
+				rig.failures.push(
+					'the second password change was not noticed within 15 s',
+				);
+			}
+			rig.note(
+				`75 s after the change: ${
+					serviceEvents(await rig.log(), slowFrom).join('; ')
+				}`,
+			);
+			withB.stop();
+			const sentC = Date.now();
+			const withC = answers(rig, c);
+			const answerC = await withC.next(1, 150_000);
+			rig.note(
+				`C sent: answered after ${
+					answerC ? ((answerC.at - sentC) / 1000).toFixed(1) : '?'
+				} s: ${JSON.stringify(answerC?.result)}`,
+			);
+			const readsC = await readsWithin(rig, 180_000);
+			rig.note(`C: the link reads ${readsC}, ${since(sentC)} after C was sent`);
+			await sleep(5000);
+			const slowEvents = serviceEvents(await rig.log(), slowFrom);
+			rig.note(`C, service: ${slowEvents.join('; ')}`);
+			const passwordProbe = await probe.stop();
+			rig.note(`probe: ${passwordProbe.join('; ')}`);
+			const all = serviceEvents(await rig.log(), fastFrom);
+			if (all.some((e) => e.includes('1909'))) {
+				rig.failures.push('the server locked the user out');
+			}
+			if (
+				passwordProbe.some((e) =>
+					e.includes('link=win32=2 ') || e.includes('link=win32=3 ')
+				)
+			) {
+				rig.failures.push('the link was gone during a password change');
+			}
+			if (!readsB || !readsC) {
+				rig.failures.push('the link did not read with a new password');
+			}
+			withC.stop();
+		});
+	},
+});
+
+Deno.test({
+	...shareTest,
+	name: 'the Windows service answers only once the link is made',
+	async fn() {
+		const secret = randomSecret();
+		await withRig([secret], async (rig) => {
+			await rig.serve(secret);
+			const asked = answers(rig, secret);
+			const first = await asked.next(1, 120_000);
+			rig.note(`first map answered: ${JSON.stringify(first?.result)}`);
+			const order = serviceEvents(await rig.log()).filter((e) =>
+				e.endsWith(' mapped') || e.includes('links made')
+			);
+			rig.note(`mapped before linked: ${order.join('; ')}`);
+			assert(await readsWithin(rig, STEP), 'the link does not read');
+			rig.note(
+				`remove the link as SYSTEM: ${await outputOf(
+					rig.rpc,
+					rig.agent!,
+					`${GUESTFS} remove --root ${ROOT} --backing ${BACKING} 2>&1`,
+				)}`,
+			);
+			const file = await rig.tryWrite(`${ROOT}\\unlinked.txt`);
+			const dir = await rig.tryMkdir(`${ROOT}\\unlinked-dir`);
+			rig.note(
+				`unlinked root, as SYSTEM: create a file ${file}, a directory ${dir}, read hello.txt ${await rig
+					.tryRead(HELLO)}`,
+			);
+			if (file === 'ok' || dir === 'ok') {
+				rig.failures.push('SYSTEM created something in the unlinked root');
+			}
+
+			const restartFrom = lines(await rig.log());
+			await rig.stopServer();
+			rig.note('sbx-share stopped');
+			const before = asked.results.length;
+			const restartAt = Date.now();
+			const previous = rig.agent!;
+			await restartService(rig);
+			rig.agent = await newSession(rig, previous);
+			const down = await asked.next(before + 1, 150_000);
+			rig.note(
+				`restarted with the server down and no link: answered after ${
+					down ? ((down.at - restartAt) / 1000).toFixed(1) : '?'
+				} s: ${JSON.stringify(down?.result)}`,
+			);
+			if (down === null || (down.at - restartAt) > 95_000) {
+				rig.failures.push('no answer within the limit with the server down');
+			}
+			await sleep(5000);
+			await rig.serve(secret);
+			const up = Date.now();
+			const back = await readsWithin(rig, 120_000);
+			rig.note(
+				`the link reads ${back}, ${since(up)} after the server came back`,
+			);
+			const resend = await within(rig.guest().map_share({ secret }), STEP);
+			rig.note(`a request after that: ${JSON.stringify(resend)}`);
+			rig.note(
+				`service: ${serviceEvents(await rig.log(), restartFrom).join('; ')}`,
+			);
+			if (!back) {
+				rig.failures.push('the link was not made after the server came back');
+			}
+			asked.stop();
+		});
 	},
 });

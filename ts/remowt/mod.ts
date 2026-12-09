@@ -15,9 +15,11 @@ export {
 	HOST_HELLO,
 	hostHello,
 	HostLink,
+	keepShareMapped,
 	MAX_FRAME,
 	parseAgentHello,
 	serveKeepalive,
+	type ShareResult,
 	type Stream,
 } from './session.ts';
 export { remowt } from './generated/mod.ts';

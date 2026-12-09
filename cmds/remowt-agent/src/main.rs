@@ -9,8 +9,8 @@ use remowt_endpoints::{forward::Forward, fs::Fs, iroh_tunnel::IrohTunnel, subpro
 #[cfg(unix)]
 use remowt_endpoints::{nix_daemon::NixDaemon, pty::Pty, systemd::Systemd};
 use remowt_link_shared::generated::remowt::{
-	forward::service::Server as _, fs::service::Server as _, iroh_tunnel::service::Server as _,
-	subprocess::service::Server as _,
+	forward::service::Server as _, fs::service::Server as _, guest::service::Server as _,
+	iroh_tunnel::service::Server as _, subprocess::service::Server as _,
 };
 #[cfg(unix)]
 use remowt_link_shared::generated::remowt::{
@@ -34,6 +34,10 @@ mod guest;
 pub mod helper;
 #[cfg(any(windows, test))]
 mod service;
+mod share;
+mod share_layout;
+#[cfg(any(windows, test))]
+mod share_watch;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -231,6 +235,7 @@ fn main() -> anyhow::Result<()> {
 				transport,
 				privileged,
 				local,
+				None,
 			))
 		}
 	}
@@ -241,6 +246,7 @@ async fn main_real_agent(
 	transport: Transport,
 	privileged: bool,
 	local: bool,
+	share: Option<Arc<share::ShareState>>,
 ) -> anyhow::Result<()> {
 	let address = if privileged {
 		Address::AgentPrivileged(id)
@@ -268,6 +274,7 @@ async fn main_real_agent(
 	NixDaemon::new().register_endpoints(&rpc);
 	IrohTunnel::new(dialer, hub, carriers, &rpc).register_endpoints(&rpc);
 	Forward::new(router).register_endpoints(&rpc);
+	share::Guest(share).register_endpoints(&rpc);
 
 	remowt_plugin::host::serve(&rpc);
 
