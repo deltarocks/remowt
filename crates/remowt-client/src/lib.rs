@@ -45,7 +45,7 @@ mod subprocess;
 use self::ssh_exec::SshExecChild;
 pub use self::subprocess::{RemowtChild, SpawnOptions, StderrMode, StdioMode};
 pub use forwarded::{RemowtListener, RemowtStream};
-pub use shell::{RemowtShell, RemowtShellResizer};
+pub use shell::{RemowtShell, RemowtShellResizer, RemowtShellWaiter};
 
 type Subs = Arc<Mutex<HashMap<Utf8PathBuf, oneshot::Sender<Channel<Msg>>>>>;
 

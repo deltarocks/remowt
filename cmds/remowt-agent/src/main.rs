@@ -5,16 +5,20 @@ use std::sync::Arc;
 use anyhow::bail;
 use bifrostlink::Rpc;
 use clap::Parser;
+#[cfg(any(target_os = "linux", windows))]
+use remowt_endpoints::pty::Pty;
 use remowt_endpoints::{forward::Forward, fs::Fs, iroh_tunnel::IrohTunnel, subprocess::Subprocess};
 #[cfg(unix)]
-use remowt_endpoints::{nix_daemon::NixDaemon, pty::Pty, systemd::Systemd};
+use remowt_endpoints::{nix_daemon::NixDaemon, systemd::Systemd};
+#[cfg(any(target_os = "linux", windows))]
+use remowt_link_shared::generated::remowt::pty::service::Server as _;
 use remowt_link_shared::generated::remowt::{
 	forward::service::Server as _, fs::service::Server as _, guest::service::Server as _,
 	iroh_tunnel::service::Server as _, subprocess::service::Server as _,
 };
 #[cfg(unix)]
 use remowt_link_shared::generated::remowt::{
-	nix_daemon::service::Server as _, pty::service::Server as _, systemd::service::Server as _,
+	nix_daemon::service::Server as _, systemd::service::Server as _,
 };
 use remowt_link_shared::iroh_tunnel::{DatagramHub, TunnelDialer};
 use remowt_link_shared::pipe;
@@ -97,6 +101,13 @@ enum Opts {
 	},
 	#[cfg(unix)]
 	LocalAgent,
+	#[cfg(target_os = "linux")]
+	#[command(name = remowt_endpoints::pty::GUARD, hide = true)]
+	PtyGuard {
+		tty: i32,
+		#[arg(last = true, required = true)]
+		command: Vec<std::ffi::OsString>,
+	},
 	#[cfg(windows)]
 	#[command(
 		about = "Install, remove or run the agent as the Windows service remowt-agent, running as SYSTEM"
@@ -196,6 +207,8 @@ fn main() -> anyhow::Result<()> {
 		} => runtime.block_on(askpass::ask(&prompt, description)),
 		#[cfg(unix)]
 		Opts::LocalAgent => runtime.block_on(unix::main_real()),
+		#[cfg(target_os = "linux")]
+		Opts::PtyGuard { tty, command } => remowt_endpoints::pty::guard(tty, command),
 		#[cfg(windows)]
 		Opts::Service { command } => match command {
 			ServiceCommand::Install(args) => windows::install_service(&args),
@@ -263,10 +276,9 @@ async fn main_real_agent(
 	carriers.add(Address::User, &dialer);
 	Fs::new().register_endpoints(&rpc);
 	#[cfg(unix)]
-	{
-		Systemd.register_endpoints(&rpc);
-		Pty::new().register_endpoints(&rpc);
-	}
+	Systemd.register_endpoints(&rpc);
+	#[cfg(any(target_os = "linux", windows))]
+	Pty::new().register_endpoints(&rpc);
 	let subprocess = Subprocess::new();
 	subprocess.clone().register_endpoints(&rpc);
 	let link_ended: LinkEnded = Arc::new(move || subprocess.end_link());

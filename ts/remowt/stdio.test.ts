@@ -119,3 +119,112 @@ Deno.test({
 		assertStringIncludes(String(error), 'no handler defined');
 	},
 });
+
+Deno.test('a shell runs its program in its directory with its environment', async () => {
+	await using link = overStdio();
+	const dir = await Deno.makeTempDir();
+	try {
+		const remote = link.rpc.remote(link.agent);
+		const pty = new remowt.pty.Service.Client(remote);
+		const [pipe, accept] = await remote.pipe('shell');
+		const opened = await pty.open_shell_with({
+			tunnel: pipe,
+			spec: {
+				program: 'sh',
+				args: [
+					'-c',
+					'pwd -P; echo "greeting=$GREETING"; echo "term=$TERM"; stty size',
+				],
+				env: [{ key: 'GREETING', value: 'hello from deno' }],
+				cwd: dir,
+				term: 'xterm-test',
+				cols: 100,
+				rows: 30,
+			},
+		});
+		if (opened.kind !== 'ok') {
+			throw new Error(`open_shell_with failed: ${JSON.stringify(opened)}`);
+		}
+		const stream = await accept.accept();
+		const out = (await new Response(stream.readable).text()).replaceAll(
+			'\r\n',
+			'\n',
+		);
+		await stream.writable.close().catch(() => {});
+		assertEquals(out.split('\n'), [
+			await Deno.realPath(dir),
+			'greeting=hello from deno',
+			'term=xterm-test',
+			'30 100',
+			'',
+		]);
+	} finally {
+		await Deno.remove(dir, { recursive: true });
+	}
+});
+
+Deno.test({
+	name: 'an old agent answers open_shell_with with an error',
+	ignore: Deno.env.get('REMOWT_OLD_AGENT') === undefined,
+	async fn() {
+		await using link = overStdio(Deno.env.get('REMOWT_OLD_AGENT'));
+		const remote = link.rpc.remote(link.agent);
+		const pty = new remowt.pty.Service.Client(remote);
+		const [pipe] = await remote.pipe('shell');
+		const error = await assertRejects(() =>
+			pty.open_shell_with({
+				tunnel: pipe,
+				spec: {
+					program: null,
+					args: [],
+					env: [],
+					cwd: null,
+					term: 'xterm-256color',
+					cols: 80,
+					rows: 24,
+				},
+			})
+		);
+		assertStringIncludes(String(error), 'no handler defined');
+	},
+});
+
+Deno.test('a shell reports how it exited', async () => {
+	await using link = overStdio();
+	const remote = link.rpc.remote(link.agent);
+	const pty = new remowt.pty.Service.Client(remote);
+	const [pipe, accept] = await remote.pipe('shell');
+	const opened = await pty.open_shell_with({
+		tunnel: pipe,
+		spec: {
+			program: 'sh',
+			args: ['-c', 'exit 6'],
+			env: [],
+			cwd: null,
+			term: 'xterm-256color',
+			cols: 80,
+			rows: 24,
+		},
+	});
+	if (opened.kind !== 'ok') {
+		throw new Error(`open_shell_with failed: ${JSON.stringify(opened)}`);
+	}
+	const stream = await accept.accept();
+	await new Response(stream.readable).arrayBuffer();
+	await stream.writable.close().catch(() => {});
+	assertEquals(await pty.wait_shell({ id: opened.value }), {
+		kind: 'ok',
+		value: { kind: 'code', value: 6 },
+	});
+});
+
+Deno.test({
+	name: 'an old agent answers wait_shell with an error',
+	ignore: Deno.env.get('REMOWT_OLD_AGENT') === undefined,
+	async fn() {
+		await using link = overStdio(Deno.env.get('REMOWT_OLD_AGENT'));
+		const pty = new remowt.pty.Service.Client(link.rpc.remote(link.agent));
+		const error = await assertRejects(() => pty.wait_shell({ id: 0n }));
+		assertStringIncludes(String(error), 'no handler defined');
+	},
+});

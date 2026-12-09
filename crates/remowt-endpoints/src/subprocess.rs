@@ -20,7 +20,7 @@ use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
-const EXITED_RETENTION: Duration = Duration::from_secs(60 * 60);
+pub(crate) const EXITED_RETENTION: Duration = Duration::from_secs(60 * 60);
 
 struct ChildState {
 	pid: u32,
@@ -424,7 +424,7 @@ fn die_with_agent(cmd: &mut Command) {
 }
 
 #[cfg(unix)]
-fn exit_status(status: std::process::ExitStatus) -> ExitStatus {
+pub(crate) fn exit_status(status: std::process::ExitStatus) -> ExitStatus {
 	use std::os::unix::process::ExitStatusExt as _;
 	match (status.code(), status.signal()) {
 		(Some(code), _) => ExitStatus::Code(code),
@@ -434,7 +434,7 @@ fn exit_status(status: std::process::ExitStatus) -> ExitStatus {
 }
 
 #[cfg(not(unix))]
-fn exit_status(status: std::process::ExitStatus) -> ExitStatus {
+pub(crate) fn exit_status(status: std::process::ExitStatus) -> ExitStatus {
 	match status.code() {
 		Some(code) => ExitStatus::Code(code),
 		None => ExitStatus::Unknown,
@@ -444,6 +444,7 @@ fn exit_status(status: std::process::ExitStatus) -> ExitStatus {
 #[cfg(windows)]
 pub mod job {
 	use std::io;
+	use std::os::windows::io::{AsRawHandle as _, BorrowedHandle};
 
 	use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 	use windows_sys::Win32::System::JobObjects::{
@@ -483,7 +484,11 @@ pub mod job {
 			let process = child
 				.raw_handle()
 				.ok_or_else(|| io::Error::other("the child has no handle"))?;
-			if unsafe { AssignProcessToJobObject(self.0, process) } == 0 {
+			self.assign_handle(unsafe { BorrowedHandle::borrow_raw(process) })
+		}
+
+		pub fn assign_handle(&self, process: BorrowedHandle<'_>) -> io::Result<()> {
+			if unsafe { AssignProcessToJobObject(self.0, process.as_raw_handle()) } == 0 {
 				return Err(io::Error::last_os_error());
 			}
 			Ok(())

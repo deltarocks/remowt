@@ -586,6 +586,10 @@ class ShareRig {
 		return `${this.host}/share`;
 	}
 
+	get shareState(): string {
+		return `${this.host}/share-state`;
+	}
+
 	note(line: string) {
 		const stamped = `[${
 			((Date.now() - this.started) / 1000).toFixed(0)
@@ -611,10 +615,14 @@ class ShareRig {
 
 	async serve(secret: string) {
 		await this.stopServer();
+		await Deno.mkdir(this.shareState, { recursive: true });
 		const process = new Deno.Command(SHARE_EXE!, {
 			args: [
 				'--dir',
 				this.shared,
+				'--state-dir',
+				this.shareState,
+				'--watch-host',
 				'--listen',
 				`127.0.0.1:${SHARE_PORT}`,
 				'--share',

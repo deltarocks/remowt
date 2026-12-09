@@ -206,6 +206,18 @@ namespace(remowt) {
 			variant(io, match: 5) => text;
 		};
 
+		def(ShellSpec) {
+			export;
+		} => container {
+			field(program) => option => text;
+			field(args) => texts;
+			field(env) => array(Count: varint) => subprocess::EnvVar;
+			field(cwd) => option => path;
+			field(term) => text;
+			field(cols) => u16;
+			field(rows) => u16;
+		};
+
 		service(Service) {
 			request(open_shell, id: 1) {
 				field(tunnel) => pipe;
@@ -219,6 +231,15 @@ namespace(remowt) {
 				field(cols) => u16;
 				field(rows) => u16;
 			} => result(Ok: void, Err: Error);
+
+			request(open_shell_with, id: 3) {
+				field(tunnel) => pipe;
+				field(spec) => ShellSpec;
+			} => result(Ok: ShellId, Err: Error);
+
+			request(wait_shell, id: 4) {
+				field(id) => ShellId;
+			} => result(Ok: subprocess::ExitStatus, Err: Error);
 		};
 	};
 
