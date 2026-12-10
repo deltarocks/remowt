@@ -19,4 +19,4 @@ check-gen:
 test:
 	cargo build -p remowt-agent
 	cargo test --workspace
-	cd ts && deno test --allow-run --allow-read --allow-write --allow-env --allow-net remowt/
+	deno test --allow-run --allow-read --allow-write --allow-env --allow-net ts/remowt/

@@ -21,7 +21,7 @@ importers:
         specifier: ^0.1.1
         version: 0.1.1
 
-  remowt:
+  ts/remowt:
     dependencies:
       '@deltarocks/bifrostlink':
         specifier: 'catalog:'

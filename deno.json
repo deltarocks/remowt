@@ -4,18 +4,20 @@
 		"vsock"
 	],
 	"exclude": [
-		"**/dist"
+		"**/dist",
+		"target"
 	],
 	"fmt": {
 		"useTabs": true,
 		"singleQuote": true,
 		"exclude": [
-			"remowt/generated"
+			"ts/remowt/generated",
+			"pnpm-lock.yaml"
 		]
 	},
 	"lint": {
 		"exclude": [
-			"remowt/generated"
+			"ts/remowt/generated"
 		]
 	},
 	"test": {
