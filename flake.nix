@@ -60,7 +60,7 @@
                 inherit craneLib inputs;
               }
               // {
-                inherit (inputs'.sbx-gvisor.packages) sbx-share sbx-guestfs sbx-guestfs-windows;
+                inherit (inputs'.sbx-gvisor.packages) sbx-share;
               };
             checks.formatting = treefmt.check inputs.self;
             shelly.shells.default = {

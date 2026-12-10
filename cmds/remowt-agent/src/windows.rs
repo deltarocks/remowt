@@ -4,6 +4,7 @@ use std::os::windows::io::IntoRawHandle as _;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::guestfs::{Guestfs, Library};
 use crate::service::{self, ServiceArgs, keep_layout, keep_share};
 use crate::share::ShareState;
 use crate::share_layout::LayoutStore;
@@ -290,30 +291,31 @@ fn serve_until_stopped(args: ServiceArgs, stop: Arc<Notify>, stopping: impl Fn()
 	};
 	let runtime = Builder::new_current_thread().enable_all().build()?;
 	let fixed = args.layout();
-	let share = match (&fixed, &args.guestfs) {
-		(Some(_), _) => args
+	let share = match &fixed {
+		Some(_) => args
 			.share_server
 			.is_some()
 			.then(|| ShareState::fixed(args.share_layout())),
-		(None, Some(_)) => Some(ShareState::configurable()),
-		(None, None) => None,
+		None => Some(ShareState::configurable()),
 	};
+	let guestfs: Arc<dyn Guestfs> = Arc::new(Library);
 	let result = runtime.block_on(async {
 		let layout = async {
-			match (fixed, &args.guestfs) {
-				(Some(layout), _) => {
+			match fixed {
+				Some(layout) => {
 					keep_layout(
+						guestfs,
 						layout,
 						share.clone().unwrap_or_else(ShareState::new),
 						service::TIMING,
 					)
 					.await
 				}
-				(None, Some(program)) => {
+				None => {
 					let store = LayoutStore::system();
 					let kept = store.load();
 					keep_share(
-						program.clone(),
+						guestfs,
 						kept,
 						share.clone().expect("a configurable share"),
 						Some(store),
@@ -322,7 +324,6 @@ fn serve_until_stopped(args: ServiceArgs, stop: Arc<Notify>, stopping: impl Fn()
 					)
 					.await
 				}
-				(None, None) => std::future::pending().await,
 			}
 		};
 		info!("the service started");

@@ -33,6 +33,7 @@ zbus_polkit = { workspace = true, features = ["tokio"] }
 tokio-vsock.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+remowt-guestfs.workspace = true
 windows-service.workspace = true
 windows-sys = { workspace = true, features = [
 	"Win32_Foundation",
@@ -46,4 +47,5 @@ windows-sys = { workspace = true, features = [
 [dev-dependencies]
 base64.workspace = true
 camino.workspace = true
+remowt-guestfs.workspace = true
 tempfile.workspace = true

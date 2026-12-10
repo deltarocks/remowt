@@ -9,6 +9,7 @@ package.license = "MIT"
 [workspace.dependencies]
 remowt-client = { version = "0.1.9", path = "crates/remowt-client" }
 remowt-endpoints = { version = "0.1.9", path = "crates/remowt-endpoints" }
+remowt-guestfs = { version = "0.1.9", path = "crates/remowt-guestfs" }
 remowt-link-shared = { version = "0.1.9", path = "crates/remowt-link-shared" }
 remowt-plugin = { version = "0.1.9", path = "crates/remowt-plugin" }
 remowt-polkit-shared = { version = "0.1.9", path = "crates/polkit-shared" }

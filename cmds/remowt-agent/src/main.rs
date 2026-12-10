@@ -34,6 +34,8 @@ pub mod askpass;
 pub mod editor;
 #[cfg(target_os = "linux")]
 mod guest;
+#[cfg(any(windows, test))]
+mod guestfs;
 #[cfg(unix)]
 pub mod helper;
 #[cfg(any(windows, test))]
@@ -115,6 +117,40 @@ enum Opts {
 	Service {
 		#[command(subcommand)]
 		command: ServiceCommand,
+	},
+	#[cfg(windows)]
+	#[command(
+		about = "Let bindflt onto the Dev Drive with this letter, printing the volume state as JSON; a change needs a restart"
+	)]
+	PrepareVolume {
+		#[arg(long)]
+		drive: char,
+	},
+	#[cfg(windows)]
+	#[command(
+		about = "Remove a share layout's bind links, printing whether there were any as JSON; the service makes them again while it keeps the layout"
+	)]
+	RemoveLayout {
+		#[arg(long)]
+		root: PathBuf,
+		#[arg(long)]
+		backing: PathBuf,
+		#[arg(long = "owned")]
+		owned: Vec<String>,
+	},
+	#[cfg(windows)]
+	#[command(
+		about = "Cancel this session's connection to an SMB share, as the service cancels its own"
+	)]
+	UnmapShare {
+		#[arg(long)]
+		server: String,
+		#[arg(long)]
+		share: String,
+		#[arg(long, default_value_t = 445)]
+		port: u16,
+		#[arg(long)]
+		user: String,
 	},
 }
 
@@ -215,6 +251,48 @@ fn main() -> anyhow::Result<()> {
 			ServiceCommand::Uninstall => windows::uninstall_service(),
 			ServiceCommand::Run(args) => windows::run_service(args),
 		},
+		#[cfg(windows)]
+		Opts::PrepareVolume { drive } => {
+			println!(
+				"{}",
+				serde_json::to_string(&remowt_guestfs::volume::prepare(drive)?)?
+			);
+			Ok(())
+		}
+		#[cfg(windows)]
+		Opts::RemoveLayout {
+			root,
+			backing,
+			owned,
+		} => {
+			let layout = remowt_guestfs::layout::Layout {
+				root,
+				backing,
+				owned,
+				local: None,
+			};
+			let removed = remowt_guestfs::layout::remove(&layout)?;
+			println!("{}", serde_json::json!({ "removed": removed }));
+			Ok(())
+		}
+		#[cfg(windows)]
+		Opts::UnmapShare {
+			server,
+			share,
+			port,
+			user,
+		} => {
+			remowt_guestfs::share::unmap(&remowt_guestfs::share::ShareSpec {
+				server,
+				share,
+				port,
+				user,
+				secret: String::new(),
+				mount: None,
+			})?;
+			println!("{}", serde_json::json!({ "unmapped": true }));
+			Ok(())
+		}
 		#[cfg(unix)]
 		Opts::Editor { path } => runtime.block_on(editor::edit(path)),
 		#[cfg(unix)]

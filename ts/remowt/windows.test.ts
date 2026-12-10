@@ -306,13 +306,8 @@ async function fromFlake(attr: string, path: string): Promise<string> {
 const shareVm = !ignore && SERIAL !== undefined;
 const SHARE_EXE = Deno.env.get('SBX_SHARE') ??
 	(shareVm ? await fromFlake('sbx-share', 'bin/sbx-share') : undefined);
-const GUESTFS_EXE = Deno.env.get('SBX_GUESTFS_WINDOWS') ??
-	(shareVm
-		? await fromFlake('sbx-guestfs-windows', 'bin/sbx-guestfs.exe')
-		: undefined);
 const WK = 'C:\\Windows\\Temp\\remowt-wk42';
 const ROOT = `${WK}\\root`;
-const GUESTFS = `${WK}\\sbx-guestfs.exe`;
 const TRACE = 'C:\\Windows\\Temp\\remowt-wk42-trace';
 const SERVER = '192.168.49.1';
 const SHARE_PORT = 8447;
@@ -320,6 +315,9 @@ const BACKING = `\\\\${SERVER}\\remowt\\project`;
 const SHARE_ARGS =
 	`--server=${SERVER} --share=remowt --port=${SHARE_PORT} --user=remowt`;
 const HELLO = `${ROOT}\\hello.txt`;
+const CONFIGURED = 'D:\\remowt-wk42c';
+const UNC = `\\\\${SERVER}\\remowt`;
+const KEPT_LAYOUT = 'C:\\ProgramData\\remowt\\share-layout.json';
 const LOG_DIR = Deno.env.get('REMOWT_SHARE_LOG_DIR');
 
 async function outputOf(
@@ -388,7 +386,7 @@ function failureCode(text: string): string {
 
 const SERVICE_EVENTS: Array<[RegExp, (m: RegExpMatchArray) => string]> = [
 	[
-		/sbx-guestfs reports the share lost.*code=(Some\((\d+)\)|None)(.*started_ms=Some\((\d+)\))?/,
+		/the layout watch reports the share lost.*code=(Some\((\d+)\)|None)(.*started_ms=(\d+))?/,
 		(m) =>
 			`share-lost code=${m[2] ?? 'null'}${
 				m[4]
@@ -416,8 +414,8 @@ const SERVICE_EVENTS: Array<[RegExp, (m: RegExpMatchArray) => string]> = [
 		(m) => `share-lost 1909: cancelling the connection, retry in ${m[1]}`,
 	],
 	[
-		/sbx-guestfs is older than ([0-9a-f]+)/,
-		(m) => `sbx-guestfs older than ${m[1]}: no retry`,
+		/the (\w+) the service stopped waiting for returned (\S+) after it started/,
+		(m) => `abandoned ${m[1]} returned after ${m[2]}`,
 	],
 	[
 		/the share rejects the password, cancelling the connection/,
@@ -437,23 +435,23 @@ const SERVICE_EVENTS: Array<[RegExp, (m: RegExpMatchArray) => string]> = [
 		() => 'a newer secret replaces the running map',
 	],
 	[/mapped the share/, () => 'mapped'],
-	[/sbx-guestfs made the bind links/, () => 'links made'],
+	[/the layout watch made the bind links/, () => 'links made'],
 	[
 		/share-lost from a check that started before the last map(?:.*code=Some\((\d+)\))?/,
 		(m) => `share-lost ignored${m[1] ? ` (${m[1]})` : ''}`,
 	],
-	[/sbx-guestfs kept the bind links in place/, () => 'links kept'],
+	[/the layout watch kept the bind links in place/, () => 'links kept'],
 	[
-		/sbx-guestfs could not apply the layout.*code=(Some\((\d+)\)|None)/,
+		/the layout watch could not apply the layout.*code=(Some\((\d+)\)|None)/,
 		(m) => `apply-failed code=${m[2] ?? 'null'}`,
 	],
 	[
 		/the share is lost, mapping it again with the same password/,
 		() => 'lost: remap with the same password',
 	],
-	[/sbx-guestfs[^ ]* ended/, () => 'watch ended'],
+	[/the layout watch ended/, () => 'watch ended'],
 	[
-		/sbx-guestfs reported an error.*message=(.*)/,
+		/the layout watch reported an error.*message=(.*)/,
 		(m) => `error event: ${m[1].slice(0, 80)}`,
 	],
 	[/the service (started|is stopping)/, (m) => `service ${m[1]}`],
@@ -577,9 +575,34 @@ class ShareRig {
 	readonly cmdlines: string[] = [];
 	readonly holders = new Set<string>();
 	readonly started = Date.now();
+	readonly layouts: Array<{ root: string; backing: string }>;
 
-	constructor(readonly host: string, readonly secrets: string[]) {
+	constructor(
+		readonly host: string,
+		readonly secrets: string[],
+		readonly configured = false,
+	) {
 		serveKeepalive(this.rpc);
+		this.layouts = configured
+			? [
+				{ root: `${CONFIGURED}\\a`, backing: UNC },
+				{ root: `${CONFIGURED}\\b`, backing: UNC },
+			]
+			: [{ root: ROOT, backing: BACKING }];
+	}
+
+	configure(root: string, secret: string) {
+		return this.guest().configure_share({
+			root,
+			backing: {
+				server: SERVER,
+				port: SHARE_PORT,
+				share: 'remowt',
+				user: 'remowt',
+			},
+			owned: ['target'],
+			secret,
+		});
 	}
 
 	get shared(): string {
@@ -738,11 +761,10 @@ class ShareRig {
 		return new remowt.guest.Service.Client(this.rpc.remote(this.agent!));
 	}
 
-	async guestfsPids(verb: string): Promise<string[]> {
-		const out = await run(
-			`@(Get-CimInstance Win32_Process -Filter "Name='sbx-guestfs.exe'" | Where-Object { $_.CommandLine -match ' ${verb} ' } | ForEach-Object { $_.ProcessId }) -join ','`,
-		);
-		return out.trim().split(',').filter((p) => p !== '');
+	async mapsStarted(): Promise<number> {
+		return (await this.log()).split('\n').filter((line) =>
+			line.includes('starting a map of the share')
+		).length;
 	}
 
 	async probe(name: string, interval: number) {
@@ -806,20 +828,17 @@ class ShareRig {
 		await Deno.writeFile(`${this.shared}/project/big.bin`, big);
 		await prepare();
 		await run(`New-Item -ItemType Directory -Force ${WK},${TRACE} | Out-Null`);
-		const copied = await vm([
-			'scp-to',
-			'C:/Windows/Temp/remowt-wk42/',
-			GUESTFS_EXE!,
-		]);
-		assert(copied.success, 'copying sbx-guestfs.exe');
 		const traced = await run(
 			`logman start "NT Kernel Logger" -p "Windows Kernel Trace" "(process)" -o ${TRACE}\\proc.etl -ets`,
 		);
 		this.tracing = traced.includes('successfully');
 		assert(this.tracing, `the process trace did not start: ${traced}`);
 		this.installed = true;
+		const layout = this.configured
+			? ''
+			: ` --layout-root ${ROOT} --layout-backing ${BACKING} --layout-owned target --share-server ${SERVER} --share-name remowt --share-port ${SHARE_PORT} --share-user remowt`;
 		const installedText = await run(
-			`& '${AGENT}' service install --serial org.remowt.agent --log C:\\Windows\\Temp\\remowt-service.log --guestfs ${GUESTFS} --layout-root ${ROOT} --layout-backing ${BACKING} --layout-owned target --share-server ${SERVER} --share-name remowt --share-port ${SHARE_PORT} --share-user remowt 2>&1 | Out-String; "exit $LASTEXITCODE"`,
+			`& '${AGENT}' service install --serial org.remowt.agent --log C:\\Windows\\Temp\\remowt-service.log${layout} 2>&1 | Out-String; "exit $LASTEXITCODE"`,
 		);
 		assert(installedText.includes('exit 0'), installedText);
 		this.link = connectHost(
@@ -856,7 +875,7 @@ class ShareRig {
 					`"secret${i}=" + ([regex]::Matches($x, [regex]::Escape('${s}'))).Count`
 				).join('; ');
 				const scan = await run(
-					`tracerpt ${TRACE}\\proc.etl -o ${TRACE}\\proc.xml -of XML -y | Out-Null; $x = Get-Content -Raw ${TRACE}\\proc.xml; "maps=" + ([regex]::Matches($x, 'sbx-guestfs.exe[^<]* map ')).Count; ${secrets}; "marker=" + ([regex]::Matches($x, [regex]::Escape('${this.marker}'))).Count; "commandlines=" + ([regex]::Matches($x, 'CommandLine')).Count`,
+					`tracerpt ${TRACE}\\proc.etl -o ${TRACE}\\proc.xml -of XML -y | Out-Null; $x = Get-Content -Raw ${TRACE}\\proc.xml; "guestfs=" + ([regex]::Matches($x, 'sbx-guestfs.exe')).Count; "icacls=" + ([regex]::Matches($x, 'icacls.exe')).Count; ${secrets}; "marker=" + ([regex]::Matches($x, [regex]::Escape('${this.marker}'))).Count; "commandlines=" + ([regex]::Matches($x, 'CommandLine')).Count`,
 				);
 				const found = scan.trim().replaceAll(/\r?\n/g, ', ');
 				this.note(`process trace: ${found}`);
@@ -866,8 +885,8 @@ class ShareRig {
 				if (!/marker=[1-9]/.test(scan)) {
 					this.failures.push('the trace missed the marker process');
 				}
-				if (!/maps=[1-9]/.test(scan)) {
-					this.failures.push('the trace saw no sbx-guestfs map');
+				if (/guestfs=[1-9]|icacls=[1-9]/.test(scan)) {
+					this.failures.push('the trace saw sbx-guestfs.exe or icacls.exe run');
 				}
 				return found;
 			});
@@ -879,7 +898,7 @@ class ShareRig {
 				'stop the service and its watch',
 				() =>
 					run(
-						'Stop-Service remowt-agent -Force; (Get-Service remowt-agent).Status; $left = @(Get-Process sbx-guestfs -ErrorAction SilentlyContinue); "sbx-guestfs left: $($left.Count)"; $left | Stop-Process -Force; "sbx-guestfs after: $(@(Get-Process sbx-guestfs -ErrorAction SilentlyContinue).Count)"',
+						'Stop-Service remowt-agent -Force; (Get-Service remowt-agent).Status',
 					),
 			);
 			if (LOG_DIR !== undefined) {
@@ -894,6 +913,14 @@ class ShareRig {
 				'uninstall the layout service',
 				() => run(`& '${AGENT}' service uninstall 2>&1 | Out-String`),
 			);
+			if (this.configured) {
+				await step('delete the kept layout', async () => {
+					await run(
+						`Remove-Item -Force -ErrorAction SilentlyContinue ${KEPT_LAYOUT}`,
+					);
+					return (await run(`Test-Path ${KEPT_LAYOUT}`)).trim();
+				});
+			}
 			await step('install a plain service for the teardown', async () => {
 				for (let attempt = 0; attempt < 10; attempt++) {
 					const out = await run(
@@ -930,41 +957,45 @@ class ShareRig {
 			});
 			if (plain !== null) {
 				const agent: Address = plain;
-				await step(
-					'remove the bind link',
-					() =>
-						outputOf(
+				let gone = 0;
+				for (const { root, backing } of this.layouts) {
+					await step(
+						`remove the bind link of ${root}`,
+						() =>
+							outputOf(
+								this.rpc,
+								agent,
+								`${AGENT} remove-layout --root ${root} --backing ${backing} 2>&1`,
+							),
+					);
+					await step(`remove it again`, async () => {
+						const again = await outputOf(
 							this.rpc,
 							agent,
-							`${GUESTFS} remove --root ${ROOT} --backing ${BACKING} 2>&1`,
-						),
-				);
-				await step('remove it again', async () => {
-					const again = await outputOf(
-						this.rpc,
-						agent,
-						`${GUESTFS} remove --root ${ROOT} --backing ${BACKING} 2>&1`,
-					);
-					assert(again.includes('"removed":false'), again);
-					return again;
-				});
-				await step('root lists only target', async () => {
-					const fs = new remowt.fs.Service.Client(this.rpc.remote(agent));
-					const list = await within(fs.read_dir_raw({ path: ROOT }), STEP);
-					const names = list.kind === 'ok'
-						? list.value.map((p) => p.split('\\').pop())
-						: [];
-					assertEquals(names, ['target']);
-					linkGone = true;
-					return JSON.stringify(names);
-				});
+							`${AGENT} remove-layout --root ${root} --backing ${backing} 2>&1`,
+						);
+						assert(again.includes('"removed":false'), again);
+						return again;
+					});
+					await step(`${root} lists only target`, async () => {
+						const fs = new remowt.fs.Service.Client(this.rpc.remote(agent));
+						const list = await within(fs.read_dir_raw({ path: root }), STEP);
+						const names = list.kind === 'ok'
+							? list.value.map((p) => p.split('\\').pop())
+							: [];
+						assertEquals(names, ['target']);
+						gone++;
+						return JSON.stringify(names);
+					});
+				}
+				linkGone = gone === this.layouts.length;
 				await step(
 					'unmap',
 					() =>
 						outputOf(
 							this.rpc,
 							agent,
-							`${GUESTFS} unmap ${SHARE_ARGS.replaceAll('=', ' ')} 2>&1`,
+							`${AGENT} unmap-share ${SHARE_ARGS.replaceAll('=', ' ')} 2>&1`,
 						),
 				);
 				if (linkGone) {
@@ -972,6 +1003,12 @@ class ShareRig {
 						await outputOf(this.rpc, agent, `rmdir /s /q ${WK}`);
 						return (await run(`Test-Path ${WK}`)).trim();
 					});
+					if (this.configured) {
+						await step('delete the configured roots', async () => {
+							await outputOf(this.rpc, agent, `rmdir /s /q ${CONFIGURED}`);
+							return (await run(`Test-Path ${CONFIGURED}`)).trim();
+						});
+					}
 				}
 			}
 			await step(
@@ -1016,8 +1053,9 @@ class ShareRig {
 async function withRig(
 	secrets: string[],
 	body: (rig: ShareRig) => Promise<void>,
+	configured = false,
 ) {
-	const rig = new ShareRig(await Deno.makeTempDir(), secrets);
+	const rig = new ShareRig(await Deno.makeTempDir(), secrets, configured);
 	try {
 		await rig.install();
 		await body(rig);
@@ -1031,8 +1069,7 @@ async function withRig(
 }
 
 const shareTest = {
-	ignore: ignore || SERIAL === undefined || SHARE_EXE === undefined ||
-		GUESTFS_EXE === undefined,
+	ignore: ignore || SERIAL === undefined || SHARE_EXE === undefined,
 	sanitizeResources: false,
 	sanitizeOps: false,
 };
@@ -1065,7 +1102,7 @@ async function newSession(rig: ShareRig, previous: Address): Promise<Address> {
 		rig.note(
 			`no new session (${e}): ${
 				(await run(
-					"(Get-Service remowt-agent).Status; Get-CimInstance Win32_Process -Filter \"Name='remowt-agent.exe'\" | ForEach-Object { 'agent ' + $_.ProcessId + ' ' + $_.CreationDate }; Get-CimInstance Win32_Process -Filter \"Name='sbx-guestfs.exe'\" | ForEach-Object { 'guestfs ' + $_.ProcessId + ' ' + $_.CommandLine }; Get-Content C:\\Windows\\Temp\\remowt-service.log -Tail 8",
+					"(Get-Service remowt-agent).Status; Get-CimInstance Win32_Process -Filter \"Name='remowt-agent.exe'\" | ForEach-Object { 'agent ' + $_.ProcessId + ' ' + $_.CreationDate }; Get-Content C:\\Windows\\Temp\\remowt-service.log -Tail 8",
 				)).trim().replaceAll(/\r?\n/g, ' | ')
 			}`,
 		);
@@ -1119,29 +1156,29 @@ Deno.test({
 					ms: Date.now() - at,
 				}));
 			};
+			const mapsBefore = await rig.mapsStarted();
 			const first = timed('hang-a');
-			let running: string[] = [];
 			assert(
-				await eventually(async () => {
-					running = await rig.guestfsPids('map');
-					return running.length > 0;
-				}, 20_000),
+				await eventually(
+					async () => (await rig.mapsStarted()) > mapsBefore,
+					20_000,
+				),
 				'no map started',
 			);
 			await sleep(3000);
 			const replacedAt = Date.now();
 			const second = timed('hang-b');
 			const replaced = await eventually(
-				async () => !(await rig.guestfsPids('map')).includes(running[0]),
+				async () => (await rig.mapsStarted()) > mapsBefore + 1,
 				10_000,
 			);
 			rig.note(
-				`a new secret stopped the running map: ${replaced} within ${
+				`a new secret started its map while the first one hung: ${replaced} within ${
 					since(replacedAt)
 				}`,
 			);
 			if (!replaced) {
-				rig.failures.push('a new secret did not stop the running map');
+				rig.failures.push('a new secret did not start its map at once');
 			}
 			const one = await within(first, 120_000);
 			const two = await within(second, 120_000);
@@ -1152,9 +1189,9 @@ Deno.test({
 				`second map answered after ${two.ms} ms: ${JSON.stringify(two.r)}`,
 			);
 			rig.note(
-				`map processes right after: [${await rig.guestfsPids(
-					'map',
-				)}], the silent listener held ${listener.accepted()} connections`,
+				`maps started: ${
+					(await rig.mapsStarted()) - mapsBefore
+				}, the silent listener held ${listener.accepted()} connections`,
 			);
 
 			await rig.serve(secret);
@@ -1485,7 +1522,7 @@ Deno.test({
 				`remove the link as SYSTEM: ${await outputOf(
 					rig.rpc,
 					rig.agent!,
-					`${GUESTFS} remove --root ${ROOT} --backing ${BACKING} 2>&1`,
+					`${AGENT} remove-layout --root ${ROOT} --backing ${BACKING} 2>&1`,
 				)}`,
 			);
 			const file = await rig.tryWrite(`${ROOT}\\unlinked.txt`);
@@ -1532,5 +1569,197 @@ Deno.test({
 			}
 			asked.stop();
 		});
+	},
+});
+
+Deno.test({
+	...shareTest,
+	name: 'the Windows service takes its layout from the host and keeps it',
+	async fn() {
+		const secret = randomSecret();
+		await withRig([secret, 'hang-a', 'hang-b'], async (rig) => {
+			const [a, b] = rig.layouts.map((l) => l.root);
+			const answered = (r: unknown) => JSON.stringify(r);
+
+			const listener = await rig.hang();
+			const before = await rig.mapsStarted();
+			const hungAt = Date.now();
+			const hung = await within(rig.configure(a, 'hang-a'), 120_000);
+			rig.note(
+				`configured with a silent server: answered after ${since(hungAt)}: ${
+					answered(hung)
+				}`,
+			);
+			if (!answered(hung).includes('did not finish')) {
+				rig.failures.push('the hung map was not answered after its bound');
+			}
+			await sleep(15_000);
+			const held = (await rig.mapsStarted()) - before;
+			rig.note(`maps started 15 s after the bound: ${held}`);
+			if (held !== 1) {
+				rig.failures.push(
+					`the hung password was mapped again while its map ran: ${held} maps`,
+				);
+			}
+			const resentAt = Date.now();
+			const resent = await within(
+				rig.guest().map_share({ secret: 'hang-a' }),
+				STEP,
+			);
+			rig.note(
+				`the hung password sent again: answered after ${since(resentAt)}: ${
+					answered(resent)
+				}`,
+			);
+			if (!answered(resent).includes('still runs')) {
+				rig.failures.push(
+					'the hung password sent again was not answered at once',
+				);
+			}
+			const otherAt = Date.now();
+			const other = rig.guest().map_share({ secret: 'hang-b' });
+			const started = await eventually(
+				async () => (await rig.mapsStarted()) - before >= 2,
+				10_000,
+			);
+			rig.note(
+				`a new password started its map while the first hung: ${started} within ${
+					since(otherAt)
+				}`,
+			);
+			if (!started) {
+				rig.failures.push('a new password waited for the hung map');
+			}
+			rig.note(
+				`the new password answered: ${answered(await within(other, 120_000))}`,
+			);
+			rig.note(`the silent listener held ${listener.accepted()} connections`);
+
+			await rig.serve(secret);
+			const returned = await eventually(
+				async () =>
+					((await rig.log()).match(/stopped waiting for returned/g) ?? [])
+						.length >= 2,
+				60_000,
+			);
+			rig.note(
+				`both abandoned maps returned once the server answered: ${returned}`,
+			);
+			const configuredAt = Date.now();
+			const first = await within(rig.configure(a, secret), 120_000);
+			rig.note(
+				`configured ${a}: after ${since(configuredAt)}: ${answered(first)}`,
+			);
+			assertEquals(first.kind, 'ok', answered(first));
+			const readsA = await eventually(
+				async () => (await rig.tryRead(`${a}\\project\\hello.txt`)) === 'ok',
+				STEP,
+			);
+			rig.note(`${a} reads the share: ${readsA}`);
+			if (!readsA) rig.failures.push(`${a} does not read the share`);
+			const keptA = (await readThrough(rig.rpc, rig.agent!, KEPT_LAYOUT)) ?? '';
+			rig.note(`kept layout: ${keptA.trim()}`);
+			if (!keptA.includes('remowt-wk42c\\\\a') || keptA.includes(secret)) {
+				rig.failures.push(
+					`the kept layout is not A without the secret: ${keptA}`,
+				);
+			}
+
+			const changedAt = Date.now();
+			const second = await within(rig.configure(b, secret), 120_000);
+			rig.note(
+				`configured ${b}: after ${since(changedAt)}: ${answered(second)}`,
+			);
+			assertEquals(second.kind, 'ok', answered(second));
+			const readsB = await eventually(
+				async () => (await rig.tryRead(`${b}\\project\\hello.txt`)) === 'ok',
+				STEP,
+			);
+			const oldA = await rig.tryRead(`${a}\\project\\hello.txt`);
+			rig.note(`${b} reads the share: ${readsB}; ${a} reads: ${oldA}`);
+			if (!readsB) rig.failures.push(`${b} does not read the share`);
+			if (oldA === 'ok') rig.failures.push(`${a} still reads the share`);
+			await sleep(5000);
+			const fs = new remowt.fs.Service.Client(rig.rpc.remote(rig.agent!));
+			const listA = await within(fs.read_dir_raw({ path: a }), STEP);
+			const namesA = listA.kind === 'ok'
+				? listA.value.map((p) => p.split('\\').pop())
+				: [];
+			rig.note(`${a} 5 s after the change lists ${JSON.stringify(namesA)}`);
+			if (JSON.stringify(namesA) !== '["target"]') {
+				rig.failures.push(
+					`the old root was linked again: ${JSON.stringify(namesA)}`,
+				);
+			}
+			const change = serviceEvents(await rig.log()).filter((e) =>
+				e.includes('removed') || e.includes('links')
+			);
+			rig.note(`layout change, service: ${change.slice(-6).join('; ')}`);
+
+			await rig.stopServer();
+			const previous = rig.agent!;
+			const removedB = await outputOf(
+				rig.rpc,
+				rig.agent!,
+				`${AGENT} remove-layout --root ${b} --backing ${UNC} 2>&1`,
+			);
+			rig.note(`removed the link of ${b} as a boot would: ${removedB}`);
+			const logFrom = lines(await rig.log());
+			await restartService(rig);
+			rig.agent = await newSession(rig, previous);
+			const keptStart = await eventually(
+				async () =>
+					(await rig.log()).split('\n').slice(logFrom).some((l) =>
+						l.includes('starting the layout watch with the kept layout')
+					),
+				STEP,
+			);
+			rig.note(
+				`the restarted service started the kept layout's watch at once: ${keptStart}`,
+			);
+			if (!keptStart) {
+				rig.failures.push('the kept layout was not watched at start');
+			}
+			await sleep(3000);
+			const write = await rig.tryWrite(`${b}\\before-the-host.txt`);
+			const mkdir = await rig.tryMkdir(`${b}\\before-the-host`);
+			rig.note(
+				`before the host sent a secret, as SYSTEM: create a file ${write}, a directory ${mkdir}`,
+			);
+			if (write !== 'win32=5' || mkdir !== 'win32=5') {
+				rig.failures.push(
+					'the kept root took local writes before the host sent a secret',
+				);
+			}
+			await rig.serve(secret);
+			const remapAt = Date.now();
+			const remapped = await within(
+				rig.guest().map_share({ secret }),
+				120_000,
+			);
+			rig.note(
+				`the secret sent after the restart: ${since(remapAt)}: ${
+					answered(remapped)
+				}`,
+			);
+			const readsAgain = await eventually(
+				async () => (await rig.tryRead(`${b}\\project\\hello.txt`)) === 'ok',
+				STEP,
+			);
+			rig.note(`${b} reads the share again: ${readsAgain}`);
+			if (!readsAgain) {
+				rig.failures.push(`${b} does not read after the restart`);
+			}
+
+			const volume = await run(
+				`& '${AGENT}' prepare-volume --drive D 2>&1 | Out-String; "exit $LASTEXITCODE"`,
+			);
+			rig.note(`prepare-volume: ${volume.trim().replaceAll(/\r?\n/g, ' ')}`);
+			if (!volume.includes('"bindflt"') || !volume.includes('exit 0')) {
+				rig.failures.push(
+					'prepare-volume did not report bindflt allowed on D:',
+				);
+			}
+		}, true);
 	},
 });

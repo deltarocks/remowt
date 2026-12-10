@@ -171,7 +171,7 @@ impl Server<BifConfig> for Guest {
 			Mode::Fixed(Some(fixed)) if *fixed == layout => None,
 			Mode::Fixed(_) => {
 				return Ok(Err(Error::Invalid(
-					"the service's layout is set by its install flags (--layout-*); install it with --guestfs and no layout to set the layout from the host".to_owned(),
+					"the service's layout is set by its install flags (--layout-*); install it without --layout-* to set the layout from the host".to_owned(),
 				)));
 			}
 			Mode::Configurable => Some(Arc::new(layout)),
@@ -244,7 +244,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn an_agent_without_sbx_guestfs_cannot_be_configured() {
+	async fn an_agent_that_is_not_the_service_cannot_be_configured() {
 		assert_eq!(
 			Guest(None)
 				.configure_share(

@@ -1,7 +1,5 @@
 #![cfg_attr(not(any(windows, test)), allow(dead_code))]
 
-#[cfg(any(windows, test))]
-use std::ffi::OsString;
 use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -10,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 #[cfg(any(windows, test))]
-use crate::service::{Layout, ShareCommands, push};
+use crate::service::{Layout, ShareTarget};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Backing {
@@ -238,41 +236,17 @@ impl ShareLayout {
 	}
 
 	#[cfg(any(windows, test))]
-	fn layout_args(&self, verb: &str) -> Vec<OsString> {
-		let mut args = vec![OsString::from(verb)];
-		push(&mut args, "root", &self.root);
-		push(&mut args, "backing", self.unc());
-		for owned in &self.owned {
-			push(&mut args, "owned", owned);
-		}
-		args
-	}
-
-	#[cfg(any(windows, test))]
-	fn share_args(&self, verb: &str) -> Vec<OsString> {
-		let mut args = vec![OsString::from(verb)];
-		push(&mut args, "server", &self.backing.server);
-		push(&mut args, "share", &self.backing.share);
-		if let Some(port) = self.backing.port {
-			push(&mut args, "port", port.to_string());
-		}
-		push(&mut args, "user", &self.backing.user);
-		args
-	}
-
-	#[cfg(any(windows, test))]
-	pub(crate) fn layout(&self, program: &Path) -> Layout {
-		let mut watch = self.layout_args("watch");
-		watch.insert(1, OsString::from("--apply"));
+	pub(crate) fn layout(&self) -> Layout {
 		Layout {
-			program: program.to_owned(),
-			share: Some(ShareCommands {
-				map: self.share_args("map"),
-				unmap: self.share_args("unmap"),
+			root: PathBuf::from(&self.root),
+			backing: PathBuf::from(self.unc()),
+			owned: self.owned.clone(),
+			share: Some(ShareTarget {
+				server: self.backing.server.clone(),
+				share: self.backing.share.clone(),
+				port: self.backing.port,
+				user: self.backing.user.clone(),
 			}),
-			watch,
-			remove: self.layout_args("remove"),
-			backing: Some(PathBuf::from(self.unc())),
 		}
 	}
 }
@@ -614,7 +588,7 @@ mod tests {
 	}
 
 	#[test]
-	fn a_layout_is_normalized_and_turned_into_the_guestfs_commands() {
+	fn a_layout_is_normalized_and_turned_into_the_guest_layout() {
 		let layout = ShareLayout::checked(
 			"d:/ws/project",
 			backing(),
@@ -623,48 +597,19 @@ mod tests {
 		.expect("valid");
 		assert_eq!(layout.root, r"D:\ws\project");
 		assert_eq!(layout.owned, [r"target", r"crates\app\target"]);
-		let commands = layout.layout(Path::new(r"C:\sbx\sbx-guestfs.exe"));
-		let strings = |args: &[OsString]| -> Vec<String> {
-			args.iter()
-				.map(|a| a.to_string_lossy().into_owned())
-				.collect()
-		};
 		assert_eq!(
-			strings(&commands.watch),
-			[
-				"watch",
-				"--apply",
-				r"--root=D:\ws\project",
-				r"--backing=\\192.168.49.1\project",
-				"--owned=target",
-				r"--owned=crates\app\target",
-			]
-		);
-		assert_eq!(
-			strings(&commands.remove),
-			[
-				"remove",
-				r"--root=D:\ws\project",
-				r"--backing=\\192.168.49.1\project",
-				"--owned=target",
-				r"--owned=crates\app\target",
-			]
-		);
-		let share = commands.share.expect("share commands");
-		assert_eq!(
-			strings(&share.map),
-			[
-				"map",
-				"--server=192.168.49.1",
-				"--share=project",
-				"--port=8457",
-				"--user=remowt"
-			]
-		);
-		assert_eq!(strings(&share.unmap)[0], "unmap");
-		assert_eq!(
-			commands.backing,
-			Some(PathBuf::from(r"\\192.168.49.1\project"))
+			layout.layout(),
+			Layout {
+				root: PathBuf::from(r"D:\ws\project"),
+				backing: PathBuf::from(r"\\192.168.49.1\project"),
+				owned: vec!["target".to_owned(), r"crates\app\target".to_owned()],
+				share: Some(ShareTarget {
+					server: "192.168.49.1".to_owned(),
+					share: "project".to_owned(),
+					port: Some(8457),
+					user: "remowt".to_owned(),
+				}),
+			}
 		);
 		let without_port = ShareLayout::checked(
 			r"D:\p",
@@ -675,12 +620,8 @@ mod tests {
 			vec![],
 		)
 		.expect("valid")
-		.layout(Path::new("g"));
-		assert!(
-			!strings(&without_port.share.expect("share").map)
-				.iter()
-				.any(|a| a.starts_with("--port"))
-		);
+		.layout();
+		assert_eq!(without_port.share.expect("share").port, None);
 	}
 
 	#[test]

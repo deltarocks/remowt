@@ -3,19 +3,16 @@ use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Stdio;
 use std::time::Duration;
 
-use serde::Deserialize;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWriteExt as _, BufReader};
-use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
+use crate::guestfs::{Event, GuestLayout, Guestfs, Held, ShareSpec, Stops, bounded, os_code};
 use crate::share::{Secret, ShareState};
 use crate::share_layout::{Backing, LayoutStore, ShareLayout};
 use crate::share_watch::{ShareWatch, ShareWatcher, os_watcher};
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until};
 use tracing::{debug, info, warn};
 
 pub(crate) const RESTART: Duration = Duration::from_secs(10);
@@ -24,7 +21,7 @@ pub(crate) const LOCKOUT: Duration = Duration::from_secs(62);
 pub(crate) const REJECTED_RETRY: Duration = Duration::from_secs(65);
 pub(crate) const FAILURE_CACHE: Duration = Duration::from_secs(30);
 pub(crate) const APPLY_LIMIT: Duration = Duration::from_secs(90);
-const REMAP_WRITE: Duration = Duration::from_secs(5);
+const SMB_PORT: u16 = 445;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timing {
@@ -46,7 +43,6 @@ pub(crate) const TIMING: Timing = Timing {
 	failure_cache: FAILURE_CACHE,
 	apply_limit: APPLY_LIMIT,
 };
-const SECRET_ENV: &str = "SBX_GUESTFS_SECRET";
 
 #[derive(clap::Args, Clone, Debug, PartialEq)]
 pub(crate) struct ServiceArgs {
@@ -63,12 +59,11 @@ pub(crate) struct ServiceArgs {
 	pub log: Option<PathBuf>,
 	#[arg(
 		long,
-		help = "sbx-guestfs.exe, kept running as `watch --apply` with the share layout: the one below, or without it the one the host sends with configure_share, kept for the next start"
+		requires = "layout_backing",
+		help = "Keep this share layout's bind links; without it the service keeps the layout the host sends with configure_share, kept for the next start"
 	)]
-	pub guestfs: Option<PathBuf>,
-	#[arg(long, requires_all = ["guestfs", "layout_backing"])]
 	pub layout_root: Option<PathBuf>,
-	#[arg(long, requires_all = ["guestfs", "layout_root"])]
+	#[arg(long, requires = "layout_root")]
 	pub layout_backing: Option<PathBuf>,
 	#[arg(
 		long,
@@ -97,18 +92,43 @@ pub(crate) fn push(out: &mut Vec<OsString>, name: &str, value: impl AsRef<OsStr>
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ShareCommands {
-	pub map: Vec<OsString>,
-	pub unmap: Vec<OsString>,
+pub(crate) struct ShareTarget {
+	pub server: String,
+	pub share: String,
+	pub port: Option<u16>,
+	pub user: String,
+}
+
+impl ShareTarget {
+	fn spec(&self, secret: String) -> ShareSpec {
+		ShareSpec {
+			server: self.server.clone(),
+			share: self.share.clone(),
+			port: self.port.unwrap_or(SMB_PORT),
+			user: self.user.clone(),
+			secret,
+			mount: None,
+		}
+	}
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Layout {
-	pub program: PathBuf,
-	pub share: Option<ShareCommands>,
-	pub watch: Vec<OsString>,
-	pub remove: Vec<OsString>,
-	pub backing: Option<PathBuf>,
+	pub root: PathBuf,
+	pub backing: PathBuf,
+	pub owned: Vec<String>,
+	pub share: Option<ShareTarget>,
+}
+
+impl Layout {
+	fn guest(&self) -> GuestLayout {
+		GuestLayout {
+			root: self.root.clone(),
+			backing: self.backing.clone(),
+			owned: self.owned.clone(),
+			local: None,
+		}
+	}
 }
 
 impl ServiceArgs {
@@ -122,7 +142,6 @@ impl ServiceArgs {
 		flag("serial", self.serial.as_deref().map(OsStr::new));
 		flag("pipe", self.pipe.as_deref().map(OsStr::new));
 		flag("log", self.log.as_deref().map(Path::as_os_str));
-		flag("guestfs", self.guestfs.as_deref().map(Path::as_os_str));
 		flag(
 			"layout-root",
 			self.layout_root.as_deref().map(Path::as_os_str),
@@ -143,53 +162,20 @@ impl ServiceArgs {
 	}
 
 	pub(crate) fn layout(&self) -> Option<Layout> {
-		let program = self.guestfs.clone()?;
-		let root = self.layout_root.as_ref()?;
-		let mut args: Vec<OsString> = Vec::new();
-		push(&mut args, "root", root);
-		if let Some(backing) = &self.layout_backing {
-			push(&mut args, "backing", backing);
-		}
-		for owned in &self.layout_owned {
-			push(&mut args, "owned", owned);
-		}
-		let watch = ["watch", "--apply"]
-			.into_iter()
-			.map(OsString::from)
-			.chain(args.clone())
-			.collect();
-		let remove = std::iter::once(OsString::from("remove"))
-			.chain(args)
-			.collect();
-		let share = self.share_server.as_ref().map(|server| {
-			let mut args = Vec::new();
-			push(&mut args, "server", server);
-			if let Some(share) = &self.share_name {
-				push(&mut args, "share", share);
-			}
-			if let Some(port) = self.share_port {
-				push(&mut args, "port", port.to_string());
-			}
-			if let Some(user) = &self.share_user {
-				push(&mut args, "user", user);
-			}
-			let command = |verb: &str| {
-				[OsString::from(verb)]
-					.into_iter()
-					.chain(args.clone())
-					.collect()
-			};
-			ShareCommands {
-				map: command("map"),
-				unmap: command("unmap"),
-			}
-		});
+		let share = match &self.share_server {
+			Some(server) => Some(ShareTarget {
+				server: server.clone(),
+				share: self.share_name.clone()?,
+				port: self.share_port,
+				user: self.share_user.clone()?,
+			}),
+			None => None,
+		};
 		Some(Layout {
-			program,
+			root: self.layout_root.clone()?,
+			backing: self.layout_backing.clone()?,
+			owned: self.layout_owned.clone(),
 			share,
-			watch,
-			remove,
-			backing: self.layout_backing.clone(),
 		})
 	}
 
@@ -210,103 +196,40 @@ impl ServiceArgs {
 	}
 }
 
-#[derive(Deserialize, Debug, PartialEq)]
-#[serde(tag = "event", rename_all = "kebab-case")]
-pub(crate) enum GuestfsEvent {
-	Applied {
-		api: String,
-		#[serde(default)]
-		kept: Option<bool>,
-	},
-	Changed {
-		kind: String,
-		paths: Vec<PathBuf>,
-	},
-	Remade {
-		dir: PathBuf,
-	},
-	Error {
-		message: String,
-	},
-	ApplyFailed {
-		code: Option<i64>,
-		message: String,
-	},
-	ShareLost {
-		backing: PathBuf,
-		code: Option<i64>,
-		message: String,
-		#[serde(default)]
-		started_ms: Option<u64>,
-	},
-}
-
-fn log_output(program: &Path, line: &str) {
-	match serde_json::from_str::<GuestfsEvent>(line) {
-		Ok(GuestfsEvent::Applied {
-			api,
-			kept: Some(true),
-		}) => info!(api = %api, "sbx-guestfs kept the bind links in place"),
-		Ok(GuestfsEvent::Applied { api, .. }) => {
-			info!(api = %api, "sbx-guestfs made the bind links")
+fn log_event(event: &Event) {
+	match event {
+		Event::Applied { api, kept: true } => {
+			info!(api = %api, "the layout watch kept the bind links in place")
 		}
-		Ok(GuestfsEvent::ApplyFailed { code, message }) => warn!(
+		Event::Applied { api, .. } => info!(api = %api, "the layout watch made the bind links"),
+		Event::ApplyFailed { code, message } => warn!(
 			?code,
 			message = %message,
-			"sbx-guestfs could not apply the layout"
+			"the layout watch could not apply the layout"
 		),
-		Ok(GuestfsEvent::Changed { kind, paths }) => {
+		Event::Changed { kind, paths } => {
 			debug!(kind = %kind, ?paths, "an owned directory changed")
 		}
-		Ok(GuestfsEvent::Remade { dir }) => warn!(
+		Event::Remade { dir } => warn!(
 			dir = %dir.display(),
-			"sbx-guestfs made an owned directory again; changes made meanwhile were not reported"
+			"the layout watch made an owned directory again; changes made meanwhile were not reported"
 		),
-		Ok(GuestfsEvent::Error { message }) => {
-			warn!(message = %message, "sbx-guestfs reported an error")
+		Event::Error { message } => {
+			warn!(message = %message, "the layout watch reported an error")
 		}
-		Ok(GuestfsEvent::ShareLost {
+		Event::ShareLost {
 			backing,
 			code,
 			message,
 			started_ms,
-		}) => warn!(
+		} => warn!(
 			backing = %backing.display(),
 			?code,
-			?started_ms,
+			started_ms,
 			message = %message,
-			"sbx-guestfs reports the share lost"
+			"the layout watch reports the share lost"
 		),
-		Err(_) => info!("{}: {line}", program.display()),
 	}
-}
-
-async fn relay(stream: Option<impl AsyncRead + Unpin>, program: &Path, errors: bool) {
-	let Some(stream) = stream else {
-		return;
-	};
-	let mut lines = BufReader::new(stream).lines();
-	while let Ok(Some(line)) = lines.next_line().await {
-		if errors {
-			warn!("{}: {line}", program.display());
-		} else {
-			log_output(program, &line);
-		}
-	}
-}
-
-#[cfg(windows)]
-fn job_for(
-	child: &tokio::process::Child,
-	program: &Path,
-) -> Option<remowt_endpoints::subprocess::job::Job> {
-	let job = remowt_endpoints::subprocess::job::Job::new()
-		.inspect_err(|e| warn!("no job object for {}: {e}", program.display()))
-		.ok()?;
-	if let Err(e) = job.assign(child) {
-		warn!("{} runs outside the job object: {e}", program.display());
-	}
-	Some(job)
 }
 
 const CONNECTED_WITH_ANOTHER_PASSWORD: i64 = 1219;
@@ -314,242 +237,219 @@ const INVALID_PASSWORD: i64 = 86;
 const LOGON_FAILURE: i64 = 1326;
 const LOCKED_OUT: i64 = 1909;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Source {
-	Coded,
-	Unstructured,
-	Local,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 struct Failure {
-	source: Source,
 	code: Option<i64>,
 	message: String,
 }
 
-impl Failure {
-	fn local(message: String) -> Self {
-		Self {
-			source: Source::Local,
-			code: None,
-			message,
-		}
-	}
-}
-
-#[derive(Deserialize)]
-struct FailedLine {
-	code: Option<i64>,
-	failed: String,
-	message: String,
-}
-
-async fn finished(
-	program: &Path,
-	args: &[OsString],
-	secret: Option<&str>,
-	what: &str,
+async fn called<T: Send + 'static>(
+	what: &'static str,
 	bound: Duration,
-) -> Result<String, Failure> {
-	let mut command = Command::new(program);
-	command
-		.args(args)
-		.stdin(Stdio::null())
-		.stdout(Stdio::piped())
-		.stderr(Stdio::piped())
-		.kill_on_drop(true);
-	if let Some(secret) = secret {
-		command.env(SECRET_ENV, secret);
-	}
-	let child = command
-		.spawn()
-		.map_err(|e| Failure::local(format!("starting {}: {e}", program.display())))?;
-	#[cfg(windows)]
-	let _job = job_for(&child, program);
-	let output = timeout(bound, child.wait_with_output())
-		.await
-		.map_err(|_| {
-			Failure::local(format!(
-				"{what} did not finish within {bound:?} and was stopped"
-			))
-		})?
-		.map_err(|e| Failure::local(format!("waiting for {}: {e}", program.display())))?;
-	let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-	let stderr = String::from_utf8_lossy(&output.stderr);
-	if !output.status.success() {
-		let coded = stdout
-			.lines()
-			.find_map(|line| serde_json::from_str::<FailedLine>(line).ok());
-		return Err(match coded {
-			Some(line) => Failure {
-				source: Source::Coded,
-				code: line.code,
+	call: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, Failure> {
+	match bounded(what, bound, call).await {
+		Ok(Ok(value)) => Ok(value),
+		Ok(Err(error)) => {
+			let code = os_code(&error);
+			Err(Failure {
+				code,
 				message: format!(
-					"sbx-guestfs {} failed ({}): {}",
-					line.failed,
-					line.code
-						.map_or_else(|| "no code".to_owned(), |code| code.to_string()),
-					line.message
+					"{what} failed ({}): {error:#}",
+					code.map_or_else(|| "no code".to_owned(), |code| code.to_string())
 				),
-			},
-			None => Failure {
-				source: Source::Unstructured,
-				code: None,
-				message: format!(
-					"sbx-guestfs older than 912fb3f7: {what} failed ({}) without its error line: {}",
-					output.status,
-					stderr.trim()
-				),
-			},
-		});
+			})
+		}
+		Err(_) => Err(Failure {
+			code: None,
+			message: format!(
+				"{what} did not finish within {bound:?}; the service stopped waiting and left it to end on its own"
+			),
+		}),
 	}
-	for line in stderr.lines() {
-		warn!("{}: {line}", program.display());
-	}
-	Ok(stdout)
 }
 
-async fn cancelled(program: &Path, share: &ShareCommands, bound: Duration) {
-	match finished(program, &share.unmap, None, "sbx-guestfs unmap", bound).await {
-		Ok(_) => info!("cancelled the share's connection"),
+async fn cancelled(guestfs: &Arc<dyn Guestfs>, target: &ShareTarget, bound: Duration) {
+	let guestfs = guestfs.clone();
+	let spec = target.spec(String::new());
+	match called("unmap", bound, move || guestfs.unmap(&spec)).await {
+		Ok(()) => info!("cancelled the share's connection"),
 		Err(e) => warn!("cancelling the share's connection failed: {}", e.message),
 	}
 }
 
+#[derive(Clone)]
+struct InFlight(Arc<watch::Sender<HashMap<String, usize>>>);
+
+struct Flying {
+	flight: InFlight,
+	secret: String,
+}
+
+impl InFlight {
+	fn new() -> Self {
+		Self(Arc::new(watch::channel(HashMap::new()).0))
+	}
+
+	fn start(&self, secret: &str) -> Flying {
+		self.0
+			.send_modify(|running| *running.entry(secret.to_owned()).or_default() += 1);
+		Flying {
+			flight: self.clone(),
+			secret: secret.to_owned(),
+		}
+	}
+
+	fn running(&self, secret: &str) -> bool {
+		self.0.borrow().contains_key(secret)
+	}
+
+	fn subscribe(&self) -> watch::Receiver<HashMap<String, usize>> {
+		self.0.subscribe()
+	}
+}
+
+impl Drop for Flying {
+	fn drop(&mut self) {
+		self.flight.0.send_modify(|running| {
+			if let Some(count) = running.get_mut(&self.secret) {
+				*count -= 1;
+				if *count == 0 {
+					running.remove(&self.secret);
+				}
+			}
+		});
+	}
+}
+
 async fn mapped(
-	program: &Path,
-	share: &ShareCommands,
+	guestfs: &Arc<dyn Guestfs>,
+	target: &ShareTarget,
 	secret: &str,
 	bound: Duration,
+	flights: &InFlight,
 ) -> Result<String, Failure> {
-	let map = || finished(program, &share.map, Some(secret), "sbx-guestfs map", bound);
-	let stdout = match map().await {
+	let map = || {
+		info!("starting a map of the share");
+		let guestfs = guestfs.clone();
+		let spec = target.spec(secret.to_owned());
+		let flying = flights.start(secret);
+		called("map", bound, move || {
+			let _flying = flying;
+			guestfs.map(&spec)
+		})
+	};
+	let root = match map().await {
 		Err(e) if e.code == Some(CONNECTED_WITH_ANOTHER_PASSWORD) => {
 			info!(
 				"the share is connected with another password, cancelling that connection: {}",
 				e.message
 			);
-			cancelled(program, share, bound).await;
+			cancelled(guestfs, target, bound).await;
 			map().await?
 		}
 		outcome => outcome?,
 	};
-	Ok(stdout
-		.lines()
-		.find_map(|line| {
-			let value: serde_json::Value = serde_json::from_str(line).ok()?;
-			Some(value.get("mapped")?.as_str()?.to_owned())
-		})
-		.unwrap_or_else(|| stdout.trim().to_owned()))
+	Ok(root.display().to_string())
 }
 
 enum WatchEvent {
 	Applied,
-	ApplyFailed {
-		code: Option<i64>,
-		message: String,
-	},
-	ShareLost {
-		code: Option<i64>,
-		started_ms: Option<u64>,
-	},
-	Ended {
-		applied: bool,
-	},
+	ApplyFailed { code: Option<i64>, message: String },
+	ShareLost { code: Option<i64>, started_ms: u64 },
+	Ended { applied: bool },
 }
 
 async fn watched(
+	guestfs: &Arc<dyn Guestfs>,
 	layout: &Layout,
+	timing: Timing,
 	events: &mpsc::UnboundedSender<WatchEvent>,
-	remaps: &mut watch::Receiver<String>,
+	remaps: &mut watch::Receiver<()>,
+	stops: &Stops,
 ) -> bool {
-	let spawned = Command::new(&layout.program)
-		.args(&layout.watch)
-		.stdin(Stdio::piped())
-		.stdout(Stdio::piped())
-		.stderr(Stdio::piped())
-		.kill_on_drop(true)
-		.spawn();
-	let mut child = match spawned {
-		Ok(child) => child,
+	let (sender, receiver) = std::sync::mpsc::channel();
+	let started = {
+		let guestfs = guestfs.clone();
+		let guest = layout.guest();
+		called("starting the layout watch", timing.map_timeout, move || {
+			guestfs.watch(guest, sender)
+		})
+		.await
+	};
+	let held = match started {
+		Ok(watch) => Held::new(watch, stops.clone()),
 		Err(e) => {
-			warn!("starting {} failed: {e}", layout.program.display());
+			warn!("{}", e.message);
 			return false;
 		}
 	};
-	#[cfg(windows)]
-	let _job = job_for(&child, &layout.program);
-	let mut stdin = child.stdin.take();
-	let stdout = child.stdout.take().expect("piped");
-	let mut lines = BufReader::new(stdout).lines();
-	let stderr = relay(child.stderr.take(), &layout.program, true);
-	tokio::pin!(stderr);
-	let mut stderr_open = true;
+	let (forward, mut received) = mpsc::unbounded_channel();
+	let forwarding = std::thread::Builder::new()
+		.name("guestfs watch events".to_owned())
+		.spawn(move || {
+			for event in receiver {
+				if forward.send(event).is_err() {
+					return;
+				}
+			}
+		});
+	if let Err(e) = forwarding {
+		warn!("starting the layout watch's event thread failed: {e}");
+		return false;
+	}
 	let mut applied = false;
 	loop {
 		tokio::select! {
-			line = lines.next_line() => {
-				let Ok(Some(line)) = line else {
+			event = received.recv() => {
+				let Some(event) = event else {
 					break;
 				};
-				log_output(&layout.program, &line);
-				match serde_json::from_str::<GuestfsEvent>(&line) {
-					Ok(GuestfsEvent::Applied { .. }) => {
+				log_event(&event);
+				let event = match event {
+					Event::Applied { .. } => {
 						applied = true;
-						let _ = events.send(WatchEvent::Applied);
+						WatchEvent::Applied
 					}
-					Ok(GuestfsEvent::ApplyFailed { code, message }) => {
-						let _ = events.send(WatchEvent::ApplyFailed { code, message });
-					}
-					Ok(GuestfsEvent::ShareLost { code, started_ms, .. }) => {
-						let _ = events.send(WatchEvent::ShareLost { code, started_ms });
-					}
-					_ => {}
-				}
+					Event::ApplyFailed { code, message } => WatchEvent::ApplyFailed {
+						code: code.map(i64::from),
+						message,
+					},
+					Event::ShareLost { code, started_ms, .. } => WatchEvent::ShareLost {
+						code: code.map(i64::from),
+						started_ms,
+					},
+					_ => continue,
+				};
+				let _ = events.send(event);
 			}
-			() = &mut stderr, if stderr_open => stderr_open = false,
-			Ok(()) = remaps.changed(), if stdin.is_some() => {
-				let line = format!("{}\n", *remaps.borrow_and_update());
-				let mut writer = stdin.take().expect("stdin is open");
-				match timeout(REMAP_WRITE, writer.write_all(line.as_bytes())).await {
-					Ok(Ok(())) => stdin = Some(writer),
-					Ok(Err(e)) => warn!(
-						"telling {} of the new mapping failed: {e}",
-						layout.program.display()
-					),
-					Err(_) => warn!(
-						"{} did not read the new mapping on stdin within {REMAP_WRITE:?}, so it is older than 827eaa0f; it is no longer told of new mappings and learns of them from its next share check",
-						layout.program.display()
-					),
-				}
-			}
+			Ok(()) = remaps.changed() => held.remapped(),
 		}
 	}
-	let status = child.wait().await;
-	warn!("{} ended ({status:?})", layout.program.display());
+	warn!("the layout watch ended");
 	applied
 }
 
 async fn keep_watching(
+	guestfs: Arc<dyn Guestfs>,
 	layout: Layout,
+	timing: Timing,
 	events: mpsc::UnboundedSender<WatchEvent>,
-	mut remaps: watch::Receiver<String>,
-	restart: Duration,
+	mut remaps: watch::Receiver<()>,
+	stops: Stops,
 ) {
 	loop {
-		let applied = watched(&layout, &events, &mut remaps).await;
+		let applied = watched(&guestfs, &layout, timing, &events, &mut remaps, &stops).await;
 		if events.send(WatchEvent::Ended { applied }).is_err() {
 			return;
 		}
-		sleep(restart).await;
+		sleep(timing.restart).await;
 	}
 }
 
 enum Credential {
 	Rejected,
 	LockedOut,
-	Misconfigured,
 	Other,
 }
 
@@ -558,14 +458,6 @@ fn credential(code: Option<i64>) -> Credential {
 		Some(INVALID_PASSWORD | LOGON_FAILURE) => Credential::Rejected,
 		Some(LOCKED_OUT) => Credential::LockedOut,
 		_ => Credential::Other,
-	}
-}
-
-fn classified(failure: &Failure) -> Credential {
-	match failure.source {
-		Source::Unstructured => Credential::Misconfigured,
-		Source::Coded => credential(failure.code),
-		Source::Local => Credential::Other,
 	}
 }
 
@@ -583,7 +475,6 @@ struct Keeper {
 	rejected: HashMap<String, Instant>,
 	refused: u64,
 	resend: Option<u64>,
-	stalled: Option<u64>,
 	mapped: Option<(Secret, String)>,
 	lost: bool,
 	applied: bool,
@@ -594,6 +485,8 @@ struct Keeper {
 	last_try: Option<(String, Instant)>,
 	settled: Option<Instant>,
 	mapped_ms: Option<u64>,
+	flights: InFlight,
+	held: u64,
 }
 
 fn now_ms() -> u64 {
@@ -611,7 +504,6 @@ impl Keeper {
 			rejected: HashMap::new(),
 			refused: 0,
 			resend: None,
-			stalled: None,
 			mapped: None,
 			lost: false,
 			applied: false,
@@ -622,6 +514,8 @@ impl Keeper {
 			last_try: None,
 			settled: None,
 			mapped_ms: None,
+			flights: InFlight::new(),
+			held: 0,
 		}
 	}
 
@@ -707,10 +601,17 @@ impl Keeper {
 			return Some(Instant::now());
 		}
 		let latest = self.latest.clone()?;
-		if self
-			.stalled
-			.is_some_and(|stalled| stalled >= latest.generation)
-		{
+		if self.flights.running(&latest.value) {
+			if latest.generation > self.held {
+				self.held = latest.generation;
+				info!(
+					"a map with this password the service stopped waiting for still runs; it is tried again once that call returns"
+				);
+				self.share.failed(
+					latest.generation,
+					"a map with this password from before still runs; it is tried again once that call returns".to_owned(),
+				);
+			}
 			return None;
 		}
 		let mut at = Instant::now();
@@ -744,15 +645,19 @@ impl Keeper {
 		Some(at)
 	}
 
-	fn start(&mut self, program: &Path, commands: &ShareCommands) -> (Option<String>, Operation) {
-		let program = program.to_owned();
-		let commands = commands.clone();
+	fn start(
+		&mut self,
+		guestfs: &Arc<dyn Guestfs>,
+		target: &ShareTarget,
+	) -> (Option<String>, Operation) {
+		let guestfs = guestfs.clone();
+		let target = target.clone();
 		let bound = self.timing.map_timeout;
 		if std::mem::take(&mut self.cancel) {
 			return (
 				None,
 				Box::pin(async move {
-					cancelled(&program, &commands, bound).await;
+					cancelled(&guestfs, &target, bound).await;
 					Done::Cancelled
 				}),
 			);
@@ -760,10 +665,11 @@ impl Keeper {
 		self.resend = None;
 		self.locked_until = None;
 		let secret = self.latest.clone().expect("a secret to map");
+		let flights = self.flights.clone();
 		(
 			Some(secret.value.clone()),
 			Box::pin(async move {
-				let outcome = mapped(&program, &commands, &secret.value, bound).await;
+				let outcome = mapped(&guestfs, &target, &secret.value, bound, &flights).await;
 				Done::Mapped(secret, outcome)
 			}),
 		)
@@ -790,6 +696,9 @@ impl Keeper {
 				true
 			}
 			Err(failure) => {
+				if self.flights.running(&secret.value) {
+					self.held = self.held.max(generation);
+				}
 				if self
 					.mapped
 					.as_ref()
@@ -798,14 +707,7 @@ impl Keeper {
 					self.mapped = None;
 					self.lost = false;
 				}
-				match classified(&failure) {
-					Credential::Misconfigured => {
-						warn!(
-							"sbx-guestfs is older than 912fb3f7, so the service cannot tell why the map failed; it maps again only when the host sends a password: {}",
-							failure.message
-						);
-						self.stalled = Some(generation);
-					}
+				match credential(failure.code) {
 					Credential::Rejected => {
 						warn!(
 							"the share rejected the password, trying it again in {:?} unless the host sends another: {}",
@@ -869,10 +771,7 @@ impl Keeper {
 				}
 			}
 			WatchEvent::ShareLost { code, started_ms } => {
-				let stale = match started_ms {
-					Some(started) => self.mapped_ms.is_some_and(|mapped| started < mapped),
-					None => self.settled.is_some_and(|settled| Instant::now() < settled),
-				};
+				let stale = self.mapped_ms.is_some_and(|mapped| started_ms < mapped);
 				if busy || stale {
 					info!(
 						?code,
@@ -904,7 +803,7 @@ impl Keeper {
 						}
 						self.dropped();
 					}
-					Credential::Misconfigured | Credential::Other => {
+					Credential::Other => {
 						if !self.lost {
 							info!("the share is lost, mapping it again with the same password");
 						}
@@ -924,17 +823,23 @@ impl Keeper {
 	}
 }
 
-pub(crate) async fn keep_layout(layout: Layout, share: Arc<ShareState>, timing: Timing) {
-	keep_layout_watching(layout, share, timing, os_watcher()).await;
+pub(crate) async fn keep_layout(
+	guestfs: Arc<dyn Guestfs>,
+	layout: Layout,
+	share: Arc<ShareState>,
+	timing: Timing,
+) {
+	keep_layout_watching(guestfs, layout, share, timing, os_watcher()).await;
 }
 
 pub(crate) async fn keep_layout_watching(
+	guestfs: Arc<dyn Guestfs>,
 	layout: Layout,
 	share: Arc<ShareState>,
 	timing: Timing,
 	watcher: ShareWatcher,
 ) {
-	keep_layout_while(layout, share, timing, watcher, Kept::default()).await;
+	keep_layout_while(guestfs, layout, share, timing, watcher, Kept::default()).await;
 }
 
 #[derive(Default)]
@@ -942,6 +847,7 @@ struct Kept {
 	layout: Option<Arc<ShareLayout>>,
 	early: bool,
 	stop: Option<watch::Receiver<bool>>,
+	stops: Stops,
 }
 
 impl Kept {
@@ -954,21 +860,36 @@ impl Kept {
 	}
 }
 
+async fn watch_only(guestfs: Arc<dyn Guestfs>, layout: Layout, timing: Timing) {
+	let (events, mut drained) = mpsc::unbounded_channel();
+	let (_remaps, remapped) = watch::channel(());
+	let watching = keep_watching(guestfs, layout, timing, events, remapped, Stops::default());
+	tokio::pin!(watching);
+	loop {
+		tokio::select! {
+			() = &mut watching => return,
+			Some(_) = drained.recv() => {}
+		}
+	}
+}
+
 async fn keep_layout_while(
+	guestfs: Arc<dyn Guestfs>,
 	layout: Layout,
 	share: Arc<ShareState>,
 	timing: Timing,
 	watcher: ShareWatcher,
 	mut kept: Kept,
 ) {
-	let Some(commands) = layout.share.clone() else {
-		return supervise(layout.program, layout.watch, timing.restart).await;
+	let Some(target) = layout.share.clone() else {
+		return watch_only(guestfs, layout, timing).await;
 	};
 	info!("waiting for the host to send the share's secret");
 	let mut secrets = share.secrets();
 	let (events, mut watch_events) = mpsc::unbounded_channel();
-	let (remaps, _) = watch::channel(String::new());
+	let (remaps, _) = watch::channel(());
 	let mut keeper = Keeper::new(share, timing);
+	let mut flights = keeper.flights.subscribe();
 	let initial = secrets.borrow_and_update().clone();
 	if !kept.foreign(initial.as_ref()) {
 		keeper.secret(initial);
@@ -976,13 +897,15 @@ async fn keep_layout_while(
 	let mut watching: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = None;
 	if kept.early {
 		info!(
-			"starting sbx-guestfs watch with the kept layout, so its root refuses local writes before the host maps the share"
+			"starting the layout watch with the kept layout, so its root refuses local writes before the host maps the share"
 		);
 		watching = Some(Box::pin(keep_watching(
+			guestfs.clone(),
 			layout.clone(),
+			timing,
 			events.clone(),
 			remaps.subscribe(),
-			timing.restart,
+			kept.stops.clone(),
 		)));
 	}
 	let mut share_watch: Option<ShareWatch> = None;
@@ -1012,25 +935,24 @@ async fn keep_layout_while(
 				}
 			}
 			Some(event) = watch_events.recv() => keeper.watched(event, running.is_some()),
+			Ok(()) = flights.changed() => {}
 			done = async { running.as_mut().expect("an operation runs").1.as_mut().await }, if running.is_some() => {
 				running = None;
 				if keeper.done(done) {
-					if let Some((_, root)) = &keeper.mapped {
-						remaps.send_replace(serde_json::json!({ "mapped": root }).to_string());
-					}
-					if let Some(backing) = &layout.backing {
-						share_watch = Some(ShareWatch::open(
-							backing.clone(),
-							timing.restart,
-							watcher.clone(),
-						));
-					}
+					remaps.send_replace(());
+					share_watch = Some(ShareWatch::open(
+						layout.backing.clone(),
+						timing.restart,
+						watcher.clone(),
+					));
 					if watching.is_none() {
 						watching = Some(Box::pin(keep_watching(
+							guestfs.clone(),
 							layout.clone(),
+							timing,
 							events.clone(),
 							remaps.subscribe(),
-							timing.restart,
+							kept.stops.clone(),
 						)));
 					}
 				}
@@ -1045,7 +967,7 @@ async fn keep_layout_while(
 				if let Some(open) = share_watch.take() {
 					open.close().await;
 				}
-				running = Some(keeper.start(&layout.program, &commands));
+				running = Some(keeper.start(&guestfs, &target));
 			}
 			() = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => keeper.overdue(),
 			() = async { let _ = kept.stop.as_mut().expect("a stop").wait_for(|stopped| *stopped).await; }, if kept.stop.is_some() => {
@@ -1058,27 +980,28 @@ async fn keep_layout_while(
 	}
 }
 
-async fn torn_down(program: &Path, old: &ShareLayout, timing: Timing) {
-	let layout = old.layout(program);
-	match finished(
-		program,
-		&layout.remove,
-		None,
-		"sbx-guestfs remove",
-		timing.map_timeout,
-	)
-	.await
-	{
-		Ok(out) => info!(root = %old.root, "removed the old layout's links: {}", out.trim()),
+async fn torn_down(guestfs: &Arc<dyn Guestfs>, old: &ShareLayout, timing: Timing, stops: &Stops) {
+	stops.waited().await;
+	let layout = old.layout();
+	let removed = {
+		let guestfs = guestfs.clone();
+		let guest = layout.guest();
+		called("removing the layout", timing.map_timeout, move || {
+			guestfs.remove(&guest)
+		})
+		.await
+	};
+	match removed {
+		Ok(removed) => info!(root = %old.root, removed, "removed the old layout's links"),
 		Err(e) => warn!(root = %old.root, "removing the old layout's links failed: {}", e.message),
 	}
-	if let Some(commands) = &layout.share {
-		cancelled(program, commands, timing.map_timeout).await;
+	if let Some(target) = &layout.share {
+		cancelled(guestfs, target, timing.map_timeout).await;
 	}
 }
 
 pub(crate) async fn keep_share(
-	program: PathBuf,
+	guestfs: Arc<dyn Guestfs>,
 	kept: Option<ShareLayout>,
 	share: Arc<ShareState>,
 	store: Option<LayoutStore>,
@@ -1086,6 +1009,7 @@ pub(crate) async fn keep_share(
 	watcher: ShareWatcher,
 ) {
 	let mut secrets = share.secrets();
+	let stops = Stops::default();
 	let mut current = kept.map(Arc::new);
 	let mut early = current.is_some();
 	share.set_current(current.clone());
@@ -1107,7 +1031,7 @@ pub(crate) async fn keep_share(
 		{
 			if let Some(old) = current.take() {
 				info!(from = %old.root, to = %wanted.root, "the host changed the share layout, removing the old one");
-				torn_down(&program, &old, timing).await;
+				torn_down(&guestfs, &old, timing, &stops).await;
 			}
 			info!(
 				root = %wanted.root,
@@ -1136,7 +1060,8 @@ pub(crate) async fn keep_share(
 		};
 		let (stop, stopping) = watch::channel(false);
 		let running = keep_layout_while(
-			layout.layout(&program),
+			guestfs.clone(),
+			layout.layout(),
 			share.clone(),
 			timing,
 			watcher.clone(),
@@ -1144,6 +1069,7 @@ pub(crate) async fn keep_share(
 				layout: Some(layout.clone()),
 				early,
 				stop: Some(stopping),
+				stops: stops.clone(),
 			},
 		);
 		tokio::pin!(running);
@@ -1170,52 +1096,8 @@ pub(crate) async fn keep_share(
 	}
 }
 
-pub(crate) async fn supervise(program: PathBuf, args: Vec<OsString>, restart: Duration) {
-	#[cfg(windows)]
-	let job = remowt_endpoints::subprocess::job::Job::new()
-		.inspect_err(|e| warn!("no job object for {}: {e}", program.display()))
-		.ok();
-	loop {
-		let spawned = Command::new(&program)
-			.args(&args)
-			.stdin(Stdio::null())
-			.stdout(Stdio::piped())
-			.stderr(Stdio::piped())
-			.kill_on_drop(true)
-			.spawn();
-		match spawned {
-			Ok(mut child) => {
-				#[cfg(windows)]
-				if let Some(job) = &job
-					&& let Err(e) = job.assign(&child)
-				{
-					warn!("{} runs outside the job object: {e}", program.display());
-				}
-				let stdout = child.stdout.take();
-				let stderr = child.stderr.take();
-				let (status, (), ()) = tokio::join!(
-					child.wait(),
-					relay(stdout, &program, false),
-					relay(stderr, &program, true)
-				);
-				warn!(
-					"{} ended ({status:?}), starting it again in {restart:?}",
-					program.display()
-				);
-			}
-			Err(e) => warn!(
-				"starting {} failed, trying again in {restart:?}: {e}",
-				program.display()
-			),
-		}
-		sleep(restart).await;
-	}
-}
-
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-	use std::os::unix::fs::PermissionsExt as _;
-
 	use bifrostlink::Rtt;
 	use clap::Parser;
 	use remowt_link_shared::generated::remowt::guest::Error as GuestError;
@@ -1227,6 +1109,7 @@ mod tests {
 	use tokio::time::timeout;
 
 	use super::*;
+	use crate::guestfs::Watching;
 	use crate::share::Guest;
 
 	#[derive(Parser)]
@@ -1239,10 +1122,6 @@ mod tests {
 		Cli::try_parse_from(std::iter::once("service").chain(args.iter().copied())).map(|c| c.args)
 	}
 
-	fn strings(args: &[OsString]) -> Vec<&str> {
-		args.iter().map(|a| a.to_str().expect("utf-8")).collect()
-	}
-
 	#[test]
 	fn the_arguments_survive_the_service_command_line() {
 		let args = parse(&[
@@ -1250,8 +1129,6 @@ mod tests {
 			"org.remowt.agent",
 			"--log",
 			r"C:\Windows\Temp\remowt agent.log",
-			"--guestfs",
-			r"C:\sbx\sbx-guestfs.exe",
 			"--layout-root",
 			r"D:\ws\project",
 			"--layout-backing=-backing",
@@ -1280,66 +1157,44 @@ mod tests {
 			None,
 			"a backing other than \\\\server\\share has no share layout"
 		);
-		assert_eq!(layout.program, PathBuf::from(r"C:\sbx\sbx-guestfs.exe"));
 		assert_eq!(
-			strings(&layout.watch),
-			[
-				"watch",
-				"--apply",
-				r"--root=D:\ws\project",
-				"--backing=-backing",
-				"--owned=target",
-				"--owned=a,b",
-			]
-		);
-		let share = layout.share.expect("a share");
-		let args = [
-			"--server=10.0.2.2",
-			"--share=ws",
-			"--port=4450",
-			"--user=vm",
-		];
-		assert_eq!(strings(&share.map), [&["map"][..], &args].concat());
-		assert_eq!(strings(&share.unmap), [&["unmap"][..], &args].concat());
-		assert_eq!(
-			strings(&layout.remove),
-			[
-				"remove",
-				r"--root=D:\ws\project",
-				"--backing=-backing",
-				"--owned=target",
-				"--owned=a,b",
-			]
+			layout,
+			Layout {
+				root: PathBuf::from(r"D:\ws\project"),
+				backing: PathBuf::from("-backing"),
+				owned: vec!["target".to_owned(), "a,b".to_owned()],
+				share: Some(ShareTarget {
+					server: "10.0.2.2".to_owned(),
+					share: "ws".to_owned(),
+					port: Some(4450),
+					user: "vm".to_owned(),
+				}),
+			}
 		);
 		assert_eq!(parse(&["--pipe", "remowt"]).expect("parsed").layout(), None);
 	}
 
 	#[test]
-	fn a_service_may_have_sbx_guestfs_and_no_layout() {
+	fn a_service_may_have_no_layout() {
 		let args = parse(&[
 			"--serial",
 			"org.remowt.agent",
-			"--guestfs",
-			r"C:\sbx\sbx-guestfs.exe",
 			"--log",
 			r"C:\Windows\Temp\remowt-service.log",
 		])
 		.expect("parsed");
 		assert_eq!(args.layout(), None);
 		assert_eq!(args.share_layout(), None);
-		assert_eq!(args.guestfs, Some(PathBuf::from(r"C:\sbx\sbx-guestfs.exe")));
 		let again =
 			Cli::try_parse_from(std::iter::once(OsString::from("service")).chain(args.to_args()))
 				.expect("parsed again")
 				.args;
 		assert_eq!(again, args);
-		assert!(parse(&["--pipe", "p", "--guestfs", "g", "--layout-owned", "target"]).is_err());
+		assert!(parse(&["--pipe", "p", "--layout-owned", "target"]).is_err());
 		assert!(
 			parse(&[
 				"--pipe",
 				"p",
-				"--guestfs",
-				"g",
 				"--share-server",
 				"s",
 				"--share-name",
@@ -1356,8 +1211,6 @@ mod tests {
 		let args = parse(&[
 			"--pipe",
 			"p",
-			"--guestfs",
-			"g",
 			"--layout-root",
 			r"D:\e1\project",
 			"--layout-backing",
@@ -1379,22 +1232,12 @@ mod tests {
 		assert_eq!(layout.unc(), r"\\192.168.49.1\project");
 		assert_eq!(layout.owned, ["target"]);
 		assert_eq!(layout.backing.port, Some(8457));
-		assert_eq!(
-			layout.layout(Path::new("g")).watch,
-			args.layout().expect("layout").watch
-		);
+		assert_eq!(layout.layout(), args.layout().expect("layout"));
 	}
 
 	#[test]
 	fn the_arguments_need_one_transport_and_a_whole_layout() {
-		let layout = [
-			"--guestfs",
-			"g",
-			"--layout-root",
-			"r",
-			"--layout-backing",
-			"b",
-		];
+		let layout = ["--layout-root", "r", "--layout-backing", "b"];
 		let with = |extra: &[&'static str]| {
 			let mut args = vec!["--pipe", "p"];
 			args.extend(layout);
@@ -1403,8 +1246,9 @@ mod tests {
 		};
 		assert!(parse(&[]).is_err());
 		assert!(parse(&["--serial", "a", "--pipe", "b"]).is_err());
-		assert!(parse(&["--pipe", "b", "--layout-root", "r", "--layout-backing", "b"]).is_err());
-		assert!(parse(&["--pipe", "b", "--guestfs", "g", "--layout-root", "r"]).is_err());
+		assert!(parse(&["--pipe", "b", "--layout-root", "r", "--layout-backing", "b"]).is_ok());
+		assert!(parse(&["--pipe", "b", "--layout-root", "r"]).is_err());
+		assert!(parse(&["--pipe", "b", "--layout-backing", "b"]).is_err());
 		assert!(
 			parse(&[
 				"--pipe",
@@ -1435,97 +1279,6 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn sbx_guestfs_events_are_read() {
-		let event = |line: &str| serde_json::from_str::<GuestfsEvent>(line).ok();
-		assert_eq!(
-			event(r#"{"event":"applied","api":"CreateBindLink"}"#),
-			Some(GuestfsEvent::Applied {
-				api: "CreateBindLink".to_owned(),
-				kept: None
-			})
-		);
-		assert_eq!(
-			event(r#"{"event":"applied","api":"CreateBindLink","kept":true}"#),
-			Some(GuestfsEvent::Applied {
-				api: "CreateBindLink".to_owned(),
-				kept: Some(true)
-			})
-		);
-		assert_eq!(
-			event(r#"{"event":"apply-failed","code":53,"message":"not found"}"#),
-			Some(GuestfsEvent::ApplyFailed {
-				code: Some(53),
-				message: "not found".to_owned()
-			})
-		);
-		assert_eq!(
-			event(r#"{"event":"apply-failed","code":null,"message":"no"}"#),
-			Some(GuestfsEvent::ApplyFailed {
-				code: None,
-				message: "no".to_owned()
-			})
-		);
-		assert_eq!(
-			event(r#"{"event":"changed","kind":"create","paths":["D:\\ws\\p\\target\\x"]}"#),
-			Some(GuestfsEvent::Changed {
-				kind: "create".to_owned(),
-				paths: vec![PathBuf::from(r"D:\ws\p\target\x")]
-			})
-		);
-		assert_eq!(
-			event(r#"{"event":"remade","dir":"D:\\ws\\p\\target"}"#),
-			Some(GuestfsEvent::Remade {
-				dir: PathBuf::from(r"D:\ws\p\target")
-			})
-		);
-		assert_eq!(
-			event(r#"{"event":"error","message":"no"}"#),
-			Some(GuestfsEvent::Error {
-				message: "no".to_owned()
-			})
-		);
-		assert_eq!(
-			event(
-				r#"{"event":"share-lost","backing":"\\\\s\\ws\\p","code":67,"message":"The network name cannot be found. (os error 67)"}"#
-			),
-			Some(GuestfsEvent::ShareLost {
-				backing: PathBuf::from(r"\\s\ws\p"),
-				code: Some(67),
-				message: "The network name cannot be found. (os error 67)".to_owned(),
-				started_ms: None
-			})
-		);
-		assert_eq!(
-			event(
-				r#"{"event":"share-lost","backing":"b","code":1326,"message":"m","started_ms":1796800000000}"#
-			),
-			Some(GuestfsEvent::ShareLost {
-				backing: PathBuf::from("b"),
-				code: Some(1326),
-				message: "m".to_owned(),
-				started_ms: Some(1_796_800_000_000)
-			})
-		);
-		assert_eq!(
-			event(r#"{"event":"share-lost","backing":"/ws/p","code":null,"message":"gone"}"#),
-			Some(GuestfsEvent::ShareLost {
-				backing: PathBuf::from("/ws/p"),
-				code: None,
-				message: "gone".to_owned(),
-				started_ms: None
-			})
-		);
-		assert_eq!(event(r#"{"mapped":"Z:"}"#), None);
-	}
-
-	fn script(dir: &Path, body: &str) -> PathBuf {
-		let path = dir.join("fake-guestfs");
-		std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write");
-		std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-		path
-	}
-
 	fn runs(path: &Path) -> Vec<String> {
 		std::fs::read_to_string(path)
 			.unwrap_or_default()
@@ -1544,153 +1297,365 @@ mod tests {
 		.expect("the program ran");
 	}
 
-	#[tokio::test]
-	async fn the_supervisor_starts_the_program_again_when_it_ends() {
-		let dir = tempfile::tempdir().expect("tempdir");
-		let log = dir.path().join("runs");
-		let program = script(
-			dir.path(),
-			&format!("echo \"$@\" >> {}; echo applied; exit 1", log.display()),
-		);
-		let args = vec![
-			program.into(),
-			OsString::from("watch"),
-			OsString::from("--apply"),
-		];
-		let _ = timeout(
-			Duration::from_secs(2),
-			supervise(PathBuf::from("sh"), args, Duration::from_millis(100)),
-		)
-		.await;
-		let lines = runs(&log);
-		assert!(lines.len() >= 2, "{lines:?}");
-		assert!(lines.iter().all(|l| *l == "watch --apply"), "{lines:?}");
+	struct FakeState {
+		dir: PathBuf,
+		log: PathBuf,
+		watches: std::sync::Mutex<Vec<(u32, bool)>>,
+		hanging: std::sync::atomic::AtomicUsize,
 	}
 
-	#[tokio::test]
-	async fn the_program_dies_with_its_supervisor() {
-		let dir = tempfile::tempdir().expect("tempdir");
-		let pid_file = dir.path().join("pid");
-		let program = script(
-			dir.path(),
-			&format!("echo $$ > {}; exec sleep 600", pid_file.display()),
-		);
-		let task = tokio::spawn(supervise(
-			PathBuf::from("sh"),
-			vec![program.into()],
-			RESTART,
-		));
-		let pid: u32 = timeout(Duration::from_secs(10), async {
-			loop {
-				if let Ok(text) = std::fs::read_to_string(&pid_file)
-					&& let Ok(pid) = text.trim().parse()
-				{
-					return pid;
-				}
-				sleep(Duration::from_millis(20)).await;
+	#[derive(Clone)]
+	struct Fake(Arc<FakeState>);
+
+	fn fake_failure(code: i32) -> anyhow::Error {
+		anyhow::Error::new(std::io::Error::from_raw_os_error(code)).context("the fake failed")
+	}
+
+	impl Fake {
+		fn new(dir: &Path, log: &Path) -> Self {
+			Self(Arc::new(FakeState {
+				dir: dir.to_owned(),
+				log: log.to_owned(),
+				watches: std::sync::Mutex::new(Vec::new()),
+				hanging: std::sync::atomic::AtomicUsize::new(0),
+			}))
+		}
+
+		fn guestfs(&self) -> Arc<dyn Guestfs> {
+			Arc::new(self.clone())
+		}
+
+		fn path(&self, name: &str) -> PathBuf {
+			self.0.dir.join(name)
+		}
+
+		fn exists(&self, name: &str) -> bool {
+			self.path(name).exists()
+		}
+
+		fn read(&self, name: &str) -> Option<String> {
+			std::fs::read_to_string(self.path(name))
+				.ok()
+				.map(|text| text.trim().to_owned())
+		}
+
+		fn append(&self, path: &Path, line: &str) {
+			use std::io::Write as _;
+			let mut file = std::fs::OpenOptions::new()
+				.create(true)
+				.append(true)
+				.open(path)
+				.expect("append");
+			writeln!(file, "{line}").expect("appended");
+		}
+
+		fn note(&self, line: &str, secret: &str) {
+			self.append(&self.0.log, &format!("{line} secret={secret}"));
+		}
+
+		fn shown(&self, path: &Path) -> String {
+			let text = path.display().to_string();
+			let dir = self.0.dir.display().to_string();
+			match text.strip_prefix(&dir) {
+				Some(rest) => format!("$DIR{rest}"),
+				None => text,
 			}
-		})
-		.await
-		.expect("the program started");
-		task.abort();
-		let _ = task.await;
-		let gone = timeout(Duration::from_secs(10), async {
-			loop {
-				let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-				let running = stat
-					.rsplit_once(')')
-					.is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'));
-				if !running {
+		}
+
+		fn share_args(spec: &ShareSpec) -> String {
+			let port = if spec.port == SMB_PORT {
+				String::new()
+			} else {
+				format!(" --port={}", spec.port)
+			};
+			format!(
+				"--server={} --share={}{port} --user={}",
+				spec.server, spec.share, spec.user
+			)
+		}
+
+		fn layout_args(&self, layout: &GuestLayout) -> String {
+			let mut args = format!(
+				"--root={} --backing={}",
+				self.shown(&layout.root),
+				self.shown(&layout.backing)
+			);
+			for owned in &layout.owned {
+				args.push_str(&format!(" --owned={owned}"));
+			}
+			args
+		}
+
+		fn running(&self, id: u32) -> bool {
+			self.0
+				.watches
+				.lock()
+				.expect("watches")
+				.iter()
+				.any(|&(watch, alive)| watch == id && alive)
+		}
+
+		fn latest(&self) -> Option<u32> {
+			self.0
+				.watches
+				.lock()
+				.expect("watches")
+				.iter()
+				.filter(|(_, alive)| *alive)
+				.map(|(id, _)| *id)
+				.max()
+		}
+
+		async fn watch(&self) -> u32 {
+			timeout(Duration::from_secs(10), async {
+				loop {
+					if let Some(id) = self.latest() {
+						return id;
+					}
+					sleep(Duration::from_millis(20)).await;
+				}
+			})
+			.await
+			.expect("a watch runs")
+		}
+
+		async fn newer(&self, than: u32) -> u32 {
+			timeout(Duration::from_secs(10), async {
+				loop {
+					if let Some(id) = self.latest().filter(|id| *id > than) {
+						return id;
+					}
+					sleep(Duration::from_millis(20)).await;
+				}
+			})
+			.await
+			.expect("a newer watch runs")
+		}
+
+		async fn gone(&self, id: u32) -> bool {
+			timeout(Duration::from_secs(10), async {
+				while self.running(id) {
+					sleep(Duration::from_millis(20)).await;
+				}
+			})
+			.await
+			.is_ok()
+		}
+
+		fn hanging(&self) -> usize {
+			self.0.hanging.load(std::sync::atomic::Ordering::SeqCst)
+		}
+
+		async fn until_hanging(&self, count: usize) {
+			timeout(Duration::from_secs(10), async {
+				while self.hanging() != count {
+					sleep(Duration::from_millis(20)).await;
+				}
+			})
+			.await
+			.expect("the hanging maps changed");
+		}
+
+		fn lost(code: &str, started: Option<&str>) -> Event {
+			Event::ShareLost {
+				backing: PathBuf::from("b"),
+				code: Some(code.parse().expect("a code")),
+				message: "lost".to_owned(),
+				started_ms: started.map_or_else(now_ms, |s| s.parse().expect("a time")),
+			}
+		}
+
+		fn keep_watching(&self, events: std::sync::mpsc::Sender<Event>, stop: &AtomicBool) {
+			let stopped = || stop.load(std::sync::atomic::Ordering::SeqCst);
+			let pause = |ms| std::thread::sleep(Duration::from_millis(ms));
+			while self.exists("hold") {
+				if stopped() {
 					return;
 				}
-				sleep(Duration::from_millis(20)).await;
+				pause(50);
 			}
-		})
-		.await;
-		assert!(
-			gone.is_ok(),
-			"the supervised program outlived its supervisor"
-		);
+			if self.exists("noapply") {
+				return;
+			}
+			while let Some(code) = self.read("applyfail") {
+				if stopped() {
+					return;
+				}
+				let failed = Event::ApplyFailed {
+					code: code.parse().ok(),
+					message: "applying failed".to_owned(),
+				};
+				if events.send(failed).is_err() {
+					return;
+				}
+				pause(100);
+			}
+			let applied = Event::Applied {
+				api: "Fake".to_owned(),
+				kept: false,
+			};
+			if events.send(applied).is_err() {
+				return;
+			}
+			while !stopped() {
+				let mut sent = Vec::new();
+				if self.exists("break") {
+					let _ = std::fs::remove_file(self.path("break"));
+					sent.push(Event::Error {
+						message: "access denied".to_owned(),
+					});
+				}
+				if !self.exists("backoff")
+					&& let Some(line) = self.read("failing")
+				{
+					let _ = std::fs::remove_file(self.path("failing"));
+					std::fs::write(self.path("backoff"), "").expect("backoff");
+					let mut words = line.split_whitespace();
+					sent.push(Self::lost(words.next().expect("a code"), words.next()));
+				}
+				if let Some(line) = self.read("lost") {
+					let _ = std::fs::remove_file(self.path("lost"));
+					let mut words = line.split_whitespace();
+					sent.push(Self::lost(words.next().expect("a code"), words.next()));
+				}
+				if let Some(code) = self.read("losing") {
+					sent.push(Self::lost(&code, None));
+				}
+				for event in sent {
+					if events.send(event).is_err() {
+						return;
+					}
+				}
+				if self.exists("quit") {
+					let _ = std::fs::remove_file(self.path("quit"));
+					return;
+				}
+				pause(50);
+			}
+		}
 	}
 
-	fn guest_script(dir: &Path, log: &Path) -> PathBuf {
-		script(
-			dir,
-			&format!(
-				r#"echo "$* secret=$SBX_GUESTFS_SECRET" >> {log}
-fail() {{ echo "{{\"code\":$2,\"failed\":\"$1\",\"message\":\"failed (os error $2)\"}}"; echo "Error: failed (os error $2)" >&2; exit 1; }}
-lost() {{ if [ -n "$2" ]; then echo "{{\"event\":\"share-lost\",\"backing\":\"b\",\"code\":$1,\"message\":\"lost\",\"started_ms\":$2}}"; else echo "{{\"event\":\"share-lost\",\"backing\":\"b\",\"code\":$1,\"message\":\"lost\"}}"; fi; }}
-case "$1" in
-watch)
-	echo $$ > {dir}/watch.pid
-	exec 3<&0
-	(while read -r line; do echo "$line" >> {dir}/remaps; case "$line" in *'"mapped"'*) rm -f {dir}/backoff ;; esac; done) <&3 >/dev/null 2>&1 &
-	while [ -e {dir}/hold ]; do sleep 0.05; done
-	if [ -e {dir}/noapply ]; then echo 'Error: creating the bind link failed' >&2; exit 1; fi
-	while [ -e {dir}/applyfail ]; do echo "{{\"event\":\"apply-failed\",\"code\":$(cat {dir}/applyfail),\"message\":\"applying failed\"}}"; sleep 0.1; done
-	echo '{{"event":"applied","api":"Fake","kept":false}}'
-	while true; do
-		if [ -e {dir}/break ]; then rm {dir}/break; echo '{{"event":"error","message":"access denied"}}'; fi
-		if [ -e {dir}/failing ] && [ ! -e {dir}/backoff ]; then read -r code started < {dir}/failing; rm {dir}/failing; touch {dir}/backoff; lost "$code" "$started"; fi
-		if [ -e {dir}/lost ]; then read -r code started < {dir}/lost; rm {dir}/lost; lost "$code" "$started"; fi
-		if [ -e {dir}/losing ]; then lost "$(cat {dir}/losing)"; fi
-		if [ -e {dir}/quit ]; then rm {dir}/quit; exit 1; fi
-		sleep 0.05
-	done ;;
-map)
-	echo $$ > {dir}/map.pid
-	if [ "$SBX_GUESTFS_SECRET" = hang ]; then exec sleep 600; fi
-	if [ -e {dir}/slow ]; then sleep "$(cat {dir}/slow)"; fi
-	if [ -e {dir}/old ]; then echo 'Error: old' >&2; exit 1; fi
-	if [ -e {dir}/locked ]; then fail map 1909; fi
-	if [ -e {dir}/connection ]; then
-		if [ "$(cat {dir}/connection)" != "$SBX_GUESTFS_SECRET" ]; then fail map 1219; fi
-	else
-		case " $(cat {dir}/server 2>/dev/null || echo right rotated) " in
-		*" $SBX_GUESTFS_SECRET "*) ;;
-		*) fail map 1326 ;;
-		esac
-		echo "$SBX_GUESTFS_SECRET" > {dir}/connection
-	fi
-	mkdir -p {dir}/backing
-	echo '{{"mapped":"Z:"}}' ;;
-unmap)
-	if [ ! -e {dir}/connection ]; then fail unmap 2250; fi
-	rm {dir}/connection
-	echo '{{"unmapped":true}}' ;;
-remove)
-	echo '{{"removed":true}}' ;;
-esac"#,
-				log = log.display(),
-				dir = dir.display(),
-			),
-		)
+	use std::sync::atomic::AtomicBool;
+
+	struct FakeWatch {
+		fake: Fake,
+		stop: Arc<AtomicBool>,
+		thread: Option<std::thread::JoinHandle<()>>,
 	}
 
-	fn sharing(dir: &Path, log: &Path) -> Layout {
+	impl Watching for FakeWatch {
+		fn remapped(&self) {
+			let _ = std::fs::remove_file(self.fake.path("backoff"));
+			self.fake.append(&self.fake.path("remaps"), "mapped");
+		}
+	}
+
+	impl Drop for FakeWatch {
+		fn drop(&mut self) {
+			self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+			if let Some(thread) = self.thread.take() {
+				let _ = thread.join();
+			}
+		}
+	}
+
+	impl Guestfs for Fake {
+		fn map(&self, share: &ShareSpec) -> anyhow::Result<PathBuf> {
+			self.note(&format!("map {}", Self::share_args(share)), &share.secret);
+			if share.secret == "hang" {
+				self.0
+					.hanging
+					.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				let until = std::time::Instant::now() + Duration::from_secs(60);
+				while !self.exists("release") && std::time::Instant::now() < until {
+					std::thread::sleep(Duration::from_millis(20));
+				}
+				self.0
+					.hanging
+					.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+			}
+			if let Some(seconds) = self.read("slow") {
+				std::thread::sleep(Duration::from_secs_f64(seconds.parse().expect("seconds")));
+			}
+			if self.exists("locked") {
+				return Err(fake_failure(1909));
+			}
+			match self.read("connection") {
+				Some(connected) if connected != share.secret => return Err(fake_failure(1219)),
+				Some(_) => {}
+				None => {
+					let server = self
+						.read("server")
+						.unwrap_or_else(|| "right rotated".to_owned());
+					if !server.split_whitespace().any(|word| word == share.secret) {
+						return Err(fake_failure(1326));
+					}
+					std::fs::write(self.path("connection"), &share.secret).expect("connection");
+				}
+			}
+			std::fs::create_dir_all(self.path("backing")).expect("backing");
+			Ok(PathBuf::from("Z:"))
+		}
+
+		fn unmap(&self, share: &ShareSpec) -> anyhow::Result<()> {
+			self.note(&format!("unmap {}", Self::share_args(share)), &share.secret);
+			if !self.exists("connection") {
+				return Err(fake_failure(2250));
+			}
+			std::fs::remove_file(self.path("connection")).expect("unmapped");
+			Ok(())
+		}
+
+		fn remove(&self, layout: &GuestLayout) -> anyhow::Result<bool> {
+			self.note(&format!("remove {}", self.layout_args(layout)), "");
+			Ok(true)
+		}
+
+		fn watch(
+			&self,
+			layout: GuestLayout,
+			events: std::sync::mpsc::Sender<Event>,
+		) -> anyhow::Result<Box<dyn Watching>> {
+			self.note(&format!("watch --apply {}", self.layout_args(&layout)), "");
+			let id = {
+				let mut watches = self.0.watches.lock().expect("watches");
+				let id = watches.len() as u32 + 1;
+				watches.push((id, true));
+				id
+			};
+			let stop = Arc::new(AtomicBool::new(false));
+			let fake = self.clone();
+			let stopping = stop.clone();
+			let thread = std::thread::spawn(move || {
+				fake.keep_watching(events, &stopping);
+				if fake.exists("note-ends") {
+					fake.note("watch ended", "");
+				}
+				for watch in fake.0.watches.lock().expect("watches").iter_mut() {
+					if watch.0 == id {
+						watch.1 = false;
+					}
+				}
+			});
+			Ok(Box::new(FakeWatch {
+				fake: self.clone(),
+				stop,
+				thread: Some(thread),
+			}))
+		}
+	}
+
+	fn sharing(dir: &Path) -> Layout {
 		Layout {
-			program: PathBuf::from("sh"),
-			share: Some(ShareCommands {
-				map: vec![
-					guest_script(dir, log).into(),
-					"map".into(),
-					"--server=s".into(),
-					"--user=u".into(),
-				],
-				unmap: vec![
-					dir.join("fake-guestfs").into(),
-					"unmap".into(),
-					"--server=s".into(),
-					"--user=u".into(),
-				],
+			root: dir.join("root"),
+			backing: dir.join("backing"),
+			owned: Vec::new(),
+			share: Some(ShareTarget {
+				server: "s".to_owned(),
+				share: "ws".to_owned(),
+				port: None,
+				user: "u".to_owned(),
 			}),
-			watch: vec![
-				dir.join("fake-guestfs").into(),
-				"watch".into(),
-				"--apply".into(),
-			],
-			remove: vec![dir.join("fake-guestfs").into(), "remove".into()],
-			backing: Some(dir.join("backing")),
 		}
 	}
 
@@ -1706,46 +1671,11 @@ esac"#,
 		}
 	}
 
-	const UNMAP: &str = "unmap --server=s --user=u secret=";
-	const MAPPED: &str = "map --server=s --user=u secret=right";
-	const ROTATED: &str = "map --server=s --user=u secret=rotated";
-	const WRONG: &str = "map --server=s --user=u secret=wrong";
-	const WATCHING: &str = "watch --apply secret=";
-
-	async fn pid_in(path: &Path) -> u32 {
-		timeout(Duration::from_secs(10), async {
-			loop {
-				if let Ok(text) = std::fs::read_to_string(path)
-					&& let Ok(pid) = text.trim().parse()
-				{
-					return pid;
-				}
-				sleep(Duration::from_millis(20)).await;
-			}
-		})
-		.await
-		.expect("the pid was written")
-	}
-
-	fn running(pid: u32) -> bool {
-		std::fs::read_to_string(format!("/proc/{pid}/stat"))
-			.ok()
-			.and_then(|stat| {
-				stat.rsplit_once(')')
-					.map(|(_, rest)| rest.trim_start().to_owned())
-			})
-			.is_some_and(|rest| !rest.starts_with('Z'))
-	}
-
-	async fn gone(pid: u32) -> bool {
-		timeout(Duration::from_secs(10), async {
-			while running(pid) {
-				sleep(Duration::from_millis(20)).await;
-			}
-		})
-		.await
-		.is_ok()
-	}
+	const UNMAP: &str = "unmap --server=s --share=ws --user=u secret=";
+	const MAPPED: &str = "map --server=s --share=ws --user=u secret=right";
+	const ROTATED: &str = "map --server=s --share=ws --user=u secret=rotated";
+	const WRONG: &str = "map --server=s --share=ws --user=u secret=wrong";
+	const WATCHING: &str = "watch --apply --root=$DIR/root --backing=$DIR/backing secret=";
 
 	async fn send(share: &Arc<ShareState>, secret: &str) -> Result<String, GuestError> {
 		timeout(
@@ -1767,6 +1697,7 @@ esac"#,
 	struct Running {
 		dir: tempfile::TempDir,
 		log: PathBuf,
+		fake: Fake,
 		share: Arc<ShareState>,
 		task: tokio::task::JoinHandle<()>,
 	}
@@ -1779,9 +1710,11 @@ esac"#,
 		fn watched(timing: Timing, watcher: ShareWatcher) -> Self {
 			let dir = tempfile::tempdir().expect("tempdir");
 			let log = dir.path().join("runs");
+			let fake = Fake::new(dir.path(), &log);
 			let share = ShareState::new();
 			let task = tokio::spawn(keep_layout_watching(
-				sharing(dir.path(), &log),
+				fake.guestfs(),
+				sharing(dir.path()),
 				share.clone(),
 				timing,
 				watcher,
@@ -1789,6 +1722,7 @@ esac"#,
 			Self {
 				dir,
 				log,
+				fake,
 				share,
 				task,
 			}
@@ -1809,7 +1743,7 @@ esac"#,
 		async fn mapped(&self) -> u32 {
 			assert_eq!(send(&self.share, "right").await, Ok("Z:".to_owned()));
 			until_runs(&self.log, 2).await;
-			pid_in(&self.path("watch.pid")).await
+			self.fake.watch().await
 		}
 
 		async fn stop(self) {
@@ -1822,7 +1756,8 @@ esac"#,
 			let _ = self.task.await;
 			let share = ShareState::new();
 			let task = tokio::spawn(keep_layout(
-				sharing(self.dir.path(), &self.log),
+				self.fake.guestfs(),
+				sharing(self.dir.path()),
 				share.clone(),
 				timing,
 			));
@@ -1835,13 +1770,12 @@ esac"#,
 	}
 
 	#[tokio::test]
-	async fn the_secret_reaches_only_the_map_child_and_the_links_follow_the_map() {
+	async fn the_secret_reaches_only_the_map_and_the_links_follow_the_map() {
 		let t = Running::start(timing(100, 5000));
 		sleep(Duration::from_millis(300)).await;
 		assert_eq!(t.runs(), Vec::<String>::new(), "ran before the secret came");
 		t.mapped().await;
 		assert_eq!(t.runs(), [MAPPED, WATCHING]);
-		assert!(std::env::var_os(SECRET_ENV).is_none());
 		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
 		sleep(Duration::from_millis(200)).await;
 		assert_eq!(t.runs().len(), 2, "mapped again: {:?}", t.runs());
@@ -1913,20 +1847,7 @@ esac"#,
 		until_runs(&t.log, 4).await;
 		assert_eq!(t.runs(), [MAPPED, WATCHING, UNMAP, MAPPED]);
 		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
-		assert!(running(watch), "the watch was stopped");
-		t.stop().await;
-	}
-
-	#[tokio::test]
-	async fn an_older_sbx_guestfs_is_reported_and_not_retried() {
-		let t = Running::start(timing(100, 5000));
-		t.touch("old", "");
-		failed_with(send(&t.share, "right").await, "older than 912fb3f7");
-		sleep(Duration::from_millis(500)).await;
-		assert_eq!(t.runs(), [MAPPED]);
-		std::fs::remove_file(t.path("old")).expect("found");
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
-		assert_eq!(t.runs(), [MAPPED, MAPPED, WATCHING]);
+		assert!(t.fake.running(watch), "the watch was stopped");
 		t.stop().await;
 	}
 
@@ -1961,7 +1882,7 @@ esac"#,
 		t.touch("lost", &format!("1326 {}", now_ms()));
 		until_runs(&t.log, 3).await;
 		assert_eq!(t.runs(), [MAPPED, WATCHING, UNMAP]);
-		assert!(running(watch), "the watch was stopped");
+		assert!(t.fake.running(watch), "the watch was stopped");
 		t.stop().await;
 	}
 
@@ -1986,7 +1907,7 @@ esac"#,
 	}
 
 	#[tokio::test]
-	async fn a_hung_map_is_stopped_after_its_bound() {
+	async fn a_hung_map_is_answered_after_its_bound_and_left_to_end() {
 		let t = Running::start(timing(10_000, 300));
 		let started = std::time::Instant::now();
 		failed_with(send(&t.share, "hang").await, "did not finish");
@@ -1995,8 +1916,42 @@ esac"#,
 			"{:?}",
 			started.elapsed()
 		);
-		let hung = pid_in(&t.path("map.pid")).await;
-		assert!(gone(hung).await, "the hung map survived its bound");
+		assert_eq!(t.fake.hanging(), 1, "the hung map was not left to end");
+		t.touch("release", "");
+		t.fake.until_hanging(0).await;
+		t.stop().await;
+	}
+
+	#[tokio::test]
+	async fn a_server_that_never_answers_holds_one_map_per_password_and_a_new_password_maps_at_once()
+	 {
+		const HUNG: &str = "map --server=s --share=ws --user=u secret=hang";
+		let t = Running::start(timing(100, 300));
+		failed_with(send(&t.share, "hang").await, "did not finish");
+		sleep(Duration::from_millis(1500)).await;
+		assert_eq!(t.fake.hanging(), 1, "{:?}", t.runs());
+		assert_eq!(t.runs(), [HUNG], "tried again while its map hung");
+		let resent = std::time::Instant::now();
+		failed_with(send(&t.share, "hang").await, "still runs");
+		assert!(
+			resent.elapsed() < Duration::from_millis(200),
+			"{:?}",
+			resent.elapsed()
+		);
+		sleep(Duration::from_millis(500)).await;
+		assert_eq!(t.fake.hanging(), 1, "{:?}", t.runs());
+		let started = std::time::Instant::now();
+		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert!(
+			started.elapsed() < Duration::from_secs(1),
+			"{:?}",
+			started.elapsed()
+		);
+		assert_eq!(t.fake.hanging(), 1);
+		t.touch("release", "");
+		t.fake.until_hanging(0).await;
+		sleep(Duration::from_millis(300)).await;
+		assert_eq!(t.runs(), [HUNG, MAPPED, WATCHING]);
 		t.stop().await;
 	}
 
@@ -2005,7 +1960,7 @@ esac"#,
 		let t = Running::start(timing(10_000, 10_000));
 		let share = t.share.clone();
 		let hanging = tokio::spawn(async move { send(&share, "hang").await });
-		let hung = pid_in(&t.path("map.pid")).await;
+		t.fake.until_hanging(1).await;
 		let replaced = std::time::Instant::now();
 		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
 		assert!(
@@ -2013,8 +1968,15 @@ esac"#,
 			"{:?}",
 			replaced.elapsed()
 		);
-		assert!(gone(hung).await, "the replaced map survived");
 		assert_eq!(hanging.await.expect("joined"), Ok("Z:".to_owned()));
+		assert_eq!(t.fake.hanging(), 1, "the replaced map was not left to end");
+		t.touch("release", "");
+		t.fake.until_hanging(0).await;
+		assert!(
+			t.path("connection").exists(),
+			"the late answer of the replaced map undid the new one"
+		);
+		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
 		t.stop().await;
 	}
 
@@ -2026,14 +1988,14 @@ esac"#,
 		until_runs(&t.log, 3).await;
 		sleep(Duration::from_millis(400)).await;
 		assert_eq!(t.runs(), [MAPPED, WATCHING, MAPPED]);
-		assert!(running(watch), "the watch was stopped");
-		assert_eq!(pid_in(&t.path("watch.pid")).await, watch);
+		assert!(t.fake.running(watch), "the watch was stopped");
+		assert_eq!(t.fake.watch().await, watch);
 		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
 		t.touch("lost", "67");
 		until_runs(&t.log, 4).await;
 		sleep(Duration::from_millis(300)).await;
 		assert_eq!(t.runs(), [MAPPED, WATCHING, MAPPED, MAPPED]);
-		assert!(running(watch), "the watch was stopped");
+		assert!(t.fake.running(watch), "the watch was stopped");
 		t.stop().await;
 	}
 
@@ -2049,7 +2011,7 @@ esac"#,
 		let maps = all[2..].iter().filter(|run| *run == MAPPED).count();
 		assert!((2..=5).contains(&maps), "{all:?}");
 		assert!(all[2..].iter().all(|run| run == MAPPED), "{all:?}");
-		assert!(running(watch), "the watch was stopped");
+		assert!(t.fake.running(watch), "the watch was stopped");
 		t.stop().await;
 	}
 
@@ -2067,12 +2029,12 @@ esac"#,
 		assert_eq!(t.runs().len(), 3, "{:?}", t.runs());
 		assert_eq!(send(&t.share, "rotated").await, Ok("Z:".to_owned()));
 		assert_eq!(t.runs(), [MAPPED, WATCHING, UNMAP, ROTATED]);
-		assert!(running(watch), "the watch was stopped");
+		assert!(t.fake.running(watch), "the watch was stopped");
 		t.stop().await;
 	}
 
 	#[tokio::test]
-	async fn a_map_during_the_watchs_back_off_reaches_its_stdin_so_a_second_change_is_seen_at_once()
+	async fn a_map_during_the_watchs_back_off_reaches_the_watch_so_a_second_change_is_seen_at_once()
 	{
 		let t = Running::start(timing(10_000, 5000));
 		let watch = t.mapped().await;
@@ -2094,12 +2056,12 @@ esac"#,
 			"{:?}",
 			mapped.elapsed()
 		);
-		assert_eq!(runs(&t.path("remaps")), [r#"{"mapped":"Z:"}"#]);
+		assert_eq!(runs(&t.path("remaps")), ["mapped"]);
 		t.touch("server", "third");
 		t.touch("failing", &format!("1326 {}", now_ms()));
 		until_runs(&t.log, 5).await;
 		assert_eq!(t.runs(), [MAPPED, WATCHING, UNMAP, ROTATED, UNMAP]);
-		assert!(running(watch), "the watch was stopped");
+		assert!(t.fake.running(watch), "the watch was stopped");
 		assert_eq!(runs(&t.path("remaps")).len(), 1);
 		t.stop().await;
 	}
@@ -2195,7 +2157,8 @@ esac"#,
 		let (watches, watcher) = recording(Some(log.clone()));
 		let share = ShareState::new();
 		let task = tokio::spawn(keep_layout_watching(
-			sharing(dir.path(), &log),
+			Fake::new(dir.path(), &log).guestfs(),
+			sharing(dir.path()),
 			share.clone(),
 			timing(10_000, 5000),
 			watcher,
@@ -2229,7 +2192,8 @@ esac"#,
 		let (_, watcher) = recording(Some(log.clone()));
 		let share = ShareState::new();
 		let task = tokio::spawn(keep_layout_watching(
-			sharing(dir.path(), &log),
+			Fake::new(dir.path(), &log).guestfs(),
+			sharing(dir.path()),
 			share.clone(),
 			timing(10_000, 5000),
 			watcher,
@@ -2350,6 +2314,7 @@ esac"#,
 	struct Configured {
 		dir: tempfile::TempDir,
 		log: PathBuf,
+		fake: Fake,
 		share: Arc<ShareState>,
 		store: PathBuf,
 		task: tokio::task::JoinHandle<()>,
@@ -2359,14 +2324,14 @@ esac"#,
 		fn start(timing: Timing, kept: Option<ShareLayout>) -> Self {
 			let dir = tempfile::tempdir().expect("tempdir");
 			let log = dir.path().join("runs");
-			let program = guest_script(dir.path(), &log);
+			let fake = Fake::new(dir.path(), &log);
 			let store = dir.path().join("store").join("share-layout.json");
 			if let Some(kept) = &kept {
 				LayoutStore::new(store.clone()).save(kept).expect("kept");
 			}
 			let share = ShareState::configurable();
 			let task = tokio::spawn(keep_share(
-				program,
+				fake.guestfs(),
 				LayoutStore::new(store.clone()).load(),
 				share.clone(),
 				Some(LayoutStore::new(store.clone())),
@@ -2376,6 +2341,7 @@ esac"#,
 			Self {
 				dir,
 				log,
+				fake,
 				share,
 				store,
 				task,
@@ -2432,7 +2398,7 @@ esac"#,
 				configure(&t.share, &first(), "right").await,
 				Ok("Z:".to_owned())
 			);
-			pid_in(&t.path("watch.pid")).await
+			t.fake.watch().await
 		};
 		assert_eq!(
 			configure(&t.share, &first(), "rotated").await,
@@ -2448,7 +2414,7 @@ esac"#,
 				map_of(&first(), "rotated"),
 			]
 		);
-		assert!(running(watch), "the watch was stopped");
+		assert!(t.fake.running(watch), "the watch was stopped");
 		t.stop().await;
 	}
 
@@ -2459,8 +2425,7 @@ esac"#,
 			configure(&t.share, &first(), "right").await,
 			Ok("Z:".to_owned())
 		);
-		let old_watch = pid_in(&t.path("watch.pid")).await;
-		std::fs::remove_file(t.path("watch.pid")).expect("pid removed");
+		let old_watch = t.fake.watch().await;
 		assert_eq!(
 			configure(&t.share, &second(), "right").await,
 			Ok("Z:".to_owned())
@@ -2476,10 +2441,42 @@ esac"#,
 				watch_of(&second()),
 			]
 		);
-		assert!(gone(old_watch).await, "the old layout's watch survived");
-		assert!(running(pid_in(&t.path("watch.pid")).await));
+		assert!(
+			t.fake.gone(old_watch).await,
+			"the old layout's watch survived"
+		);
+		let new_watch = t.fake.newer(old_watch).await;
+		assert!(t.fake.running(new_watch));
 		assert_eq!(t.kept(), Some(second()));
 		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		t.stop().await;
+	}
+
+	#[tokio::test]
+	async fn a_changed_layout_removes_the_old_links_only_once_the_old_watch_stopped() {
+		let t = Configured::start(timing(10_000, 5000), None);
+		assert_eq!(
+			configure(&t.share, &first(), "right").await,
+			Ok("Z:".to_owned())
+		);
+		t.fake.watch().await;
+		std::fs::write(t.path("note-ends"), "").expect("note ends");
+		assert_eq!(
+			configure(&t.share, &second(), "right").await,
+			Ok("Z:".to_owned())
+		);
+		assert_eq!(
+			t.runs(),
+			[
+				map_of(&first(), "right"),
+				watch_of(&first()),
+				"watch ended secret=".to_owned(),
+				remove_of(&first()),
+				unmap_of(&first()),
+				map_of(&second(), "right"),
+				watch_of(&second()),
+			]
+		);
 		t.stop().await;
 	}
 
@@ -2533,7 +2530,7 @@ esac"#,
 	#[tokio::test]
 	async fn a_kept_layout_starts_its_watch_at_once_and_maps_on_the_hosts_secret() {
 		let t = Configured::start(timing(100, 5000), Some(first()));
-		let watch = pid_in(&t.path("watch.pid")).await;
+		let watch = t.fake.watch().await;
 		sleep(Duration::from_millis(200)).await;
 		assert_eq!(
 			t.runs(),
@@ -2542,7 +2539,7 @@ esac"#,
 		);
 		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
 		assert_eq!(t.runs(), [watch_of(&first()), map_of(&first(), "right")]);
-		assert!(running(watch), "the early watch was stopped");
+		assert!(t.fake.running(watch), "the early watch was stopped");
 		assert_eq!(
 			configure(&t.share, &first(), "right").await,
 			Ok("Z:".to_owned())
@@ -2559,7 +2556,7 @@ esac"#,
 		};
 		let t = Configured::start(dir_timing, Some(first()));
 		std::fs::write(t.path("applyfail"), "1326").expect("write");
-		pid_in(&t.path("watch.pid")).await;
+		t.fake.watch().await;
 		let share = t.share.clone();
 		let answer = tokio::spawn(async move { send(&share, "right").await });
 		sleep(Duration::from_millis(800)).await;
@@ -2578,7 +2575,8 @@ esac"#,
 		let log = dir.path().join("runs");
 		let share = ShareState::fixed(Some(first()));
 		let task = tokio::spawn(keep_layout(
-			first().layout(&guest_script(dir.path(), &log)),
+			Fake::new(dir.path(), &log).guestfs(),
+			first().layout(),
 			share.clone(),
 			timing(100, 5000),
 		));
@@ -2627,8 +2625,9 @@ esac"#,
 		});
 		t.mapped().await;
 		sleep(Duration::from_millis(2100)).await;
+		let checked = now_ms();
 		assert_eq!(send(&t.share, "rotated").await, Ok("Z:".to_owned()));
-		t.touch("lost", "1326");
+		t.touch("lost", &format!("1326 {checked}"));
 		sleep(Duration::from_millis(500)).await;
 		assert_eq!(t.runs(), [MAPPED, WATCHING, ROTATED, UNMAP, ROTATED]);
 		assert_eq!(send(&t.share, "rotated").await, Ok("Z:".to_owned()));
@@ -2655,7 +2654,7 @@ esac"#,
 			"{waited:?}"
 		);
 		assert_eq!(t.runs(), [MAPPED, WATCHING, UNMAP, MAPPED]);
-		assert!(running(watch), "the watch was stopped");
+		assert!(t.fake.running(watch), "the watch was stopped");
 		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
 		t.stop().await;
 	}
@@ -2700,7 +2699,7 @@ esac"#,
 		assert_eq!(send(&t.share, "rotated").await, Ok("Z:".to_owned()));
 		assert!(replaced.elapsed() < Duration::from_secs(1));
 		assert_eq!(t.runs(), [MAPPED, WATCHING, ROTATED, UNMAP, ROTATED]);
-		assert!(running(watch), "the watch was stopped");
+		assert!(t.fake.running(watch), "the watch was stopped");
 		assert_eq!(send(&t.share, "rotated").await, Ok("Z:".to_owned()));
 		sleep(Duration::from_millis(200)).await;
 		assert_eq!(t.runs().len(), 5, "mapped again: {:?}", t.runs());
@@ -2727,7 +2726,7 @@ esac"#,
 		failed_with(send(&t.share, "wrong").await, "(1326)");
 		sleep(Duration::from_millis(800)).await;
 		assert_eq!(t.runs(), [MAPPED, WATCHING, WRONG, UNMAP, WRONG]);
-		assert!(running(watch), "the watch was stopped");
+		assert!(t.fake.running(watch), "the watch was stopped");
 		t.stop().await;
 	}
 
@@ -2735,14 +2734,14 @@ esac"#,
 	async fn a_watch_that_ends_is_started_again_without_a_map() {
 		let t = Running::start(timing(200, 5000));
 		let first = t.mapped().await;
-		std::fs::remove_file(t.path("watch.pid")).expect("pid removed");
 		t.touch("quit", "");
 		until_runs(&t.log, 3).await;
-		assert!(gone(first).await);
+		assert!(t.fake.gone(first).await);
 		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
 		sleep(Duration::from_millis(300)).await;
 		assert_eq!(t.runs(), [MAPPED, WATCHING, WATCHING]);
-		assert!(running(pid_in(&t.path("watch.pid")).await));
+		let again = t.fake.newer(first).await;
+		assert!(t.fake.running(again));
 		t.stop().await;
 	}
 
@@ -2753,7 +2752,10 @@ esac"#,
 		failed_with(send(&t.share, "right").await, "bind link");
 		until_runs(&t.log, 4).await;
 		let all = t.runs();
-		assert_eq!(&all[..4], [MAPPED, WATCHING, MAPPED, WATCHING], "{all:?}");
+		assert_eq!(&all[..2], [MAPPED, WATCHING], "{all:?}");
+		let mut again = all[2..4].to_vec();
+		again.sort();
+		assert_eq!(again, [MAPPED, WATCHING], "{all:?}");
 		std::fs::remove_file(t.path("noapply")).expect("found");
 		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
 		assert!(!t.runs().iter().any(|run| run == UNMAP), "{:?}", t.runs());
@@ -2769,17 +2771,19 @@ esac"#,
 		sleep(Duration::from_millis(600)).await;
 		assert!(!t.path("break").exists(), "the watch never saw the error");
 		assert_eq!(t.runs(), [MAPPED, WATCHING]);
-		assert!(running(watch));
+		assert!(t.fake.running(watch));
 		t.stop().await;
 	}
 
 	#[tokio::test]
-	async fn dropping_the_layout_kills_its_watch_at_once() {
+	async fn dropping_the_layout_stops_its_watch_at_once() {
 		let dir = tempfile::tempdir().expect("tempdir");
 		let log = dir.path().join("runs");
+		let fake = Fake::new(dir.path(), &log);
 		let share = ShareState::new();
 		let mut layout = Box::pin(keep_layout(
-			sharing(dir.path(), &log),
+			fake.guestfs(),
+			sharing(dir.path()),
 			share.clone(),
 			timing(100, 5000),
 		));
@@ -2787,49 +2791,48 @@ esac"#,
 			() = &mut layout => panic!("the layout ended"),
 			watch = async {
 				assert_eq!(send(&share, "right").await, Ok("Z:".to_owned()));
-				pid_in(&dir.path().join("watch.pid")).await
+				fake.watch().await
 			} => watch,
 		};
-		assert!(running(watch));
+		assert!(fake.running(watch));
 		drop(layout);
 		std::thread::sleep(Duration::from_millis(300));
-		assert!(!running(watch), "the watch outlived its layout");
+		assert!(!fake.running(watch), "the watch outlived its layout");
 	}
 
 	#[tokio::test]
-	async fn map_failures_are_read_with_their_code() {
-		let dir = tempfile::tempdir().expect("tempdir");
-		let coded = script(
-			dir.path(),
-			r#"echo '{"code":1219,"failed":"map","message":"in use"}'; echo 'Error: in use' >&2; exit 1"#,
-		);
-		let failure = finished(
-			Path::new("sh"),
-			&[coded.into()],
-			None,
-			"sbx-guestfs map",
-			Duration::from_secs(5),
-		)
+	async fn failures_carry_their_os_code_and_a_late_call_is_told_apart() {
+		let failure = called("map", Duration::from_secs(5), || -> anyhow::Result<()> {
+			Err(fake_failure(1219))
+		})
 		.await
 		.expect_err("failed");
 		assert_eq!(failure.code, Some(1219));
-		assert!(failure.message.contains("in use"), "{}", failure.message);
-		assert_eq!(failure.source, Source::Coded);
-		let plain = script(dir.path(), "echo 'Error: no secret' >&2; exit 1");
-		let failure = finished(
-			Path::new("sh"),
-			&[plain.into()],
-			None,
-			"sbx-guestfs map",
-			Duration::from_secs(5),
-		)
+		assert!(
+			failure.message.starts_with("map failed (1219): "),
+			"{}",
+			failure.message
+		);
+		let failure = called("unmap", Duration::from_secs(5), || -> anyhow::Result<()> {
+			Err(anyhow::anyhow!("no connection"))
+		})
 		.await
 		.expect_err("failed");
-		assert_eq!(failure.source, Source::Unstructured);
+		assert_eq!(failure.code, None);
+		assert_eq!(failure.message, "unmap failed (no code): no connection");
+		let failure = called(
+			"map",
+			Duration::from_millis(100),
+			|| -> anyhow::Result<()> {
+				std::thread::sleep(Duration::from_millis(500));
+				Ok(())
+			},
+		)
+		.await
+		.expect_err("late");
 		assert_eq!(failure.code, None);
 		assert!(
-			failure.message.contains("older than 912fb3f7")
-				&& failure.message.contains("no secret"),
+			failure.message.contains("did not finish within 100ms"),
 			"{}",
 			failure.message
 		);
@@ -2877,21 +2880,22 @@ esac"#,
 	async fn without_a_share_the_links_are_made_at_once() {
 		let dir = tempfile::tempdir().expect("tempdir");
 		let log = dir.path().join("runs");
-		let program = script(
-			dir.path(),
-			&format!("echo \"$*\" >> {}; exec sleep 600", log.display()),
-		);
+		let fake = Fake::new(dir.path(), &log);
 		let layout = Layout {
-			program: PathBuf::from("sh"),
 			share: None,
-			watch: vec![program.into(), "watch".into(), "--apply".into()],
-			remove: Vec::new(),
-			backing: None,
+			..sharing(dir.path())
 		};
-		let task = tokio::spawn(keep_layout(layout, ShareState::new(), TIMING));
+		let task = tokio::spawn(keep_layout(
+			fake.guestfs(),
+			layout,
+			ShareState::new(),
+			TIMING,
+		));
 		until_runs(&log, 1).await;
+		let watch = fake.watch().await;
+		assert!(fake.running(watch));
 		task.abort();
 		let _ = task.await;
-		assert_eq!(runs(&log), ["watch --apply"]);
+		assert_eq!(runs(&log), [WATCHING]);
 	}
 }
