@@ -5,7 +5,7 @@ import { remowt } from './generated/mod.ts';
 import { sh } from './testing.ts';
 
 const AGENT = Deno.env.get('REMOWT_TEST_AGENT') ??
-	new URL('../../../target/debug/remowt-agent', import.meta.url).pathname;
+	new URL('../../target/debug/remowt-agent', import.meta.url).pathname;
 
 type Spec = remowt.subprocess.SpawnSpec.Ty;
 

@@ -286,11 +286,11 @@ Deno.test({
 	},
 });
 
-const FLEET = new URL('../../..', import.meta.url).pathname;
+const REPO = new URL('../..', import.meta.url).pathname;
 
 async function fromFlake(attr: string, path: string): Promise<string> {
 	const built = await new Deno.Command('nix', {
-		args: ['build', '--no-link', '--print-out-paths', `${FLEET}#${attr}`],
+		args: ['build', '--no-link', '--print-out-paths', `${REPO}#${attr}`],
 		stdin: 'null',
 		stdout: 'piped',
 		stderr: 'piped',

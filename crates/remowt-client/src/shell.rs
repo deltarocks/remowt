@@ -121,7 +121,7 @@ mod tests {
 		let path = std::env::var_os("REMOWT_TEST_AGENT")
 			.map(PathBuf::from)
 			.unwrap_or_else(|| {
-				PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/remowt-agent")
+				PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/remowt-agent")
 			});
 		assert!(
 			path.is_file(),

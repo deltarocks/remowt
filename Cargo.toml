@@ -1,0 +1,53 @@
+[workspace]
+members = ["cmds/*", "crates/*"]
+resolver = "3"
+package.version = "0.1.9"
+package.edition = "2024"
+package.rust-version = "1.95.0"
+package.license = "MIT"
+
+[workspace.dependencies]
+remowt-client = { version = "0.1.9", path = "crates/remowt-client" }
+remowt-endpoints = { version = "0.1.9", path = "crates/remowt-endpoints" }
+remowt-link-shared = { version = "0.1.9", path = "crates/remowt-link-shared" }
+remowt-plugin = { version = "0.1.9", path = "crates/remowt-plugin" }
+remowt-polkit-shared = { version = "0.1.9", path = "crates/polkit-shared" }
+remowt-ui-prompt = { version = "0.1.9", path = "crates/remowt-ui-prompt" }
+
+bifrostlink = "0.6.4"
+
+iroh = { version = "1.0.0", features = ["unstable-custom-transports"] }
+
+anyhow = "1.0"
+base64 = "0.22.1"
+bytes = "1.11.0"
+camino = "1.2.2"
+clap = { version = "4.5", features = ["derive", "env", "unicode", "wrap_help"] }
+futures = "0.3.31"
+hex = "0.4.3"
+nix = { version = "0.31.2", features = ["fs", "user"] }
+rand = "0.10.0"
+# https://github.com/Eugeny/russh/pull/822
+russh = { git = "https://github.com/Eugeny/russh", rev = "450e682a83c1cb6833d401faaa31f948b1325460", default-features = false, features = ["flate2", "ring", "rsa"] }
+russh-config = "0.58.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+tempfile = "3.20"
+thiserror = "2.0.12"
+tokio = { version = "1.45.1", features = ["fs", "macros", "rt", "rt-multi-thread", "sync", "time", "tracing"] }
+tokio-util = "0.7.11"
+tokio-vsock = "0.7.3"
+tracing = "0.1"
+tracing-journald = "0.3.2"
+tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4"] }
+windows-service = "0.8.1"
+windows-sys = "0.61"
+zbus = "5.16.0"
+zbus_polkit = "5.0.0"
+
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"
