@@ -11,7 +11,7 @@ export const HOST_HELLO = new Uint8Array([
 	0x74,
 	0x2d,
 	0x68,
-	0x01,
+	0x02,
 ]);
 export const AGENT_HELLO = new Uint8Array([
 	0xfe,
@@ -21,8 +21,10 @@ export const AGENT_HELLO = new Uint8Array([
 	0x74,
 	0x2d,
 	0x61,
-	0x01,
+	0x02,
 ]);
+export const SESSION_VERSION = HOST_HELLO[7];
+const AGENT_MAGIC = AGENT_HELLO.subarray(0, 7);
 export const HOST_HELLO_LEN = 16;
 export const AGENT_HELLO_LEN = 33;
 export const MAX_FRAME = 64 << 20;
@@ -65,6 +67,31 @@ export function parseAgentHello(
 	address[0] = kind + 1;
 	address.set(bytes.subarray(17), 1);
 	return { echo, agent: addressCodec.decode(new Input(address)) };
+}
+
+export class SessionVersionError extends Error {
+	override name = 'SessionVersionError';
+	readonly agentVersion: number;
+	readonly hostVersion = SESSION_VERSION;
+
+	constructor(agentVersion: number) {
+		super(
+			`remowt session version mismatch: the agent speaks version ${agentVersion}, this host speaks version ${SESSION_VERSION}`,
+		);
+		this.agentVersion = agentVersion;
+	}
+}
+
+function startsHello(byte: number): boolean {
+	return byte === HOST_HELLO[0] || byte === AGENT_HELLO[0];
+}
+
+function otherVersion(bytes: Uint8Array, hello: Uint8Array): number | null {
+	const version = bytes[7];
+	return startsWith(bytes, hello.subarray(0, 7)) && version !== hello[7] &&
+			!startsHello(version)
+		? version
+		: null;
 }
 
 function startsWith(bytes: Uint8Array, prefix: Uint8Array, at = 0): boolean {
@@ -245,6 +272,7 @@ export class HostLink {
 	#helloEpoch = 0;
 	#timer: ReturnType<typeof setTimeout> | null = null;
 	#stopped = false;
+	#failure: Error | null = null;
 	readonly closed: Promise<void>;
 
 	constructor(rpc: Rpc<Address>, stream: Stream) {
@@ -269,13 +297,13 @@ export class HostLink {
 			return Promise.resolve(this.#agent);
 		}
 		if (this.#stopped) {
-			return Promise.reject(new Error('the link is closed'));
+			return Promise.reject(this.#closedError());
 		}
 		return new Promise((resolve, reject) => {
 			const check = () => {
 				if (this.#stopped && !predicate(this.#agent)) {
 					done();
-					reject(new Error('the link is closed'));
+					reject(this.#closedError());
 				} else if (predicate(this.#agent)) {
 					done();
 					resolve(this.#agent);
@@ -296,6 +324,15 @@ export class HostLink {
 			this.#listeners.add(check);
 			signal?.addEventListener('abort', abort, { once: true });
 		});
+	}
+
+	#closedError(): Error {
+		return this.#failure ?? new Error('the link is closed');
+	}
+
+	#refuse(agentVersion: number): Error {
+		this.#failure = new SessionVersionError(agentVersion);
+		return this.#failure;
 	}
 
 	onSession(listener: (agent: Address) => void): () => void {
@@ -431,19 +468,31 @@ export class HostLink {
 		const buf = this.#buf;
 		while (true) {
 			if (this.#session === null) {
-				const at = indexOf(buf.bytes, AGENT_HELLO);
+				const at = indexOf(buf.bytes, AGENT_MAGIC);
 				if (at < 0) {
-					const keep = AGENT_HELLO.length - 1;
+					const keep = AGENT_MAGIC.length - 1;
 					if (buf.length > keep) {
 						buf.consume(buf.length - keep);
 					}
 					return;
 				}
 				buf.consume(at);
+				if (buf.length <= AGENT_MAGIC.length) {
+					return;
+				}
+				if (startsHello(buf.bytes[AGENT_MAGIC.length])) {
+					buf.consume(AGENT_MAGIC.length);
+					continue;
+				}
 				if (buf.length < AGENT_HELLO_LEN) {
 					return;
 				}
-				const hello = parseAgentHello(buf.consume(AGENT_HELLO_LEN));
+				const bytes = buf.consume(AGENT_HELLO_LEN);
+				const theirs = otherVersion(bytes, AGENT_HELLO);
+				if (theirs !== null) {
+					throw this.#refuse(theirs);
+				}
+				const hello = parseAgentHello(bytes);
 				if (hello !== null && hello.echo === this.#nonce) {
 					this.#startSession(hello.agent);
 				}
@@ -466,6 +515,10 @@ export class HostLink {
 			if (bytes[0] === 0xfe) {
 				if (buf.length < AGENT_HELLO_LEN) {
 					return;
+				}
+				const theirs = otherVersion(bytes, AGENT_HELLO);
+				if (theirs !== null) {
+					throw this.#refuse(theirs);
 				}
 				if (parseAgentHello(bytes.subarray(0, AGENT_HELLO_LEN)) !== null) {
 					buf.consume(AGENT_HELLO_LEN);

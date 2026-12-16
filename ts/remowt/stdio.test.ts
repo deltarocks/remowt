@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects, assertStringIncludes } from '@std/assert';
+import { assertEquals } from '@std/assert';
 import { lengthPrefixed, Rpc } from '@deltarocks/bifrostlink';
 import { type Address, rpcOptions, USER } from './address.ts';
 import { remowt } from './generated/mod.ts';
@@ -107,19 +107,6 @@ Deno.test('an agent without a share answers map_share with no_share', async () =
 	});
 });
 
-Deno.test({
-	name: 'an old agent answers map_share with an error',
-	ignore: Deno.env.get('REMOWT_OLD_AGENT') === undefined,
-	async fn() {
-		await using link = overStdio(Deno.env.get('REMOWT_OLD_AGENT'));
-		const guest = new remowt.guest.Service.Client(link.rpc.remote(link.agent));
-		const error = await assertRejects(() =>
-			guest.map_share({ secret: 'hunter2' })
-		);
-		assertStringIncludes(String(error), 'no handler defined');
-	},
-});
-
 Deno.test('a shell runs its program in its directory with its environment', async () => {
 	await using link = overStdio();
 	const dir = await Deno.makeTempDir();
@@ -163,32 +150,6 @@ Deno.test('a shell runs its program in its directory with its environment', asyn
 	}
 });
 
-Deno.test({
-	name: 'an old agent answers open_shell_with with an error',
-	ignore: Deno.env.get('REMOWT_OLD_AGENT') === undefined,
-	async fn() {
-		await using link = overStdio(Deno.env.get('REMOWT_OLD_AGENT'));
-		const remote = link.rpc.remote(link.agent);
-		const pty = new remowt.pty.Service.Client(remote);
-		const [pipe] = await remote.pipe('shell');
-		const error = await assertRejects(() =>
-			pty.open_shell_with({
-				tunnel: pipe,
-				spec: {
-					program: null,
-					args: [],
-					env: [],
-					cwd: null,
-					term: 'xterm-256color',
-					cols: 80,
-					rows: 24,
-				},
-			})
-		);
-		assertStringIncludes(String(error), 'no handler defined');
-	},
-});
-
 Deno.test('a shell reports how it exited', async () => {
 	await using link = overStdio();
 	const remote = link.rpc.remote(link.agent);
@@ -216,15 +177,4 @@ Deno.test('a shell reports how it exited', async () => {
 		kind: 'ok',
 		value: { kind: 'code', value: 6 },
 	});
-});
-
-Deno.test({
-	name: 'an old agent answers wait_shell with an error',
-	ignore: Deno.env.get('REMOWT_OLD_AGENT') === undefined,
-	async fn() {
-		await using link = overStdio(Deno.env.get('REMOWT_OLD_AGENT'));
-		const pty = new remowt.pty.Service.Client(link.rpc.remote(link.agent));
-		const error = await assertRejects(() => pty.wait_shell({ id: 0n }));
-		assertStringIncludes(String(error), 'no handler defined');
-	},
 });

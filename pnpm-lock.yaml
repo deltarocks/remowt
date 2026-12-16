@@ -7,8 +7,8 @@ settings:
 catalogs:
   default:
     '@deltarocks/bifrostlink':
-      specifier: ^0.3.3
-      version: 0.3.3
+      specifier: ^0.3.5
+      version: 0.3.5
     '@std/assert':
       specifier: jsr:^1.0.19
       version: 1.0.19
@@ -25,7 +25,7 @@ importers:
     dependencies:
       '@deltarocks/bifrostlink':
         specifier: 'catalog:'
-        version: 0.3.3
+        version: 0.3.5
     devDependencies:
       '@std/assert':
         specifier: 'catalog:'
@@ -184,11 +184,14 @@ packages:
     resolution: {integrity: sha512-mhkINmhKZEvtLntIA9t/ZT1x+1ESsywcPqoJz8gYfJLyn7R4MPiJrXTWb0u6dC0l3ztVmZTUirvs6GpIRq1StQ==}
     engines: {node: ^22.18.0 || >=24.11.0}
 
-  '@deltarocks/bifrostlink@0.3.3':
-    resolution: {integrity: sha512-xZBQUUKYxBUZazpWKr3V3Mij76It3g9YGa8/e9MLDzG779ESvaVPX0s542Rgd1Tjr2Ored9g4wRKfNT4+L+Nsw==, tarball: https://registry.npmjs.org/@deltarocks/bifrostlink/-/bifrostlink-0.3.3.tgz}
+  '@deltarocks/bifrostlink@0.3.5':
+    resolution: {integrity: sha512-tAAMROeFBl1Cp4hV+ecOCnrRxF3mq/HOuRmuZan8694NQkjqAGRwKPwwAxl3WQ/AAkPiryuHP0SQ+PVVxfJQ2Q==, tarball: https://registry.npmjs.org/@deltarocks/bifrostlink/-/bifrostlink-0.3.5.tgz}
 
-  '@deltarocks/pds-bytes-runtime@0.2.0':
-    resolution: {integrity: sha512-9ucIuQl3O7SlMtvvR4jQbX9mEGiGNaR20DCZwiT+uF1xh7Q4MBPZM99hQTQ7SmW/5L2bywlpbeTTxmZQDhHnkA==, tarball: https://registry.npmjs.org/@deltarocks/pds-bytes-runtime/-/pds-bytes-runtime-0.2.0.tgz}
+  '@deltarocks/pds-bits-runtime@0.2.1':
+    resolution: {integrity: sha512-mJiQWdOJD6CU4+Ie/Gx0UxyRt/p1vCd0dloqyBdbLoAAuDyEJX89pfxQCKljt2i8KU6sC1ZQb4m9QKaZCxf5cQ==, tarball: https://registry.npmjs.org/@deltarocks/pds-bits-runtime/-/pds-bits-runtime-0.2.1.tgz}
+
+  '@deltarocks/pds-bytes-runtime@0.2.1':
+    resolution: {integrity: sha512-uH2PXjG0LF+cB8HELuLLUtSQPTy9UtVbane/d73h1bFhGgBZjXzduKHUsvMIhb2FIK1OlCPMP2uAs1X/zIt7eg==, tarball: https://registry.npmjs.org/@deltarocks/pds-bytes-runtime/-/pds-bytes-runtime-0.2.1.tgz}
 
   '@deltarocks/raphus@0.1.1':
     resolution: {integrity: sha512-TwP/a6PLKVBCFsmZOu6NBTk/lTJOn4JCHLvzIhVrQ2Q0ezf3xmcAM0FZOb3W/jq31jzxuPZVturijBT6maPUaQ==, tarball: https://registry.npmjs.org/@deltarocks/raphus/-/raphus-0.1.1.tgz}
@@ -499,11 +502,16 @@ snapshots:
       '@babel/helper-string-parser': 8.1.5
       '@babel/helper-validator-identifier': 8.1.5
 
-  '@deltarocks/bifrostlink@0.3.3':
+  '@deltarocks/bifrostlink@0.3.5':
     dependencies:
-      '@deltarocks/pds-bytes-runtime': 0.2.0
+      '@deltarocks/pds-bits-runtime': 0.2.1
+      '@deltarocks/pds-bytes-runtime': 0.2.1
 
-  '@deltarocks/pds-bytes-runtime@0.2.0': {}
+  '@deltarocks/pds-bits-runtime@0.2.1':
+    dependencies:
+      '@deltarocks/pds-bytes-runtime': 0.2.1
+
+  '@deltarocks/pds-bytes-runtime@0.2.1': {}
 
   '@deltarocks/raphus@0.1.1':
     dependencies:

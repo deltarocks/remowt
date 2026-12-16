@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::fmt;
 
 use bifrostlink::AddressT;
-use bifrostlink::error::{ErrorT, ListenerForYourRequestHasBeenDeadError, ResponseError};
 use serde::{Deserialize, Serialize};
 
 pub mod editor;
@@ -129,40 +128,7 @@ pub(crate) const TEST_AGENT: Address = Address::Agent(TEST_CONN);
 
 pub mod plugin;
 
-#[derive(thiserror::Error, Debug)]
-pub enum Error {
-	#[error("listener is dead")]
-	ListenerDead,
-	#[error("response: {0}")]
-	Response(String),
-}
-
-impl From<ListenerForYourRequestHasBeenDeadError> for Error {
-	fn from(_value: ListenerForYourRequestHasBeenDeadError) -> Self {
-		Self::ListenerDead
-	}
-}
-impl From<serde_json::Error> for Error {
-	fn from(e: serde_json::Error) -> Self {
-		Self::Response(format!("{e}"))
-	}
-}
-impl From<pds::Error> for Error {
-	fn from(e: pds::Error) -> Self {
-		Self::Response(format!("{e}"))
-	}
-}
-impl From<Error> for ResponseError {
-	fn from(val: Error) -> Self {
-		ResponseError(val.to_string())
-	}
-}
-impl From<ResponseError> for Error {
-	fn from(value: ResponseError) -> Self {
-		Self::Response(value.0)
-	}
-}
-impl ErrorT for Error {}
+pub use generated::remowt::Error;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Source(pub Cow<'static, str>);
@@ -175,8 +141,6 @@ impl fmt::Display for Source {
 pub struct BifConfig;
 impl bifrostlink::Config for BifConfig {
 	type Address = Address;
-
-	type Error = Error;
 
 	fn import_route(me: &Address, neighbor: &Address, to: &Address, _path: &[Address]) -> bool {
 		match (me, neighbor) {

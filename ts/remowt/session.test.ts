@@ -17,6 +17,7 @@ import {
 	keepShareMapped,
 	MAX_FRAME,
 	parseAgentHello,
+	SessionVersionError,
 } from './session.ts';
 import { sleep, within } from './testing.ts';
 
@@ -115,6 +116,41 @@ Deno.test('the host links to the agent that echoes its nonce', async () => {
 	for (const byte of hello) {
 		await t.fake.write([byte]);
 	}
+	assertEquals(await within(t.link.connected()), AGENT);
+});
+
+function version1(hello: Uint8Array): Uint8Array {
+	const old = hello.slice();
+	old[7] = 1;
+	return old;
+}
+
+Deno.test('an agent hello of another version is refused', async () => {
+	await using t = setUp();
+	const nonce = await t.fake.hostHello();
+	await t.fake.write(version1(agentHello(nonce, AGENT)));
+	const refused = await assertRejects(
+		() => within(t.link.connected()),
+		SessionVersionError,
+		'remowt session version mismatch: the agent speaks version 1, this host speaks version 2',
+	);
+	assertEquals([refused.agentVersion, refused.hostVersion], [1, 2]);
+	await assertRejects(() => within(t.link.closed), SessionVersionError);
+});
+
+Deno.test('an agent of another version that takes over a session is refused', async () => {
+	await using t = setUp();
+	await linked(t.link, t.fake);
+	await t.fake.write(version1(agentHello(0n, AGENT)));
+	await assertRejects(() => within(t.link.closed), SessionVersionError);
+	assertEquals(t.link.agent, null);
+});
+
+Deno.test('a hello cut short before its version is skipped', async () => {
+	await using t = setUp();
+	const nonce = await t.fake.hostHello();
+	await t.fake.write(AGENT_HELLO.subarray(0, 7));
+	await t.fake.write(agentHello(nonce, AGENT));
 	assertEquals(await within(t.link.connected()), AGENT);
 });
 

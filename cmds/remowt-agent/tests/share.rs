@@ -48,20 +48,6 @@ async fn an_agent_without_a_share_answers_no_share() {
 	assert_eq!(answer, Err(GuestError::NoShare));
 }
 
-#[tokio::test]
-async fn an_old_agent_answers_map_share_with_an_error() {
-	let Some(old) = std::env::var_os("REMOWT_OLD_AGENT") else {
-		eprintln!("skipped: REMOWT_OLD_AGENT is not set");
-		return;
-	};
-	let (_agent, _rpc, client) = over_stdio(PathBuf::from(old));
-	let answer = timeout(STEP, client.map_share("hunter2".to_owned()))
-		.await
-		.expect("in time");
-	eprintln!("an old agent answers map_share with {answer:?}");
-	assert!(answer.is_err());
-}
-
 fn backing() -> remowt_link_shared::generated::remowt::guest::ShareBacking {
 	remowt_link_shared::generated::remowt::guest::ShareBacking {
 		server: "192.168.49.1".to_owned(),
@@ -87,26 +73,4 @@ async fn an_agent_without_a_share_answers_configure_share_with_no_share() {
 	.expect("in time")
 	.expect("linked");
 	assert_eq!(answer, Err(GuestError::NoShare));
-}
-
-#[tokio::test]
-async fn an_old_agent_answers_configure_share_with_an_error() {
-	let Some(old) = std::env::var_os("REMOWT_OLD_AGENT") else {
-		eprintln!("skipped: REMOWT_OLD_AGENT is not set");
-		return;
-	};
-	let (_agent, _rpc, client) = over_stdio(PathBuf::from(old));
-	let answer = timeout(
-		STEP,
-		client.configure_share(
-			r"D:\ws\project".to_owned(),
-			backing(),
-			vec!["target".to_owned()],
-			"hunter2".to_owned(),
-		),
-	)
-	.await
-	.expect("in time");
-	eprintln!("an old agent answers configure_share with {answer:?}");
-	assert!(answer.is_err());
 }

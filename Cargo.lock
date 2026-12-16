@@ -428,15 +428,17 @@ dependencies = [
 
 [[package]]
 name = "bifrostlink"
-version = "0.6.4"
+version = "0.6.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97308f2c469b12357a73042351147e41ac4b979dfec9d3f55f64ce36756b1ecd"
+checksum = "1584c91e7db4bbd861cf3987b0ae935c3b88548dddf5e08984ca81b002f1ed59"
 dependencies = [
  "bytes",
  "futures",
  "madsim-tokio",
+ "pds-bits-runtime",
  "pds-bytes-runtime",
  "rand 0.10.4",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -3092,10 +3094,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "pds-bytes-runtime"
-version = "0.2.0"
+name = "pds-bits-runtime"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d52799011efdbf69a21e4cf0d835e3e9e6722e845bb727d8a57c827d6c6ce6fa"
+checksum = "c93dbc612c63a3dc0d5b069aa7a2cd7072a925d3b3de64f466b5a42d073e9f5f"
+dependencies = [
+ "pds-bytes-runtime",
+]
+
+[[package]]
+name = "pds-bytes-runtime"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0158ee8c21d3a9209d502e5f443c6928015500f850e6be2b712eb09ee171a9dc"
 dependencies = [
  "psm",
 ]

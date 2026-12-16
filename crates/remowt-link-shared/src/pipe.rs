@@ -126,7 +126,7 @@ mod tests {
 			let stream = tunnel
 				.connect()
 				.await
-				.map_err(|e| crate::Error::Response(e.to_string()))?;
+				.map_err(|e| bifrostlink::RpcError::Internal(e.to_string()))?;
 			tokio::spawn(async move {
 				let (mut r, mut w) = tokio::io::split(stream);
 				let _ = tokio::io::copy(&mut r, &mut w).await;

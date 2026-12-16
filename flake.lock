@@ -86,17 +86,17 @@
     "pds2": {
       "flake": false,
       "locked": {
-        "lastModified": 1796780278,
-        "narHash": "sha256-vp7D+s2do2jfh0Egh71IrWT5zaPwLXqawlTMYi/pmVQ=",
+        "lastModified": 1797432386,
+        "narHash": "sha256-CGW6OBzNvosWO3PDbI/E5D3gpOXnbd5dU4jGvgfDqbg=",
         "owner": "deltarocks",
         "repo": "pds2",
-        "rev": "0a928b708a288737dfa542d9d6dfd70a2c850551",
+        "rev": "d94182e1947cb8ff4ce8c209402251cbc236dc6e",
         "type": "github"
       },
       "original": {
         "owner": "deltarocks",
         "repo": "pds2",
-        "rev": "0a928b708a288737dfa542d9d6dfd70a2c850551",
+        "rev": "d94182e1947cb8ff4ce8c209402251cbc236dc6e",
         "type": "github"
       }
     },

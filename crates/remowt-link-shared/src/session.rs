@@ -1,7 +1,7 @@
-use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use std::{fmt, io};
 
 use bifrostlink::{Port, Rpc, Rtt};
 use bytes::{Buf as _, BufMut as _, Bytes, BytesMut};
@@ -18,8 +18,9 @@ use crate::generated::remowt::session::service::{
 };
 use crate::{Address, BifConfig, ConnId};
 
-pub const HOST_HELLO: [u8; 8] = *b"\xffrmwt-h\x01";
-pub const AGENT_HELLO: [u8; 8] = *b"\xfermwt-a\x01";
+pub const HOST_HELLO: [u8; 8] = *b"\xffrmwt-h\x02";
+pub const AGENT_HELLO: [u8; 8] = *b"\xfermwt-a\x02";
+pub const SESSION_VERSION: u8 = HOST_HELLO[7];
 pub const HOST_HELLO_LEN: usize = 16;
 pub const AGENT_HELLO_LEN: usize = 33;
 pub const MAX_FRAME: usize = 64 << 20;
@@ -35,10 +36,57 @@ enum Event {
 	Frame(Bytes),
 	HostHello(u64),
 	AgentHello { echo: u64, agent: Address },
+	Mismatch(VersionMismatch),
 	Garbage,
 	Eof,
 	PortClosed,
 	HostGone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+	Host,
+	Agent,
+}
+
+impl fmt::Display for Side {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(match self {
+			Side::Host => "host",
+			Side::Agent => "agent",
+		})
+	}
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct VersionMismatch {
+	pub peer: Side,
+	pub theirs: u8,
+}
+
+impl fmt::Display for VersionMismatch {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let ours = match self.peer {
+			Side::Host => Side::Agent,
+			Side::Agent => Side::Host,
+		};
+		write!(
+			f,
+			"remowt session version mismatch: the {} speaks version {}, this {ours} speaks version {SESSION_VERSION}",
+			self.peer, self.theirs
+		)
+	}
+}
+
+impl std::error::Error for VersionMismatch {}
+
+fn starts_hello(byte: u8) -> bool {
+	byte == HOST_HELLO[0] || byte == AGENT_HELLO[0]
+}
+
+fn other_version(bytes: &[u8], hello: &[u8; 8]) -> Option<u8> {
+	(bytes[..7] == hello[..7] && bytes[7] != hello[7] && !starts_hello(bytes[7]))
+		.then_some(bytes[7])
 }
 
 pub fn host_hello(nonce: u64) -> Bytes {
@@ -128,10 +176,17 @@ impl<R: AsyncRead + Unpin> Reader<R> {
 		Ok(true)
 	}
 
-	async fn scan(&mut self, magic: &[u8; 8], total: usize) -> io::Result<Option<Bytes>> {
+	async fn scan(&mut self, magic: &[u8], total: usize) -> io::Result<Option<Bytes>> {
 		loop {
 			if let Some(pos) = self.buf.windows(magic.len()).position(|w| w == magic) {
 				self.buf.advance(pos);
+				if !self.need(magic.len() + 1).await? {
+					return Ok(None);
+				}
+				if starts_hello(self.buf[magic.len()]) {
+					self.buf.advance(magic.len());
+					continue;
+				}
 				if !self.need(total).await? {
 					return Ok(None);
 				}
@@ -157,6 +212,13 @@ impl<R: AsyncRead + Unpin> Reader<R> {
 				if !self.need(HOST_HELLO_LEN).await? {
 					return Ok(Event::Eof);
 				}
+				if let Some(theirs) = other_version(&self.buf, &HOST_HELLO) {
+					self.buf.advance(HOST_HELLO_LEN);
+					return Ok(Event::Mismatch(VersionMismatch {
+						peer: Side::Host,
+						theirs,
+					}));
+				}
 				if self.buf[..8] != HOST_HELLO {
 					return Ok(Event::Garbage);
 				}
@@ -166,6 +228,13 @@ impl<R: AsyncRead + Unpin> Reader<R> {
 			0xfe => {
 				if !self.need(AGENT_HELLO_LEN).await? {
 					return Ok(Event::Eof);
+				}
+				if let Some(theirs) = other_version(&self.buf, &AGENT_HELLO) {
+					self.buf.advance(AGENT_HELLO_LEN);
+					return Ok(Event::Mismatch(VersionMismatch {
+						peer: Side::Agent,
+						theirs,
+					}));
 				}
 				match parse_agent_hello(&self.buf[..AGENT_HELLO_LEN]) {
 					Some((echo, agent)) => {
@@ -385,11 +454,17 @@ where
 			let event = if let Some(current) = &mut session {
 				next_event(&mut reader, current).await?
 			} else {
-				match reader.scan(&HOST_HELLO, HOST_HELLO_LEN).await? {
-					Some(mut hello) => {
-						hello.advance(8);
-						Event::HostHello(hello.get_u64())
-					}
+				match reader.scan(&HOST_HELLO[..7], HOST_HELLO_LEN).await? {
+					Some(mut hello) => match other_version(&hello, &HOST_HELLO) {
+						Some(theirs) => Event::Mismatch(VersionMismatch {
+							peer: Side::Host,
+							theirs,
+						}),
+						None => {
+							hello.advance(8);
+							Event::HostHello(hello.get_u64())
+						}
+					},
 					None => Event::Eof,
 				}
 			};
@@ -423,7 +498,14 @@ where
 					end(&mut session);
 					writer.send(writer.next_epoch(), announce.clone()).await;
 				}
-				Event::AgentHello { .. } | Event::Garbage => {
+				Event::Mismatch(refused) if refused.peer == Side::Host => {
+					end(&mut session);
+					if medium == Medium::Connection {
+						return Err(io::Error::new(io::ErrorKind::InvalidData, refused));
+					}
+					warn!("{refused}");
+				}
+				Event::AgentHello { .. } | Event::Mismatch(_) | Event::Garbage => {
 					warn!("unexpected bytes on the session, waiting for the host to start over");
 					end(&mut session);
 				}
@@ -499,10 +581,21 @@ where
 		let event = if let Some((_, current)) = &mut session {
 			next_event(&mut reader, current).await?
 		} else {
-			match timeout(HANDSHAKE_RETRY, reader.scan(&AGENT_HELLO, AGENT_HELLO_LEN)).await {
-				Ok(Ok(Some(hello))) => match parse_agent_hello(&hello) {
-					Some((echo, agent)) => Event::AgentHello { echo, agent },
-					None => Event::Garbage,
+			match timeout(
+				HANDSHAKE_RETRY,
+				reader.scan(&AGENT_HELLO[..7], AGENT_HELLO_LEN),
+			)
+			.await
+			{
+				Ok(Ok(Some(hello))) => match other_version(&hello, &AGENT_HELLO) {
+					Some(theirs) => Event::Mismatch(VersionMismatch {
+						peer: Side::Agent,
+						theirs,
+					}),
+					None => match parse_agent_hello(&hello) {
+						Some((echo, agent)) => Event::AgentHello { echo, agent },
+						None => Event::Garbage,
+					},
 				},
 				Ok(Ok(None)) => Event::Eof,
 				Ok(Err(e)) => return Err(e),
@@ -547,7 +640,15 @@ where
 				agent_tx.send_replace(None);
 				return Ok(());
 			}
+			Event::Mismatch(refused) if refused.peer == Side::Agent => {
+				if let Some((agent, _)) = session.take() {
+					rpc.remove_direct(agent);
+				}
+				agent_tx.send_replace(None);
+				return Err(io::Error::new(io::ErrorKind::InvalidData, refused));
+			}
 			Event::AgentHello { .. }
+			| Event::Mismatch(_)
 			| Event::HostHello(_)
 			| Event::Garbage
 			| Event::PortClosed
@@ -948,6 +1049,116 @@ mod tests {
 		assert_eq!(read_agent_hello(&mut host_end).await, (1, TEST_AGENT));
 		sleep(HOST_SILENCE * 4).await;
 		assert_eq!(ended.load(Ordering::SeqCst), 0);
+	}
+
+	fn version_1(hello: Bytes) -> Vec<u8> {
+		let mut old = hello.to_vec();
+		old[7] = 1;
+		old
+	}
+
+	#[tokio::test]
+	async fn an_agent_refuses_a_host_hello_of_another_version() {
+		let (mut host_end, agent_end) = duplex(1 << 16);
+		let agent = Rpc::<BifConfig>::new(TEST_AGENT);
+		let task = spawn_agent(agent, agent_end, Medium::Connection);
+		host_end
+			.write_all(&version_1(host_hello(1)))
+			.await
+			.expect("write");
+		let refused = timeout(WAIT, task)
+			.await
+			.expect("in time")
+			.expect("joined")
+			.expect_err("refused");
+		assert_eq!(
+			refused.to_string(),
+			"remowt session version mismatch: the host speaks version 1, this agent speaks version 2"
+		);
+		assert_eq!(
+			refused
+				.get_ref()
+				.and_then(|e| e.downcast_ref::<VersionMismatch>()),
+			Some(&VersionMismatch {
+				peer: Side::Host,
+				theirs: 1
+			})
+		);
+	}
+
+	#[tokio::test]
+	async fn a_serial_agent_keeps_waiting_after_a_host_hello_of_another_version() {
+		let (mut host_end, agent_end) = duplex(1 << 16);
+		let agent = Rpc::<BifConfig>::new(TEST_AGENT);
+		let task = spawn_agent(agent, agent_end, Medium::Serial);
+		assert_eq!(read_agent_hello(&mut host_end).await, (0, TEST_AGENT));
+		host_end
+			.write_all(&version_1(host_hello(1)))
+			.await
+			.expect("write");
+		host_end.write_all(&host_hello(2)).await.expect("write");
+		assert_eq!(read_agent_hello(&mut host_end).await, (2, TEST_AGENT));
+		assert!(!task.is_finished());
+	}
+
+	#[tokio::test]
+	async fn a_host_refuses_an_agent_hello_of_another_version() {
+		let (host_end, mut agent_end) = duplex(1 << 16);
+		let host = Rpc::<BifConfig>::new(Address::User);
+		let (r, w) = tokio::io::split(host_end);
+		let mut link = connect_host(host, r, w);
+		let nonce = read_host_hello(&mut agent_end).await;
+		agent_end
+			.write_all(&version_1(agent_hello(nonce, &TEST_AGENT).expect("hello")))
+			.await
+			.expect("write");
+		let refused = timeout(WAIT, link.closed())
+			.await
+			.expect("in time")
+			.expect_err("refused");
+		assert_eq!(
+			refused.to_string(),
+			"remowt session version mismatch: the agent speaks version 1, this host speaks version 2"
+		);
+		assert_eq!(
+			timeout(WAIT, link.connected()).await.expect("in time"),
+			None
+		);
+	}
+
+	#[tokio::test]
+	async fn a_host_refuses_an_agent_of_another_version_that_takes_over_a_session() {
+		let (host_end, mut agent_end) = duplex(1 << 16);
+		let host = Rpc::<BifConfig>::new(Address::User);
+		let (r, w) = tokio::io::split(host_end);
+		let mut link = connect_host(host, r, w);
+		let nonce = read_host_hello(&mut agent_end).await;
+		agent_end
+			.write_all(&agent_hello(nonce, &TEST_AGENT).expect("hello"))
+			.await
+			.expect("write");
+		assert_eq!(
+			timeout(WAIT, link.connected()).await.expect("in time"),
+			Some(TEST_AGENT)
+		);
+		agent_end
+			.write_all(&version_1(agent_hello(0, &TEST_AGENT).expect("hello")))
+			.await
+			.expect("write");
+		let refused = timeout(WAIT, link.closed())
+			.await
+			.expect("in time")
+			.expect_err("refused");
+		assert_eq!(
+			refused
+				.get_ref()
+				.and_then(|e| e.downcast_ref::<VersionMismatch>()),
+			Some(&VersionMismatch {
+				peer: Side::Agent,
+				theirs: 1
+			})
+		);
+		assert_eq!(*link.agent.borrow(), None);
 	}
 
 	#[test]

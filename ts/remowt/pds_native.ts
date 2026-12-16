@@ -13,7 +13,7 @@ export {
 	pds_u16,
 	pds_u32,
 	pds_u8,
-	pds_varint,
+	pds_varu64,
 	pds_void,
 } from '@deltarocks/bifrostlink/pds_native';
 export { pds_i32 } from './pds.ts';

@@ -1,9 +1,6 @@
-import("specializer:bytes", u8, u16, u32, i32, bool, void);
+import("specializer:bytes", u8, u16, u32, i32, bool, void, varu64);
 import("specializer:protodef", container, union, array, option, pstring, buffer);
 import("specializer:bifrostlink", pipe, result);
-
-@scalar u64 @encoding bytes::varint64
-def_native(varint);
 
 def_native(path);
 
@@ -15,19 +12,19 @@ def_native(source);
 
 def(text) {
 	export;
-} => pstring(Count: varint);
+} => pstring(Count: varu64);
 
 def(bytes) {
 	export;
-} => buffer(Count: varint);
+} => buffer(Count: varu64);
 
 def(texts) {
 	export;
-} => array(Count: varint) => text;
+} => array(Count: varu64) => text;
 
 def(paths) {
 	export;
-} => array(Count: varint) => path;
+} => array(Count: varu64) => path;
 
 namespace(remowt) {
 	namespace(session) {
@@ -61,14 +58,14 @@ namespace(remowt) {
 		service(Service) {
 			request(map_share, id: 1) {
 				field(secret) => text;
-			} => result(Ok: text, Err: Error);
+			} => result(Ok: text, Err: guest::Error);
 
 			request(configure_share, id: 2) {
 				field(root) => text;
 				field(backing) => ShareBacking;
 				field(owned) => texts;
 				field(secret) => text;
-			} => result(Ok: text, Err: Error);
+			} => result(Ok: text, Err: guest::Error);
 		};
 	};
 
@@ -86,7 +83,7 @@ namespace(remowt) {
 		service(Service) {
 			request(read_file_tiny, id: 1) {
 				field(path) => path;
-			} => result(Ok: bytes, Err: Error);
+			} => result(Ok: bytes, Err: fs::Error);
 
 			request(file_exists, id: 2) {
 				field(path) => path;
@@ -94,13 +91,13 @@ namespace(remowt) {
 
 			request(read_dir_raw, id: 3) {
 				field(path) => path;
-			} => result(Ok: paths, Err: Error);
+			} => result(Ok: paths, Err: fs::Error);
 
-			request(mktemp_dir_raw, id: 4) {} => result(Ok: path, Err: Error);
+			request(mktemp_dir_raw, id: 4) {} => result(Ok: path, Err: fs::Error);
 
 			request(rm_file, id: 5) {
 				field(path) => path;
-			} => result(Ok: void, Err: Error);
+			} => result(Ok: void, Err: fs::Error);
 		};
 	};
 
@@ -117,7 +114,7 @@ namespace(remowt) {
 
 		def(Sources) {
 			export;
-		} => array(Count: varint) => source;
+		} => array(Count: varu64) => source;
 
 		service(Service) {
 			request(prompt_enum, id: 1, cancel: true) {
@@ -125,20 +122,20 @@ namespace(remowt) {
 				field(description) => text;
 				field(variants) => texts;
 				field(source) => Sources;
-			} => result(Ok: u32, Err: Error);
+			} => result(Ok: u32, Err: prompt::Error);
 
 			request(prompt_text, id: 2, cancel: true) {
 				field(echo) => bool;
 				field(prompt) => text;
 				field(description) => text;
 				field(source) => Sources;
-			} => result(Ok: text, Err: Error);
+			} => result(Ok: text, Err: prompt::Error);
 
 			request(display_text, id: 3, cancel: true) {
 				field(error) => bool;
 				field(description) => text;
 				field(source) => Sources;
-			} => result(Ok: void, Err: Error);
+			} => result(Ok: void, Err: prompt::Error);
 		};
 	};
 
@@ -163,7 +160,7 @@ namespace(remowt) {
 				field(program) => option => text;
 				field(netrc) => option => text;
 				field(tunnel) => pipe;
-			} => result(Ok: StagedNetrc, Err: Error);
+			} => result(Ok: StagedNetrc, Err: nix_daemon::Error);
 		};
 	};
 
@@ -177,18 +174,18 @@ namespace(remowt) {
 		service(Service) {
 			request(start, id: 1) {
 				field(unit) => text;
-			} => result(Ok: void, Err: Error);
+			} => result(Ok: void, Err: systemd::Error);
 
 			request(stop, id: 2) {
 				field(unit) => text;
-			} => result(Ok: void, Err: Error);
+			} => result(Ok: void, Err: systemd::Error);
 		};
 	};
 
 	namespace(pty) {
 		def(ShellId) {
 			export;
-		} => varint;
+		} => varu64;
 
 		def(Error) {
 			export;
@@ -211,7 +208,7 @@ namespace(remowt) {
 		} => container {
 			field(program) => option => text;
 			field(args) => texts;
-			field(env) => array(Count: varint) => subprocess::EnvVar;
+			field(env) => array(Count: varu64) => subprocess::EnvVar;
 			field(cwd) => option => path;
 			field(term) => text;
 			field(cols) => u16;
@@ -224,22 +221,22 @@ namespace(remowt) {
 				field(term) => text;
 				field(cols) => u16;
 				field(rows) => u16;
-			} => result(Ok: ShellId, Err: Error);
+			} => result(Ok: ShellId, Err: pty::Error);
 
 			request(resize, id: 2) {
 				field(id) => ShellId;
 				field(cols) => u16;
 				field(rows) => u16;
-			} => result(Ok: void, Err: Error);
+			} => result(Ok: void, Err: pty::Error);
 
 			request(open_shell_with, id: 3) {
 				field(tunnel) => pipe;
 				field(spec) => ShellSpec;
-			} => result(Ok: ShellId, Err: Error);
+			} => result(Ok: ShellId, Err: pty::Error);
 
 			request(wait_shell, id: 4) {
 				field(id) => ShellId;
-			} => result(Ok: subprocess::ExitStatus, Err: Error);
+			} => result(Ok: subprocess::ExitStatus, Err: pty::Error);
 		};
 	};
 
@@ -253,15 +250,15 @@ namespace(remowt) {
 		service(Service) {
 			request(open_editor, id: 1) {
 				field(socket_path) => text;
-			} => result(Ok: void, Err: Error);
+			} => result(Ok: void, Err: editor::Error);
 
 			request(expose_tcp, id: 2) {
 				field(addr) => text;
-			} => result(Ok: u16, Err: Error);
+			} => result(Ok: u16, Err: editor::Error);
 
 			request(expose_udp, id: 3) {
 				field(addr) => text;
-			} => result(Ok: u16, Err: Error);
+			} => result(Ok: u16, Err: editor::Error);
 		};
 	};
 
@@ -282,19 +279,19 @@ namespace(remowt) {
 			request(load_plugin, id: 1) {
 				field(id) => u16;
 				field(name) => text;
-			} => result(Ok: void, Err: Error);
+			} => result(Ok: void, Err: plugin::Error);
 
 			request(load_plugin_path, id: 2) {
 				field(id) => u16;
 				field(path) => text;
-			} => result(Ok: void, Err: Error);
+			} => result(Ok: void, Err: plugin::Error);
 		};
 	};
 
 	namespace(subprocess) {
 		def(ProcId) {
 			export;
-		} => varint;
+		} => varu64;
 
 		def(Error) {
 			export;
@@ -344,7 +341,7 @@ namespace(remowt) {
 		} => container {
 			field(program) => text;
 			field(args) => texts;
-			field(env) => array(Count: varint) => EnvVar;
+			field(env) => array(Count: varu64) => EnvVar;
 			field(env_clear) => bool;
 			field(cwd) => option => path;
 			field(stdin) => StdioSpec;
@@ -377,25 +374,25 @@ namespace(remowt) {
 		service(Service) {
 			request(spawn, id: 1) {
 				field(spec) => SpawnSpec;
-			} => result(Ok: ProcId, Err: Error);
+			} => result(Ok: ProcId, Err: subprocess::Error);
 
 			request(wait, id: 2) {
 				field(id) => ProcId;
-			} => result(Ok: ExitCode, Err: Error);
+			} => result(Ok: ExitCode, Err: subprocess::Error);
 
 			request(kill, id: 3) {
 				field(id) => ProcId;
 				field(signal) => i32;
-			} => result(Ok: void, Err: Error);
+			} => result(Ok: void, Err: subprocess::Error);
 
 			request(spawn_with, id: 4) {
 				field(spec) => SpawnSpec;
 				field(lifetime) => Lifetime;
-			} => result(Ok: ProcId, Err: Error);
+			} => result(Ok: ProcId, Err: subprocess::Error);
 
 			request(wait_status, id: 5) {
 				field(id) => ProcId;
-			} => result(Ok: ExitStatus, Err: Error);
+			} => result(Ok: ExitStatus, Err: subprocess::Error);
 		};
 	};
 
@@ -419,24 +416,24 @@ namespace(remowt) {
 		service(Service) {
 			request(setup, id: 1) {
 				field(client_id) => endpoint_id;
-			} => result(Ok: IrohEndpointAddr, Err: Error);
+			} => result(Ok: IrohEndpointAddr, Err: iroh_tunnel::Error);
 
 			request(peer_addr, id: 2) {
-			} => result(Ok: IrohEndpointAddr, Err: Error);
+			} => result(Ok: IrohEndpointAddr, Err: iroh_tunnel::Error);
 
 			request(peer_allow, id: 3) {
 				field(peer) => address;
 				field(id) => endpoint_id;
-			} => result(Ok: void, Err: Error);
+			} => result(Ok: void, Err: iroh_tunnel::Error);
 
 			request(peer_dial, id: 4) {
 				field(peer) => address;
 				field(addr) => IrohEndpointAddr;
-			} => result(Ok: void, Err: Error);
+			} => result(Ok: void, Err: iroh_tunnel::Error);
 
 			request(peer_report, id: 5) {
 				field(peer) => address;
-			} => result(Ok: text, Err: Error);
+			} => result(Ok: text, Err: iroh_tunnel::Error);
 		};
 	};
 
@@ -464,16 +461,16 @@ namespace(remowt) {
 			request(connect_tcp, id: 1) {
 				field(tunnel) => pipe;
 				field(addr) => text;
-			} => result(Ok: void, Err: Error);
+			} => result(Ok: void, Err: forward::Error);
 
 			request(open_udp, id: 2) {
 				field(addr) => text;
-			} => result(Ok: varint, Err: Error);
+			} => result(Ok: varu64, Err: forward::Error);
 
 			request(connect_unix, id: 3) {
 				field(tunnel) => pipe;
 				field(path) => text;
-			} => result(Ok: void, Err: Error);
+			} => result(Ok: void, Err: forward::Error);
 		};
 	};
 };

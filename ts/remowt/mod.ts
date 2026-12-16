@@ -19,6 +19,8 @@ export {
 	MAX_FRAME,
 	parseAgentHello,
 	serveKeepalive,
+	SESSION_VERSION,
+	SessionVersionError,
 	type ShareResult,
 	type Stream,
 } from './session.ts';

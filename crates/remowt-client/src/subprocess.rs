@@ -77,7 +77,7 @@ impl RemowtChild {
 		let wait = async move {
 			loop {
 				match client.wait(id).await {
-					Err(remowt_link_shared::Error::ListenerDead) => {
+					Err(remowt_link_shared::Error::Rpc(bifrostlink::RpcError::Disconnected)) => {
 						warn!(
 							id,
 							"lost the agent link while waiting for a process, asking again"

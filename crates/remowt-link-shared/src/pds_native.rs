@@ -1,9 +1,8 @@
 #![allow(non_snake_case)]
 
 pub use bifrostlink::pds::natives::{
-	pds_bool, pds_i32, pds_i64, pds_u8, pds_u16, pds_u32, pds_void,
+	pds_bool, pds_i32, pds_i64, pds_u8, pds_u16, pds_u32, pds_varu64, pds_void,
 };
-pub use bifrostlink::pds_native::pds_varint;
 
 use bifrostlink::pds::protobuf::{read_varint, varint_size, write_varint};
 use bifrostlink::pds::{Error, Input, Output, Result};

@@ -19,7 +19,7 @@
     };
     sbx-gvisor.url = "git+file:///home/lach/Projects/deltarocks/sbx-gvisor?ref=HEAD";
     pds2 = {
-      url = "github:deltarocks/pds2/0a928b708a288737dfa542d9d6dfd70a2c850551";
+      url = "github:deltarocks/pds2/d94182e1947cb8ff4ce8c209402251cbc236dc6e";
       flake = false;
     };
   };
