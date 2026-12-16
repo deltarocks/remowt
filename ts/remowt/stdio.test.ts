@@ -1,13 +1,52 @@
-import { assertEquals, assertRejects } from '@std/assert';
+import { assert, assertEquals, assertRejects } from '@std/assert';
 import { lengthPrefixed, Rpc } from '@deltarocks/bifrostlink';
 import { type Address, rpcOptions, USER } from './address.ts';
 import { remowt } from './generated/mod.ts';
-import { sh } from './testing.ts';
+import { detachedSh, sh, sleep } from './testing.ts';
 
 const AGENT = Deno.env.get('REMOWT_TEST_AGENT') ??
 	new URL('../../target/debug/remowt-agent', import.meta.url).pathname;
 
-type Spec = remowt.subprocess.SpawnSpec.Ty;
+async function running(
+	fs: remowt.fs.Service.Client<Address>,
+	pid: number,
+): Promise<boolean> {
+	try {
+		const stat = new TextDecoder().decode(
+			await fs.read_file_tiny({ path: `/proc/${pid}/stat` }),
+		);
+		return !stat.split(')').pop()!.trim().startsWith('Z');
+	} catch (e) {
+		if (e instanceof remowt.fs.NotFound.Error) {
+			return false;
+		}
+		throw e;
+	}
+}
+
+async function gone(
+	fs: remowt.fs.Service.Client<Address>,
+	pid: number,
+): Promise<boolean> {
+	for (let i = 0; i < 200; i++) {
+		if (!(await running(fs, pid))) {
+			return true;
+		}
+		await sleep(25);
+	}
+	return false;
+}
+
+async function pidIn(path: string): Promise<number> {
+	for (let i = 0; i < 400; i++) {
+		const pid = Number((await Deno.readTextFile(path).catch(() => '')).trim());
+		if (pid > 0) {
+			return pid;
+		}
+		await sleep(25);
+	}
+	throw new Error(`no pid in ${path}`);
+}
 
 function overStdio(binary = AGENT) {
 	const conn = crypto.randomUUID();
@@ -48,41 +87,71 @@ Deno.test('a file is read over stdio', async () => {
 
 Deno.test('an exit code and a signal are reported', async () => {
 	await using link = overStdio();
-	const sub = new remowt.subprocess.Service.Client(
+	const linked = new remowt.subprocess.Linked.Client(
 		link.rpc.remote(link.agent),
 	);
-	const status = async (
-		spec: Spec,
-		lifetime: remowt.subprocess.Lifetime.Ty,
-	) => {
-		const id = await sub.spawn_with({ spec, lifetime });
-		return await sub.wait_status({ id });
-	};
-	assertEquals(await status(sh('exit 3'), { kind: 'detached' }), {
-		kind: 'code',
-		value: 3,
-	});
-	assertEquals(await status(sh('kill -9 $$'), { kind: 'link' }), {
-		kind: 'signal',
-		value: 9,
-	});
+	using three = await linked.spawn({ spec: sh('exit 3') });
+	assertEquals(await three.wait(), { kind: 'code', value: 3 });
+	using killed = await linked.spawn({ spec: sh('kill -9 $$') });
+	assertEquals(await killed.wait(), { kind: 'signal', value: 9 });
+
+	const detached = new remowt.subprocess.Detached.Client(
+		link.rpc.remote(link.agent),
+	);
+	const id = await detached.spawn({ spec: detachedSh('exit 4') });
+	assertEquals(await detached.wait({ id }), { kind: 'code', value: 4 });
+	assertEquals(await detached.status({ id }), { kind: 'code', value: 4 });
+	await assertRejects(
+		() => detached.wait({ id: id + 1n }),
+		remowt.subprocess.NoSuchProcess.Error,
+	);
+});
+
+Deno.test('a released linked process is killed and a detached one is not', async () => {
+	await using link = overStdio();
+	const dir = await Deno.makeTempDir();
+	try {
+		const remote = link.rpc.remote(link.agent);
+		const linked = new remowt.subprocess.Linked.Client(remote);
+		const detached = new remowt.subprocess.Detached.Client(remote);
+		const fs = new remowt.fs.Service.Client(remote);
+		const sleeper = (name: string) =>
+			`echo $$ > ${dir}/${name}; exec sleep 600`;
+		const released = await linked.spawn({ spec: sh(sleeper('linked')) });
+		const id = await detached.spawn({ spec: detachedSh(sleeper('detached')) });
+		const linkedPid = await pidIn(`${dir}/linked`);
+		const detachedPid = await pidIn(`${dir}/detached`);
+		released.dispose();
+		assert(await gone(fs, linkedPid), 'the released process survived');
+		assert(await running(fs, detachedPid), 'the detached process died');
+		const listed = await detached.list();
+		assert(
+			listed.some((p) =>
+				p.id === id && p.pid === detachedPid && p.status === null
+			),
+			JSON.stringify(listed, (_k, v) => typeof v === 'bigint' ? String(v) : v),
+		);
+		await detached.kill({ id, signal: 9 });
+		assertEquals(await detached.wait({ id }), { kind: 'signal', value: 9 });
+	} finally {
+		await Deno.remove(dir, { recursive: true });
+	}
 });
 
 Deno.test('stdout comes through a pipe', async () => {
 	await using link = overStdio();
-	const sub = new remowt.subprocess.Service.Client(
+	const linked = new remowt.subprocess.Linked.Client(
 		link.rpc.remote(link.agent),
 	);
 	const [pipe, accept] = await link.rpc.remote(link.agent).pipe('stdout');
-	const id = await sub.spawn_with({
+	using echo = await linked.spawn({
 		spec: sh('echo deno-42', { kind: 'tunnel', value: pipe }),
-		lifetime: { kind: 'detached' },
 	});
 	const stream = await accept.accept();
 	const out = await new Response(stream.readable).text();
 	await stream.writable.close().catch(() => {});
 	assertEquals(out, 'deno-42\n');
-	assertEquals(await sub.wait_status({ id }), { kind: 'code', value: 0 });
+	assertEquals(await echo.wait(), { kind: 'code', value: 0 });
 });
 
 Deno.test('an agent without a share answers map_share with no_share', async () => {

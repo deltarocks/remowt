@@ -8,7 +8,7 @@ use bifrostlink::{Rpc, Rtt};
 use remowt_endpoints::fs::FsClient;
 use remowt_endpoints::pty::{Error as PtyError, PtyClient, ShellId, ShellSpec};
 use remowt_endpoints::subprocess::{
-	EnvVar, ExitStatus, Lifetime, ProcId, SpawnSpec, StderrSpec, StdioSpec, SubprocessClient,
+	EnvVar, ExitStatus, LinkedClient, Process, SpawnSpec, StderrSpec, StdioSpec,
 };
 use remowt_link_shared::generated::remowt::pty::SpawnFailed;
 use remowt_link_shared::pipe::PipeStream;
@@ -135,7 +135,7 @@ impl StdioAgent {
 		.is_ok()
 	}
 
-	async fn inner_agent(&self) -> (Address, ProcId) {
+	async fn inner_agent(&self) -> (Address, Process) {
 		let id = ConnId::generate();
 		let remote = self.rpc.remote(self.address());
 		let (stdin, stdin_accept) = remote.pipe("stdin").await.expect("offered");
@@ -152,13 +152,10 @@ impl StdioAgent {
 			stdout: StdioSpec::Tunnel(stdout),
 			stderr: StderrSpec::Null,
 		};
-		let proc = timeout(
-			STEP,
-			SubprocessClient::new(remote).spawn_with(spec, Lifetime::Detached),
-		)
-		.await
-		.expect("in time")
-		.expect("spawned");
+		let proc = timeout(STEP, LinkedClient::new(remote).spawn(spec))
+			.await
+			.expect("in time")
+			.expect("spawned");
 		let stdin = timeout(STEP, stdin_accept.accept())
 			.await
 			.expect("in time")
@@ -425,13 +422,12 @@ async fn the_shells_tree_ends_when_its_agent_is_killed() {
 	let shell = agent.pid(&format!("{dir}/shell")).await;
 	let daemon = agent.pid(&format!("{dir}/daemon")).await;
 	let guard = agent.stat(shell).await.expect("the shell runs").ppid;
-	let subprocess = SubprocessClient::new(agent.rpc.remote(agent.address()));
-	timeout(STEP, subprocess.kill(proc, 9))
+	timeout(STEP, proc.kill(9))
 		.await
 		.expect("in time")
 		.expect("killed");
 	assert_eq!(
-		timeout(STEP, subprocess.wait_status(proc))
+		timeout(STEP, proc.wait())
 			.await
 			.expect("in time")
 			.expect("waited"),

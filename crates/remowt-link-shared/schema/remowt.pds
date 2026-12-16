@@ -398,16 +398,24 @@ namespace(remowt) {
 			field(stderr) => StderrSpec;
 		};
 
-		def(ExitCode) {
-			export;
-		} => option => i32;
-
-		def(Lifetime) {
+		def(DetachedOutput) {
 			export;
 		} => union(Tag: u8) {
-			variant(detached, match: 0);
+			variant(null, match: 0);
 
-			variant(link, match: 1);
+			variant(path, match: 1) => path;
+		};
+
+		def(DetachedSpec) {
+			export;
+		} => container {
+			field(program) => text;
+			field(args) => texts;
+			field(env) => array(Count: varu64) => EnvVar;
+			field(env_clear) => bool;
+			field(cwd) => option => path;
+			field(stdout) => DetachedOutput;
+			field(stderr) => DetachedOutput;
 		};
 
 		def(ExitStatus) {
@@ -420,28 +428,53 @@ namespace(remowt) {
 			variant(unknown, match: 2);
 		};
 
-		service(Service) {
+		def(DetachedProcess) {
+			export;
+		} => container {
+			field(id) => ProcId;
+			field(program) => text;
+			field(args) => texts;
+			field(pid) => u32;
+			field(status) => option => ExitStatus;
+		};
+
+		def(DetachedProcesses) {
+			export;
+		} => array(Count: varu64) => DetachedProcess;
+
+		interface(Process) {
+			request(wait, id: 1) {} => ExitStatus;
+
+			request(kill, id: 2) {
+				field(signal) => i32;
+			};
+		};
+
+		service(Linked) {
 			request(spawn, id: 1) {
 				field(spec) => SpawnSpec;
+			} => Process;
+		};
+
+		service(Detached) {
+			request(spawn, id: 1) {
+				field(spec) => DetachedSpec;
 			} => ProcId;
 
-			request(wait, id: 2) {
+			request(status, id: 2) {
 				field(id) => ProcId;
-			} => ExitCode;
+			} => option => ExitStatus;
 
-			request(kill, id: 3) {
+			request(wait, id: 3) {
+				field(id) => ProcId;
+			} => ExitStatus;
+
+			request(kill, id: 4) {
 				field(id) => ProcId;
 				field(signal) => i32;
 			};
 
-			request(spawn_with, id: 4) {
-				field(spec) => SpawnSpec;
-				field(lifetime) => Lifetime;
-			} => ProcId;
-
-			request(wait_status, id: 5) {
-				field(id) => ProcId;
-			} => ExitStatus;
+			request(list, id: 5) {} => DetachedProcesses;
 		};
 	};
 

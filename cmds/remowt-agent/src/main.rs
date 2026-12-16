@@ -7,14 +7,20 @@ use bifrostlink::Rpc;
 use clap::Parser;
 #[cfg(any(target_os = "linux", windows))]
 use remowt_endpoints::pty::Pty;
-use remowt_endpoints::{forward::Forward, fs::Fs, iroh_tunnel::IrohTunnel, subprocess::Subprocess};
+use remowt_endpoints::{
+	forward::Forward,
+	fs::Fs,
+	iroh_tunnel::IrohTunnel,
+	subprocess::{Detached, Linked},
+};
 #[cfg(unix)]
 use remowt_endpoints::{nix_daemon::NixDaemon, systemd::Systemd};
 #[cfg(any(target_os = "linux", windows))]
 use remowt_link_shared::generated::remowt::pty::service::Server as _;
 use remowt_link_shared::generated::remowt::{
 	forward::service::Server as _, fs::service::Server as _, guest::service::Server as _,
-	iroh_tunnel::service::Server as _, subprocess::service::Server as _,
+	iroh_tunnel::service::Server as _, subprocess::detached::Server as _,
+	subprocess::linked::Server as _,
 };
 #[cfg(unix)]
 use remowt_link_shared::generated::remowt::{
@@ -173,8 +179,6 @@ enum ForwardProto {
 	Tcp,
 	Udp,
 }
-
-pub(crate) type LinkEnded = Arc<dyn Fn() + Send + Sync>;
 
 enum Transport {
 	Stdio,
@@ -357,9 +361,8 @@ async fn main_real_agent(
 	Systemd.register_endpoints(&rpc);
 	#[cfg(any(target_os = "linux", windows))]
 	Pty::new().register_endpoints(&rpc);
-	let subprocess = Subprocess::new();
-	subprocess.clone().register_endpoints(&rpc);
-	let link_ended: LinkEnded = Arc::new(move || subprocess.end_link());
+	Linked.register_endpoints(&rpc);
+	Detached::new().register_endpoints(&rpc);
 	#[cfg(unix)]
 	NixDaemon::new().register_endpoints(&rpc);
 	IrohTunnel::new(dialer, hub, carriers, &rpc).register_endpoints(&rpc);
@@ -381,13 +384,8 @@ async fn main_real_agent(
 		#[cfg(unix)]
 		Transport::Path(path) => {
 			let (reader, writer) = tokio::net::UnixStream::connect(path).await?.into_split();
-			let (port, closed) = watched_port(reader, writer);
+			let (port, _) = watched_port(reader, writer);
 			rpc.add_direct(Address::User, port, bifrostlink::Rtt(0))?;
-			let link_ended = link_ended.clone();
-			tokio::spawn(async move {
-				let _ = closed.await;
-				link_ended();
-			});
 		}
 		_ => {}
 	}
@@ -401,7 +399,6 @@ async fn main_real_agent(
 		Transport::Stdio => {
 			if let Some(closed) = stdio_closed {
 				let _ = closed.await;
-				link_ended();
 				debug!("client link closed, exiting");
 			}
 			Ok(())
@@ -409,17 +406,15 @@ async fn main_real_agent(
 		#[cfg(unix)]
 		Transport::Path(_) => std::future::pending().await,
 		#[cfg(unix)]
-		Transport::Listen(path, cookie_hash) => {
-			unix::serve_client_socket(rpc, path, cookie_hash, link_ended).await
-		}
+		Transport::Listen(path, cookie_hash) => unix::serve_client_socket(rpc, path, cookie_hash).await,
 		#[cfg(target_os = "linux")]
-		Transport::Serial(name) => guest::serve_serial(&rpc, &name, link_ended).await,
+		Transport::Serial(name) => guest::serve_serial(&rpc, &name).await,
 		#[cfg(target_os = "linux")]
-		Transport::Vsock(port) => guest::serve_vsock(&rpc, port, link_ended).await,
+		Transport::Vsock(port) => guest::serve_vsock(&rpc, port).await,
 		#[cfg(windows)]
-		Transport::Serial(name) => windows::serve_serial(&rpc, &name, link_ended).await,
+		Transport::Serial(name) => windows::serve_serial(&rpc, &name).await,
 		#[cfg(windows)]
-		Transport::Pipe(name) => windows::serve_pipe(&rpc, &name, link_ended).await,
+		Transport::Pipe(name) => windows::serve_pipe(&rpc, &name).await,
 		other => bail!("{} is not supported on this system", other.flag()),
 	}
 }

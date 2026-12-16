@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow, bail};
 use camino::Utf8PathBuf;
 use futures::StreamExt as _;
 use remowt_endpoints::subprocess::{
-	EnvVar, Error, ProcId, SpawnSpec, StderrSpec, StdioSpec, SubprocessClient,
+	EnvVar, ExitStatus, LinkedClient, Process, SpawnSpec, StderrSpec, StdioSpec,
 };
 use remowt_link_shared::BifConfig;
 use remowt_link_shared::pipe::{PipeAccept, PipeStream};
@@ -50,8 +50,7 @@ pub struct RemowtChild {
 	pub stdin: Option<PipeStream>,
 	pub stdout: Option<PipeStream>,
 	pub stderr: Option<PipeStream>,
-	id: ProcId,
-	client: SubprocessClient<BifConfig>,
+	process: Process,
 }
 
 impl RemowtChild {
@@ -60,8 +59,7 @@ impl RemowtChild {
 			stdin,
 			stdout,
 			stderr,
-			id,
-			client,
+			process,
 		} = self;
 		drop(stdin);
 		let drain_out = async move {
@@ -75,17 +73,10 @@ impl RemowtChild {
 			}
 		};
 		let wait = async move {
-			loop {
-				match client.wait(id).await {
-					Err(Error::Rpc(bifrostlink::RpcError::Disconnected)) => {
-						warn!(
-							id,
-							"lost the agent link while waiting for a process, asking again"
-						);
-					}
-					Err(e) => return Err(anyhow!("agent wait failed: {e}")),
-					Ok(code) => return Ok(code),
-				}
+			match process.wait().await {
+				Ok(ExitStatus::Code(code)) => Ok(Some(code)),
+				Ok(ExitStatus::Signal(_) | ExitStatus::Unknown) => Ok(None),
+				Err(e) => Err(anyhow!("agent wait failed: {e}")),
 			}
 		};
 		let (code, _, _) = tokio::join!(wait, drain_out, drain_err);
@@ -93,8 +84,8 @@ impl RemowtChild {
 	}
 
 	pub async fn kill(&self, signal: i32) -> Result<()> {
-		self.client
-			.kill(self.id, signal)
+		self.process
+			.kill(signal)
 			.await
 			.map_err(|e| anyhow!("agent kill failed: {e}"))
 	}
@@ -159,9 +150,9 @@ impl Remowt {
 			_ => StderrSpec::Null,
 		};
 
-		let client: SubprocessClient<BifConfig> = if escalated {
+		let client: LinkedClient<BifConfig> = if escalated {
 			// Boxed to break the async-fn type cycle
-			Box::pin(self.run0_endpoints::<SubprocessClient<BifConfig>>()).await?
+			Box::pin(self.run0_endpoints::<LinkedClient<BifConfig>>()).await?
 		} else {
 			self.endpoints()
 		};
@@ -179,7 +170,7 @@ impl Remowt {
 			stdout: stdout_spec,
 			stderr: stderr_spec,
 		};
-		let id = client
+		let process = client
 			.spawn(spec)
 			.await
 			.map_err(|e| anyhow!("agent spawn failed: {e}"))?;
@@ -198,8 +189,7 @@ impl Remowt {
 			stdin: stdin_stream,
 			stdout: stdout_stream,
 			stderr: stderr_stream,
-			id,
-			client,
+			process,
 		})
 	}
 

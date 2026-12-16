@@ -142,19 +142,30 @@ async function spawned(
 	rpc: Rpc<Address>,
 	agent: Address,
 	spec: remowt.subprocess.SpawnSpec.Ty,
-	lifetime: remowt.subprocess.Lifetime.Ty,
-): Promise<remowt.subprocess.ProcId.Ty> {
-	const sub = new remowt.subprocess.Service.Client(rpc.remote(agent));
-	return await within(sub.spawn_with({ spec, lifetime }), STEP);
+): Promise<remowt.subprocess.Process.Client> {
+	const linked = new remowt.subprocess.Linked.Client(rpc.remote(agent));
+	return await within(linked.spawn({ spec }), STEP);
 }
 
-async function status(
+async function spawnedDetached(
 	rpc: Rpc<Address>,
 	agent: Address,
-	id: remowt.subprocess.ProcId.Ty,
-) {
-	const sub = new remowt.subprocess.Service.Client(rpc.remote(agent));
-	return await within(sub.wait_status({ id }), STEP);
+	spec: remowt.subprocess.DetachedSpec.Ty,
+): Promise<bigint> {
+	const detached = new remowt.subprocess.Detached.Client(rpc.remote(agent));
+	return await within(detached.spawn({ spec }), STEP);
+}
+
+function detachedCmd(line: string): remowt.subprocess.DetachedSpec.Ty {
+	return {
+		program: 'cmd',
+		args: ['/c', line],
+		env: [],
+		env_clear: false,
+		cwd: null,
+		stdout: { kind: 'null' },
+		stderr: { kind: 'null' },
+	};
 }
 
 async function exercise(rpc: Rpc<Address>, agent: Address) {
@@ -166,11 +177,10 @@ async function exercise(rpc: Rpc<Address>, agent: Address) {
 	assert(hosts.length > 0, 'the hosts file is empty');
 
 	const [pipe, accept] = await within(rpc.remote(agent).pipe('stdout'), STEP);
-	const echo = await spawned(
+	using echo = await spawned(
 		rpc,
 		agent,
 		cmd('echo win-42', { kind: 'tunnel', value: pipe }),
-		{ kind: 'detached' },
 	);
 	const stream = await within(accept.accept(), STEP);
 	assertEquals(
@@ -178,9 +188,15 @@ async function exercise(rpc: Rpc<Address>, agent: Address) {
 		'win-42',
 	);
 	await stream.writable.close().catch(() => {});
-	assertEquals(await status(rpc, agent, echo), { kind: 'code', value: 0 });
-	const seven = await spawned(rpc, agent, cmd('exit 7'), { kind: 'detached' });
-	assertEquals(await status(rpc, agent, seven), { kind: 'code', value: 7 });
+	assertEquals(await within(echo.wait(), STEP), { kind: 'code', value: 0 });
+	using seven = await spawned(rpc, agent, cmd('exit 7'));
+	assertEquals(await within(seven.wait(), STEP), { kind: 'code', value: 7 });
+	const detached = new remowt.subprocess.Detached.Client(rpc.remote(agent));
+	const eight = await spawnedDetached(rpc, agent, detachedCmd('exit 8'));
+	assertEquals(await within(detached.wait({ id: eight }), STEP), {
+		kind: 'code',
+		value: 8,
+	});
 }
 
 async function families(
@@ -188,14 +204,15 @@ async function families(
 	agent: Address,
 	linked: number,
 	detached: number,
-) {
+): Promise<remowt.subprocess.Process.Client> {
 	const family = (n: number) =>
-		cmd(`start /b ping -n ${n} 127.0.0.1 >nul & ping -n ${n} 127.0.0.1 >nul`);
-	await spawned(rpc, agent, family(linked), { kind: 'link' });
-	await spawned(rpc, agent, family(detached), { kind: 'detached' });
+		`start /b ping -n ${n} 127.0.0.1 >nul & ping -n ${n} 127.0.0.1 >nul`;
+	const held = await spawned(rpc, agent, cmd(family(linked)));
+	await spawnedDetached(rpc, agent, detachedCmd(family(detached)));
 	await sleep(2000);
 	assertEquals(await pings(linked), 2);
 	assertEquals(await pings(detached), 2);
+	return held;
 }
 
 const ignore = SCRIPT === undefined || DIR === undefined;
@@ -215,7 +232,7 @@ Deno.test({
 			);
 			const agent = await session(link, 'ts-serial');
 			await exercise(rpc, agent);
-			await families(rpc, agent, 607, 608);
+			using _held = await families(rpc, agent, 607, 608);
 			await sleep(HOST_SILENCE_MS + 5000);
 			assertEquals(await pings(607), 2, 'an idle Deno host lost its session');
 
@@ -337,18 +354,15 @@ async function outputOf(
 	line: string,
 ): Promise<string> {
 	const [pipe, accept] = await within(rpc.remote(agent).pipe('stdout'), STEP);
-	const id = await spawned(
+	using process = await spawned(
 		rpc,
 		agent,
 		cmd(line, { kind: 'tunnel', value: pipe }),
-		{
-			kind: 'detached',
-		},
 	);
 	const stream = await within(accept.accept(), STEP);
 	const out = await within(new Response(stream.readable).text(), STEP);
 	await stream.writable.close().catch(() => {});
-	await status(rpc, agent, id);
+	await within(process.wait(), STEP);
 	return out.trim();
 }
 
@@ -731,7 +745,7 @@ class ShareRig {
 
 	async holder(name: string) {
 		this.holders.add(name);
-		await spawned(
+		await spawnedDetached(
 			this.rpc,
 			this.agent!,
 			{
@@ -745,11 +759,9 @@ class ShareRig {
 				env: [],
 				env_clear: false,
 				cwd: null,
-				stdin: { kind: 'null' },
 				stdout: { kind: 'null' },
 				stderr: { kind: 'null' },
 			},
-			{ kind: 'detached' },
 		);
 		await eventually(
 			async () => /opened|failed/.test(await this.holderLog(name)),
@@ -789,9 +801,9 @@ class ShareRig {
 	}
 
 	async probe(name: string, interval: number) {
-		await within(
-			new remowt.subprocess.Service.Client(this.rpc.remote(this.agent!))
-				.spawn_with({
+		const probe = await within(
+			new remowt.subprocess.Linked.Client(this.rpc.remote(this.agent!))
+				.spawn({
 					spec: {
 						program: 'powershell',
 						args: [
@@ -807,7 +819,6 @@ class ShareRig {
 						stdout: { kind: 'null' },
 						stderr: { kind: 'null' },
 					},
-					lifetime: { kind: 'link' },
 				}),
 			STEP,
 		);
@@ -824,6 +835,7 @@ class ShareRig {
 					this.agent!,
 					`${WK}\\probe-${name}.log`,
 				);
+				probe.dispose();
 				return squeezed((read ?? '').split(/\r?\n/).filter((l) => l !== ''));
 			},
 		};
@@ -1295,9 +1307,11 @@ Deno.test({
 			const killedPrevious = rig.agent!;
 			const killedAt = Date.now();
 			const pid = (await run('(Get-Process remowt-agent).Id')).trim();
-			await spawned(rig.rpc, rig.agent!, cmd(`taskkill /F /PID ${pid}`), {
-				kind: 'detached',
-			});
+			await spawnedDetached(
+				rig.rpc,
+				rig.agent!,
+				detachedCmd(`taskkill /F /PID ${pid}`),
+			);
 			rig.agent = await newSession(rig, killedPrevious);
 			const reSentKill = await right.next(before + 2, 120_000);
 			rig.note(

@@ -4,12 +4,12 @@ use std::os::windows::io::IntoRawHandle as _;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::Transport;
 use crate::guestfs::{Guestfs, Library};
 use crate::service::{self, ServiceArgs, keep_layout, keep_share};
 use crate::share::ShareState;
 use crate::share_layout::LayoutStore;
 use crate::share_watch::os_watcher;
-use crate::{LinkEnded, Transport};
 use anyhow::{Context as _, Result, bail};
 use bifrostlink::Rpc;
 use remowt_link_shared::session::{Medium, serve_agent};
@@ -58,13 +58,13 @@ fn open_serial(path: &str) -> Result<NamedPipeClient> {
 	Ok(unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }?)
 }
 
-pub async fn serve_serial(rpc: &Rpc<BifConfig>, name: &str, on_end: LinkEnded) -> Result<()> {
+pub async fn serve_serial(rpc: &Rpc<BifConfig>, name: &str) -> Result<()> {
 	let path = serial_path(name);
 	debug!("serving the link on {path}");
 	loop {
 		let port = open_serial(&path)?;
 		let (reader, writer) = tokio::io::split(port);
-		if let Err(e) = serve_agent(rpc, reader, writer, Medium::Serial, &*on_end).await {
+		if let Err(e) = serve_agent(rpc, reader, writer, Medium::Serial, &|| {}).await {
 			warn!("serial session on {path} failed, opening it again: {e}");
 		}
 		tokio::time::sleep(REOPEN).await;
@@ -113,7 +113,7 @@ impl Drop for PipeAcl {
 	}
 }
 
-pub async fn serve_pipe(rpc: &Rpc<BifConfig>, name: &str, on_end: LinkEnded) -> Result<()> {
+pub async fn serve_pipe(rpc: &Rpc<BifConfig>, name: &str) -> Result<()> {
 	let path = format!(r"\\.\pipe\{name}");
 	let acl = PipeAcl::new()?;
 	let mut server = acl.create(
@@ -131,13 +131,11 @@ pub async fn serve_pipe(rpc: &Rpc<BifConfig>, name: &str, on_end: LinkEnded) -> 
 		if let Some(previous) = current.take() {
 			debug!("host reconnected, replacing the previous session");
 			previous.abort();
-			on_end();
 		}
 		let rpc = rpc.clone();
-		let on_end = on_end.clone();
 		current = Some(tokio::spawn(async move {
 			let (reader, writer) = tokio::io::split(connected);
-			if let Err(e) = serve_agent(&rpc, reader, writer, Medium::Connection, &*on_end).await {
+			if let Err(e) = serve_agent(&rpc, reader, writer, Medium::Connection, &|| {}).await {
 				warn!("named pipe session failed: {e}");
 			}
 		}));

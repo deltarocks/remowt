@@ -7,7 +7,8 @@ use bifrostlink::{Rpc, Rtt};
 use camino::Utf8PathBuf;
 use remowt_endpoints::fs::FsClient;
 use remowt_endpoints::subprocess::{
-	ExitStatus, Lifetime, SpawnSpec, StderrSpec, StdioSpec, SubprocessClient,
+	DetachedClient, DetachedOutput, DetachedSpec, ExitStatus, LinkedClient, ProcId, Process,
+	SpawnSpec, StderrSpec, StdioSpec,
 };
 use remowt_link_shared::port::child_port;
 #[cfg(unix)]
@@ -93,29 +94,49 @@ async fn pings(vm: &Vm, count: u32) -> usize {
 	.unwrap_or(usize::MAX)
 }
 
-async fn spawned(client: &SubprocessClient<BifConfig>, spec: SpawnSpec, lifetime: Lifetime) -> u64 {
-	timeout(STEP, client.spawn_with(spec, lifetime))
+fn detached_cmd(line: &str) -> DetachedSpec {
+	DetachedSpec {
+		program: "cmd".to_owned(),
+		args: vec!["/c".to_owned(), line.to_owned()],
+		env: vec![],
+		env_clear: false,
+		cwd: None,
+		stdout: DetachedOutput::Null,
+		stderr: DetachedOutput::Null,
+	}
+}
+
+async fn linked(rpc: &Rpc<BifConfig>, agent: &Address, spec: SpawnSpec) -> Process {
+	let client: LinkedClient<BifConfig> = LinkedClient::new(rpc.remote(agent.clone()));
+	timeout(STEP, client.spawn(spec))
 		.await
 		.expect("in time")
 		.expect("spawned")
 }
 
-async fn status(client: &SubprocessClient<BifConfig>, id: u64) -> ExitStatus {
-	timeout(STEP, client.wait_status(id))
+async fn detached(rpc: &Rpc<BifConfig>, agent: &Address, spec: DetachedSpec) -> ProcId {
+	let client: DetachedClient<BifConfig> = DetachedClient::new(rpc.remote(agent.clone()));
+	timeout(STEP, client.spawn(spec))
+		.await
+		.expect("in time")
+		.expect("spawned")
+}
+
+async fn status(process: &Process) -> ExitStatus {
+	timeout(STEP, process.wait())
 		.await
 		.expect("in time")
 		.expect("waited")
 }
 
 async fn output_of(rpc: &Rpc<BifConfig>, agent: &Address, line: &str) -> String {
-	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(agent.clone()));
 	let (pipe, accept) = timeout(STEP, rpc.remote(agent.clone()).pipe("stdout"))
 		.await
 		.expect("in time")
 		.expect("pipe");
 	let mut spec = cmd(line);
 	spec.stdout = StdioSpec::Tunnel(pipe);
-	let id = spawned(&sub, spec, Lifetime::Detached).await;
+	let process = linked(rpc, agent, spec).await;
 	let mut stream = timeout(STEP, accept.accept())
 		.await
 		.expect("in time")
@@ -125,7 +146,7 @@ async fn output_of(rpc: &Rpc<BifConfig>, agent: &Address, line: &str) -> String 
 		.await
 		.expect("in time")
 		.expect("read");
-	assert_eq!(status(&sub, id).await, ExitStatus::Code(0));
+	assert_eq!(status(&process).await, ExitStatus::Code(0));
 	out.trim_end().to_owned()
 }
 
@@ -142,16 +163,23 @@ async fn exercise(rpc: &Rpc<BifConfig>, agent: &Address) {
 
 	assert_eq!(output_of(rpc, agent, "echo win-42").await, "win-42");
 
-	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(agent.clone()));
-	let id = spawned(&sub, cmd("exit 7"), Lifetime::Detached).await;
-	assert_eq!(status(&sub, id).await, ExitStatus::Code(7));
+	let seven = linked(rpc, agent, cmd("exit 7")).await;
+	assert_eq!(status(&seven).await, ExitStatus::Code(7));
 
-	let id = spawned(&sub, cmd("ping -n 600 127.0.0.1 >nul"), Lifetime::Detached).await;
-	timeout(STEP, sub.kill(id, 15))
+	let ping = linked(rpc, agent, cmd("ping -n 600 127.0.0.1 >nul")).await;
+	timeout(STEP, ping.kill(15))
 		.await
 		.expect("in time")
 		.expect("killed");
-	assert_eq!(status(&sub, id).await, ExitStatus::Code(1));
+	assert_eq!(status(&ping).await, ExitStatus::Code(1));
+
+	let client: DetachedClient<BifConfig> = DetachedClient::new(rpc.remote(agent.clone()));
+	let eight = detached(rpc, agent, detached_cmd("exit 8")).await;
+	let waited = timeout(STEP, client.wait(eight))
+		.await
+		.expect("in time")
+		.expect("waited");
+	assert_eq!(waited, ExitStatus::Code(8));
 }
 
 async fn copy_relay(vm: &Vm) -> String {
@@ -210,26 +238,33 @@ async fn session(vm: &Vm, link: &mut HostLink, log: &str) -> Address {
 	}
 }
 
-async fn families(vm: &Vm, sub: &SubprocessClient<BifConfig>, linked: u32, detached: u32) {
-	spawned(
-		sub,
+async fn families(
+	vm: &Vm,
+	rpc: &Rpc<BifConfig>,
+	agent: &Address,
+	link_pings: u32,
+	detached_pings: u32,
+) -> Process {
+	let process = linked(
+		rpc,
+		agent,
 		cmd(&format!(
-			"start /b ping -n {linked} 127.0.0.1 >nul & ping -n {linked} 127.0.0.1 >nul"
+			"start /b ping -n {link_pings} 127.0.0.1 >nul & ping -n {link_pings} 127.0.0.1 >nul"
 		)),
-		Lifetime::Link,
 	)
 	.await;
-	spawned(
-		sub,
-		cmd(&format!(
-			"start /b ping -n {detached} 127.0.0.1 >nul & ping -n {detached} 127.0.0.1 >nul"
+	detached(
+		rpc,
+		agent,
+		detached_cmd(&format!(
+			"start /b ping -n {detached_pings} 127.0.0.1 >nul & ping -n {detached_pings} 127.0.0.1 >nul"
 		)),
-		Lifetime::Detached,
 	)
 	.await;
 	sleep(Duration::from_secs(2)).await;
-	assert_eq!(pings(vm, linked).await, 2);
-	assert_eq!(pings(vm, detached).await, 2);
+	assert_eq!(pings(vm, link_pings).await, 2);
+	assert_eq!(pings(vm, detached_pings).await, 2);
+	process
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -263,8 +298,7 @@ async fn the_windows_agent_serves_stdio_and_a_named_pipe() {
 	.expect("fresh link");
 	exercise(&rpc, &agent).await;
 
-	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(agent.clone()));
-	families(&vm, &sub, 601, 602).await;
+	let _held = families(&vm, &rpc, &agent, 601, 602).await;
 	rpc.remove_direct(agent.clone());
 	let _ = timeout(STEP, ssh.wait()).await;
 	sleep(Duration::from_secs(2)).await;
@@ -347,8 +381,7 @@ async fn the_windows_agent_serves_a_virtio_serial_port() {
 	let mut link = serial_link().await;
 	let agent = session(&vm, &mut link, "serial").await;
 	exercise(&rpc, &agent).await;
-	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(agent.clone()));
-	families(&vm, &sub, 603, 604).await;
+	let _held = families(&vm, &rpc, &agent, 603, 604).await;
 	sleep(HOST_SILENCE + Duration::from_secs(5)).await;
 	assert_eq!(
 		pings(&vm, 603).await,
@@ -492,8 +525,7 @@ async fn the_windows_agent_runs_as_a_service_on_a_virtio_serial_port() {
 		"nt authority\\system"
 	);
 	exercise(&rpc, &agent).await;
-	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(agent.clone()));
-	families(&vm, &sub, 605, 606).await;
+	let _held = families(&vm, &rpc, &agent, 605, 606).await;
 
 	vm.run(&encoded("Stop-Service remowt-agent")).await;
 	sleep(Duration::from_secs(2)).await;
@@ -518,26 +550,24 @@ async fn the_windows_agent_runs_as_a_service_on_a_virtio_serial_port() {
 
 	let killed = service_processes(&vm).await;
 	assert_eq!(killed.len(), 1, "{killed:?}");
-	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(restarted.clone()));
-	spawned(
-		&sub,
-		cmd(&format!("taskkill /F /PID {}", killed[0])),
-		Lifetime::Detached,
+	detached(
+		&rpc,
+		&restarted,
+		detached_cmd(&format!("taskkill /F /PID {}", killed[0])),
 	)
 	.await;
 	let recovered = next_agent(&vm, &mut link, &restarted).await;
 	exercise(&rpc, &recovered).await;
 
-	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(recovered.clone()));
-	let id = spawned(
-		&sub,
+	let cleanup = linked(
+		&rpc,
+		&recovered,
 		powershell(
 			"Get-CimInstance Win32_Process -Filter \"Name='PING.EXE'\" | Where-Object { $_.CommandLine -match '-n 60[0-9] ' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }",
 		),
-		Lifetime::Detached,
 	)
 	.await;
-	assert_eq!(status(&sub, id).await, ExitStatus::Code(0));
+	assert_eq!(status(&cleanup).await, ExitStatus::Code(0));
 	assert_eq!(
 		pings(&vm, 606).await,
 		0,

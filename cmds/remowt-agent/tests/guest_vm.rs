@@ -7,7 +7,10 @@ use std::time::Duration;
 use bifrostlink::Rpc;
 use camino::Utf8PathBuf;
 use remowt_endpoints::fs::FsClient;
-use remowt_endpoints::subprocess::{Lifetime, SpawnSpec, StderrSpec, StdioSpec, SubprocessClient};
+use remowt_endpoints::subprocess::{
+	DetachedClient, DetachedOutput, DetachedSpec, ExitStatus, LinkedClient, Process, SpawnSpec,
+	StderrSpec, StdioSpec,
+};
 use remowt_link_shared::session::{AGENT_HELLO, HOST_SILENCE, HostLink, connect_host};
 use remowt_link_shared::{Address, BifConfig};
 use tokio::io::AsyncReadExt as _;
@@ -208,35 +211,17 @@ async fn guest_ready(vm: &Vm) {
 	.expect("the guest boots");
 }
 
-async fn spawn_sleeper(
-	rpc: &Rpc<BifConfig>,
-	agent: &Address,
-	name: &str,
-	lifetime: Lifetime,
-) -> u32 {
-	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(agent.clone()));
-	timeout(
-		STEP,
-		sub.spawn_with(
-			SpawnSpec {
-				program: "sh".to_owned(),
-				args: vec![
-					"-c".to_owned(),
-					format!("echo $$ > /tmp/{name}; exec sleep 600"),
-				],
-				env: vec![],
-				env_clear: false,
-				cwd: None,
-				stdin: StdioSpec::Null,
-				stdout: StdioSpec::Null,
-				stderr: StderrSpec::Null,
-			},
-			lifetime,
-		),
+fn sleeper(name: &str) -> (String, Vec<String>) {
+	(
+		"sh".to_owned(),
+		vec![
+			"-c".to_owned(),
+			format!("echo $$ > /tmp/{name}; exec sleep 600"),
+		],
 	)
-	.await
-	.expect("in time")
-	.expect("spawned");
+}
+
+async fn pid_of(rpc: &Rpc<BifConfig>, agent: &Address, name: &str) -> u32 {
 	timeout(STEP, async {
 		loop {
 			let fs: FsClient<BifConfig> = FsClient::new(rpc.remote(agent.clone()));
@@ -251,6 +236,49 @@ async fn spawn_sleeper(
 	})
 	.await
 	.expect("the child wrote its pid")
+}
+
+async fn spawn_linked_sleeper(rpc: &Rpc<BifConfig>, agent: &Address, name: &str) -> (Process, u32) {
+	let (program, args) = sleeper(name);
+	let linked: LinkedClient<BifConfig> = LinkedClient::new(rpc.remote(agent.clone()));
+	let process = timeout(
+		STEP,
+		linked.spawn(SpawnSpec {
+			program,
+			args,
+			env: vec![],
+			env_clear: false,
+			cwd: None,
+			stdin: StdioSpec::Null,
+			stdout: StdioSpec::Null,
+			stderr: StderrSpec::Null,
+		}),
+	)
+	.await
+	.expect("in time")
+	.expect("spawned");
+	(process, pid_of(rpc, agent, name).await)
+}
+
+async fn spawn_detached_sleeper(rpc: &Rpc<BifConfig>, agent: &Address, name: &str) -> u32 {
+	let (program, args) = sleeper(name);
+	let detached: DetachedClient<BifConfig> = DetachedClient::new(rpc.remote(agent.clone()));
+	timeout(
+		STEP,
+		detached.spawn(DetachedSpec {
+			program,
+			args,
+			env: vec![],
+			env_clear: false,
+			cwd: None,
+			stdout: DetachedOutput::Null,
+			stderr: DetachedOutput::Null,
+		}),
+	)
+	.await
+	.expect("in time")
+	.expect("spawned");
+	pid_of(rpc, agent, name).await
 }
 
 async fn process_alive(rpc: &Rpc<BifConfig>, agent: &Address, pid: u32) -> bool {
@@ -280,10 +308,10 @@ async fn exercise(rpc: &Rpc<BifConfig>, agent: &Address) {
 		.await
 		.expect("in time")
 		.expect("pipe");
-	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(agent.clone()));
-	let id = timeout(
+	let linked: LinkedClient<BifConfig> = LinkedClient::new(rpc.remote(agent.clone()));
+	let process = timeout(
 		STEP,
-		sub.spawn(SpawnSpec {
+		linked.spawn(SpawnSpec {
 			program: "sh".to_owned(),
 			args: vec!["-c".to_owned(), "echo vm-$((40+2)); exit 7".to_owned()],
 			env: vec![],
@@ -307,11 +335,11 @@ async fn exercise(rpc: &Rpc<BifConfig>, agent: &Address) {
 		.expect("in time")
 		.expect("read");
 	assert_eq!(out, "vm-42\n");
-	let code = timeout(STEP, sub.wait(id))
+	let status = timeout(STEP, process.wait())
 		.await
 		.expect("in time")
 		.expect("waited");
-	assert_eq!(code, Some(7));
+	assert_eq!(status, ExitStatus::Code(7));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -332,8 +360,8 @@ async fn the_agent_serves_a_vm_host_over_virtio_serial_and_vsock() {
 	let (mut serial, mut held) = held_serial_link(&rpc, &vm).await;
 	let first = agent_of(&mut serial, &vm).await;
 	exercise(&rpc, &first).await;
-	let linked = spawn_sleeper(&rpc, &first, "linked", Lifetime::Link).await;
-	let detached = spawn_sleeper(&rpc, &first, "detached", Lifetime::Detached).await;
+	let (_linked_process, linked) = spawn_linked_sleeper(&rpc, &first, "linked").await;
+	let detached = spawn_detached_sleeper(&rpc, &first, "detached").await;
 	sleep(HOST_SILENCE + Duration::from_secs(5)).await;
 	assert!(
 		process_alive(&rpc, &first, linked).await,
@@ -363,7 +391,7 @@ async fn the_agent_serves_a_vm_host_over_virtio_serial_and_vsock() {
 		process_alive(&rpc, &first, detached).await,
 		"a detached child died with the session"
 	);
-	let linked = spawn_sleeper(&rpc, &first, "linked-again", Lifetime::Link).await;
+	let (_linked_process, linked) = spawn_linked_sleeper(&rpc, &first, "linked-again").await;
 
 	drop(serial);
 	sleep(Duration::from_secs(2)).await;
@@ -385,18 +413,17 @@ async fn the_agent_serves_a_vm_host_over_virtio_serial_and_vsock() {
 		"the serial agent spins while no host is attached"
 	);
 
-	let sub: SubprocessClient<BifConfig> = SubprocessClient::new(rpc.remote(first.clone()));
+	let detached: DetachedClient<BifConfig> = DetachedClient::new(rpc.remote(first.clone()));
 	let _ = timeout(
 		STEP,
-		sub.spawn(SpawnSpec {
+		detached.spawn(DetachedSpec {
 			program: "sh".to_owned(),
 			args: vec!["-c".to_owned(), "kill -9 $PPID".to_owned()],
 			env: vec![],
 			env_clear: false,
 			cwd: None,
-			stdin: StdioSpec::Null,
-			stdout: StdioSpec::Null,
-			stderr: StderrSpec::Null,
+			stdout: DetachedOutput::Null,
+			stderr: DetachedOutput::Null,
 		}),
 	)
 	.await;

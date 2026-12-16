@@ -27,7 +27,6 @@ use zbus::zvariant::{OwnedValue, Str};
 use zbus::{Connection, interface};
 use zbus_polkit::policykit1::Subject;
 
-use crate::LinkEnded;
 use crate::helper::{Helper, SocketHelper, SuidHelper};
 
 struct CancelTaskOnDrop {
@@ -314,7 +313,6 @@ pub(crate) async fn serve_client_socket(
 	rpc: Rpc<BifConfig>,
 	path: PathBuf,
 	cookie_hash: CookieHash,
-	link_ended: LinkEnded,
 ) -> anyhow::Result<()> {
 	if let Some(parent) = path.parent() {
 		fs::create_dir_all(parent).await?;
@@ -322,7 +320,7 @@ pub(crate) async fn serve_client_socket(
 	let _ = std::fs::remove_file(&path);
 	let listener = UnixListener::bind(&path)?;
 	adopt_parent_owner(&path).context("handing the client socket to its directory's owner")?;
-	let result = client_accept_loop(&rpc, &listener, &cookie_hash, &link_ended).await;
+	let result = client_accept_loop(&rpc, &listener, &cookie_hash).await;
 	let _ = std::fs::remove_file(&path);
 	result
 }
@@ -343,7 +341,6 @@ async fn client_accept_loop(
 	rpc: &Rpc<BifConfig>,
 	listener: &UnixListener,
 	cookie_hash: &CookieHash,
-	link_ended: &LinkEnded,
 ) -> anyhow::Result<()> {
 	let mut current: Option<tokio::sync::oneshot::Receiver<()>> = None;
 	loop {
@@ -362,7 +359,6 @@ async fn client_accept_loop(
 		};
 		let Some(accepted) = accepted else {
 			debug!("client disconnected");
-			link_ended();
 			current = None;
 			continue;
 		};
@@ -387,7 +383,6 @@ async fn client_accept_loop(
 		}
 		if current.is_some() {
 			debug!("client reconnected, replacing the previous link");
-			link_ended();
 		} else {
 			debug!("client connected");
 		}

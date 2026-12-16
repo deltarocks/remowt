@@ -34,3 +34,18 @@ export function sh(
 		stderr: { kind: 'null' },
 	};
 }
+
+export function detachedSh(
+	script: string,
+	stdout: remowt.subprocess.DetachedOutput.Ty = { kind: 'null' },
+): remowt.subprocess.DetachedSpec.Ty {
+	return {
+		program: 'sh',
+		args: ['-c', script],
+		env: [],
+		env_clear: false,
+		cwd: null,
+		stdout,
+		stderr: { kind: 'null' },
+	};
+}

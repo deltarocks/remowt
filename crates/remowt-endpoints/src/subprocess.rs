@@ -1,52 +1,144 @@
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use camino::Utf8PathBuf;
 #[cfg(unix)]
 use nix::sys::signal::{self, Signal};
 #[cfg(unix)]
 use nix::unistd::Pid;
-use remowt_link_shared::generated::remowt::subprocess::service;
-pub use remowt_link_shared::generated::remowt::subprocess::service::Client as SubprocessClient;
-pub use remowt_link_shared::generated::remowt::subprocess::service::Error;
+use rand::Rng as _;
+pub use remowt_link_shared::generated::remowt::subprocess::detached::Client as DetachedClient;
+pub use remowt_link_shared::generated::remowt::subprocess::linked::Client as LinkedClient;
 use remowt_link_shared::generated::remowt::subprocess::{
-	BadMerge, BadSignal, ConnectFailed, IoFailed, KillFailed, NoSuchProcess, SpawnFailed,
+	BadMerge, BadSignal, ConnectFailed, IoFailed, KillFailed, NoSuchProcess, SpawnFailed, detached,
+	linked, process,
 };
 pub use remowt_link_shared::generated::remowt::subprocess::{
-	EnvVar, ExitStatus, Lifetime, ProcId, SpawnSpec, StderrSpec, StdioSpec,
+	DetachedOutput, DetachedProcess, DetachedSpec, EnvVar, ExitStatus, ProcId, Process, SpawnSpec,
+	StderrSpec, StdioSpec,
 };
 use remowt_link_shared::pipe::PipeStream;
 use remowt_link_shared::{Address, BifConfig};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::process::{ChildStderr, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
 pub(crate) const EXITED_RETENTION: Duration = Duration::from_secs(60 * 60);
 
-struct ChildState {
+type Exit = watch::Receiver<Option<ExitStatus>>;
+
+fn command(
+	program: &str,
+	args: &[String],
+	env: &[EnvVar],
+	env_clear: bool,
+	cwd: Option<&Utf8PathBuf>,
+) -> Command {
+	let mut cmd = Command::new(program);
+	cmd.args(args);
+	if env_clear {
+		cmd.env_clear();
+	}
+	for EnvVar { key, value } in env {
+		cmd.env(key, value);
+	}
+	if let Some(cwd) = cwd {
+		cmd.current_dir(cwd);
+	}
+	cmd.kill_on_drop(false);
+	cmd
+}
+
+fn watch_exit(mut child: Child, program: String) -> (Exit, mpsc::UnboundedSender<()>) {
+	let (exit_tx, exit) = watch::channel(None);
+	let (terminate, mut terminate_rx) = mpsc::unbounded_channel::<()>();
+	tokio::spawn(async move {
+		let result = loop {
+			tokio::select! {
+				result = child.wait() => break result,
+				Some(()) = terminate_rx.recv() => {
+					if let Err(e) = child.start_kill() {
+						warn!(program, "terminating the child failed: {e}");
+					}
+				}
+			}
+		};
+		let status = match result {
+			Ok(status) => exit_status(status),
+			Err(e) => {
+				warn!(program, "child.wait failed: {e}");
+				ExitStatus::Unknown
+			}
+		};
+		let _ = exit_tx.send(Some(status));
+	});
+	(exit, terminate)
+}
+
+async fn exited<E: From<IoFailed>>(mut exit: Exit) -> Result<ExitStatus, E> {
+	let status = exit.wait_for(Option::is_some).await.map_err(|_| IoFailed {
+		message: "exit channel closed".to_owned(),
+	})?;
+	Ok(status.clone().unwrap_or(ExitStatus::Unknown))
+}
+
+fn spawned<E: From<SpawnFailed>>(cmd: &mut Command) -> Result<(Child, u32), E> {
+	let child = cmd.spawn().map_err(|e| SpawnFailed {
+		message: e.to_string(),
+	})?;
+	let pid = child.id().ok_or_else(|| SpawnFailed {
+		message: "child exited before pid available".to_owned(),
+	})?;
+	Ok((child, pid))
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Linked;
+
+struct LinkedProcess {
 	pid: u32,
-	exit_rx: watch::Receiver<Option<ExitStatus>>,
+	exit: Exit,
 	terminate: mpsc::UnboundedSender<()>,
+	#[cfg(windows)]
+	_job: Mutex<job::Job>,
 }
 
-#[derive(Clone, Default)]
-pub struct Subprocess {
-	children: Arc<Mutex<HashMap<ProcId, ChildState>>>,
-	next_id: Arc<AtomicU64>,
-	links: Arc<Mutex<LinkScope>>,
-}
+impl process::Server for LinkedProcess {
+	async fn wait(&self) -> Result<ExitStatus, process::Error> {
+		exited(self.exit.clone()).await
+	}
 
-impl Subprocess {
-	pub fn new() -> Self {
-		Self::default()
+	async fn kill(&self, signal: i32) -> Result<(), process::Error> {
+		if self.exit.borrow().is_some() {
+			return Ok(());
+		}
+		send_signal(self.pid, &self.terminate, signal)
 	}
 }
 
-impl Subprocess {
-	async fn spawn(&self, spec: SpawnSpec, lifetime: Lifetime) -> Result<ProcId, Error> {
+#[cfg(unix)]
+impl Drop for LinkedProcess {
+	fn drop(&mut self) {
+		if self.exit.borrow().is_some() {
+			return;
+		}
+		debug!(
+			pid = self.pid,
+			"the process was released, killing its group"
+		);
+		if let Err(e) = signal::killpg(Pid::from_raw(self.pid as i32), Signal::SIGKILL)
+			&& e != nix::errno::Errno::ESRCH
+		{
+			warn!(pid = self.pid, "killing the process group failed: {e}");
+		}
+	}
+}
+
+impl linked::Server<BifConfig> for Linked {
+	async fn spawn(&self, _from: Address, spec: SpawnSpec) -> Result<Process, linked::Error> {
 		let SpawnSpec {
 			program,
 			args,
@@ -60,20 +152,10 @@ impl Subprocess {
 
 		if matches!(stderr, StderrSpec::MergeWithStdout) && !matches!(stdout, StdioSpec::Tunnel(_))
 		{
-			return Err(Error::BadMerge(BadMerge {}));
+			return Err(BadMerge {}.into());
 		}
 
-		let mut cmd = Command::new(&program);
-		cmd.args(&args);
-		if env_clear {
-			cmd.env_clear();
-		}
-		for EnvVar { key, value } in &env {
-			cmd.env(key, value);
-		}
-		if let Some(cwd) = &cwd {
-			cmd.current_dir(cwd);
-		}
+		let mut cmd = command(&program, &args, &env, env_clear, cwd.as_ref());
 		cmd.stdin(match &stdin {
 			StdioSpec::Tunnel(_) => Stdio::piped(),
 			StdioSpec::Null => Stdio::null(),
@@ -86,45 +168,37 @@ impl Subprocess {
 			StderrSpec::Tunnel(_) | StderrSpec::MergeWithStdout => Stdio::piped(),
 			StderrSpec::Null => Stdio::null(),
 		});
-		cmd.kill_on_drop(false);
-		let linked = lifetime == Lifetime::Link;
 		#[cfg(unix)]
-		if linked {
-			die_with_agent(&mut cmd);
-		}
+		die_with_agent(&mut cmd);
 
-		let mut child = cmd.spawn().map_err(|e| {
-			Error::SpawnFailed(SpawnFailed {
-				message: e.to_string(),
-			})
-		})?;
-		let pid = child.id().ok_or_else(|| {
-			Error::SpawnFailed(SpawnFailed {
-				message: "child exited before pid available".to_owned(),
-			})
-		})?;
-		let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-		if linked {
-			let adopted = self
-				.links
-				.lock()
-				.expect("not poisoned")
-				.adopt(id, pid, &child);
-			if let Err(e) = adopted {
+		let (mut child, pid) = spawned::<linked::Error>(&mut cmd)?;
+		#[cfg(windows)]
+		let job = match job::Job::new().and_then(|job| job.assign(&child).map(|()| job)) {
+			Ok(job) => job,
+			Err(e) => {
 				let _ = child.start_kill();
-				return Err(Error::SpawnFailed(SpawnFailed {
+				return Err(SpawnFailed {
 					message: format!("tying the child to the link: {e}"),
-				}));
+				}
+				.into());
 			}
-		}
+		};
+		let stdin_handle = child.stdin.take();
+		let stdout_handle = child.stdout.take();
+		let stderr_handle = child.stderr.take();
+		let (exit, terminate) = watch_exit(child, program.clone());
+		let process = LinkedProcess {
+			pid,
+			exit,
+			terminate,
+			#[cfg(windows)]
+			_job: Mutex::new(job),
+		};
 
-		if let StdioSpec::Tunnel(pipe) = stdin {
-			let sock = pipe.connect().await.map_err(|e| {
-				Error::ConnectFailed(ConnectFailed {
-					message: e.to_string(),
-				})
+		if let (StdioSpec::Tunnel(pipe), Some(mut stdin_w)) = (stdin, stdin_handle) {
+			let sock = pipe.connect().await.map_err(|e| ConnectFailed {
+				message: e.to_string(),
 			})?;
-			let mut stdin_w = child.stdin.take().expect("piped");
 			tokio::spawn(async move {
 				let (mut sr, _) = tokio::io::split(sock);
 				let _ = tokio::io::copy(&mut sr, &mut stdin_w).await;
@@ -132,145 +206,190 @@ impl Subprocess {
 			});
 		}
 
-		let stdout_handle = child.stdout.take();
-		let stderr_handle = child.stderr.take();
-
 		match (stdout, stderr, stdout_handle, stderr_handle) {
 			(StdioSpec::Tunnel(out_pipe), StderrSpec::MergeWithStdout, Some(out), Some(err)) => {
-				let sock = out_pipe.connect().await.map_err(|e| {
-					Error::ConnectFailed(ConnectFailed {
-						message: e.to_string(),
-					})
+				let sock = out_pipe.connect().await.map_err(|e| ConnectFailed {
+					message: e.to_string(),
 				})?;
 				tokio::spawn(merge_to_sock(out, err, sock));
 			}
 			(StdioSpec::Tunnel(out_pipe), err_spec, Some(out), err_opt) => {
-				let sock = out_pipe.connect().await.map_err(|e| {
-					Error::ConnectFailed(ConnectFailed {
-						message: e.to_string(),
-					})
+				let sock = out_pipe.connect().await.map_err(|e| ConnectFailed {
+					message: e.to_string(),
 				})?;
 				tokio::spawn(pump_to_sock(out, sock));
 				if let (StderrSpec::Tunnel(err_pipe), Some(err)) = (err_spec, err_opt) {
-					let err_sock = err_pipe.connect().await.map_err(|e| {
-						Error::ConnectFailed(ConnectFailed {
-							message: e.to_string(),
-						})
+					let err_sock = err_pipe.connect().await.map_err(|e| ConnectFailed {
+						message: e.to_string(),
 					})?;
 					tokio::spawn(pump_to_sock(err, err_sock));
 				}
 			}
 			(StdioSpec::Null, StderrSpec::Tunnel(err_pipe), _, Some(err)) => {
-				let sock = err_pipe.connect().await.map_err(|e| {
-					Error::ConnectFailed(ConnectFailed {
-						message: e.to_string(),
-					})
+				let sock = err_pipe.connect().await.map_err(|e| ConnectFailed {
+					message: e.to_string(),
 				})?;
 				tokio::spawn(pump_to_sock(err, sock));
 			}
 			_ => {}
 		}
 
-		let (exit_tx, exit_rx) = watch::channel(None);
-		let (terminate, mut terminate_rx) = mpsc::unbounded_channel::<()>();
-		self.children.lock().expect("not poisoned").insert(
-			id,
-			ChildState {
-				pid,
-				exit_rx,
-				terminate,
-			},
-		);
-
-		debug!(id, pid, program, "subprocess spawned");
-		let children = self.children.clone();
-		let links = self.links.clone();
-		tokio::spawn(async move {
-			let result = loop {
-				tokio::select! {
-					result = child.wait() => break result,
-					Some(()) = terminate_rx.recv() => {
-						if let Err(e) = child.start_kill() {
-							warn!(id, "terminating the child failed: {e}");
-						}
-					}
-				}
-			};
-			let status = match result {
-				Ok(status) => exit_status(status),
-				Err(e) => {
-					warn!(id, "child.wait failed: {e}");
-					ExitStatus::Unknown
-				}
-			};
-			links.lock().expect("not poisoned").forget(id);
-			let _ = exit_tx.send(Some(status));
-			tokio::time::sleep(EXITED_RETENTION).await;
-			children.lock().expect("not poisoned").remove(&id);
-		});
-
-		Ok(id)
-	}
-
-	async fn wait(&self, id: ProcId) -> Result<Option<i32>, Error> {
-		Ok(match self.wait_status(id).await? {
-			ExitStatus::Code(code) => Some(code),
-			ExitStatus::Signal(_) | ExitStatus::Unknown => None,
-		})
-	}
-
-	async fn wait_status(&self, id: ProcId) -> Result<ExitStatus, Error> {
-		let mut rx = {
-			let map = self.children.lock().expect("not poisoned");
-			let entry = map.get(&id).ok_or(Error::NoSuchProcess(NoSuchProcess {}))?;
-			entry.exit_rx.clone()
-		};
-		rx.wait_for(|v| v.is_some()).await.map_err(|_| {
-			Error::IoFailed(IoFailed {
-				message: "exit channel closed".to_owned(),
-			})
-		})?;
-		let status = rx.borrow().clone().unwrap_or(ExitStatus::Unknown);
-		Ok(status)
-	}
-
-	async fn kill(&self, id: ProcId, signal: i32) -> Result<(), Error> {
-		let (pid, terminate) = {
-			let map = self.children.lock().expect("not poisoned");
-			let entry = map.get(&id).ok_or(Error::NoSuchProcess(NoSuchProcess {}))?;
-			if entry.exit_rx.borrow().is_some() {
-				return Ok(());
-			}
-			(entry.pid, entry.terminate.clone())
-		};
-		send_signal(pid, &terminate, signal)
-	}
-
-	pub fn end_link(&self) {
-		self.links.lock().expect("not poisoned").end();
+		debug!(pid, program, "linked subprocess spawned");
+		Ok(Process::new(process))
 	}
 }
 
-impl service::Server<BifConfig> for Subprocess {
-	async fn spawn(&self, _from: Address, spec: SpawnSpec) -> Result<ProcId, Error> {
-		Subprocess::spawn(self, spec, Lifetime::Detached).await
+struct DetachedEntry {
+	pid: u32,
+	program: String,
+	args: Vec<String>,
+	exit: Exit,
+	terminate: mpsc::UnboundedSender<()>,
+}
+
+#[derive(Clone, Default)]
+pub struct Detached {
+	processes: Arc<Mutex<HashMap<ProcId, DetachedEntry>>>,
+}
+
+impl Detached {
+	pub fn new() -> Self {
+		Self::default()
 	}
-	async fn wait(&self, _from: Address, id: ProcId) -> Result<Option<i32>, Error> {
-		Subprocess::wait(self, id).await
+
+	fn entry<T>(
+		&self,
+		id: ProcId,
+		with: impl FnOnce(&DetachedEntry) -> T,
+	) -> Result<T, detached::Error> {
+		let processes = self.processes.lock().expect("not poisoned");
+		let entry = processes.get(&id).ok_or(NoSuchProcess {})?;
+		Ok(with(entry))
 	}
-	async fn kill(&self, _from: Address, id: ProcId, signal: i32) -> Result<(), Error> {
-		Subprocess::kill(self, id, signal).await
+}
+
+fn output(target: &DetachedOutput) -> Result<Stdio, detached::Error> {
+	match target {
+		DetachedOutput::Null => Ok(Stdio::null()),
+		DetachedOutput::Path(path) => open_output(path).map(Stdio::from).map_err(|e| {
+			SpawnFailed {
+				message: format!("opening {path}: {e}"),
+			}
+			.into()
+		}),
 	}
-	async fn spawn_with(
+}
+
+#[cfg(unix)]
+fn open_output(path: &Utf8PathBuf) -> std::io::Result<std::fs::File> {
+	use std::os::unix::fs::FileTypeExt as _;
+	if std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_fifo()) {
+		std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open(path)
+	} else {
+		std::fs::OpenOptions::new()
+			.create(true)
+			.append(true)
+			.open(path)
+	}
+}
+
+#[cfg(not(unix))]
+fn open_output(path: &Utf8PathBuf) -> std::io::Result<std::fs::File> {
+	std::fs::OpenOptions::new()
+		.create(true)
+		.append(true)
+		.open(path)
+}
+
+impl detached::Server<BifConfig> for Detached {
+	async fn spawn(&self, _from: Address, spec: DetachedSpec) -> Result<ProcId, detached::Error> {
+		let DetachedSpec {
+			program,
+			args,
+			env,
+			env_clear,
+			cwd,
+			stdout,
+			stderr,
+		} = spec;
+		let mut cmd = command(&program, &args, &env, env_clear, cwd.as_ref());
+		cmd.stdin(Stdio::null());
+		cmd.stdout(output(&stdout)?);
+		cmd.stderr(output(&stderr)?);
+		let (child, pid) = spawned::<detached::Error>(&mut cmd)?;
+		let (exit, terminate) = watch_exit(child, program.clone());
+		let id = {
+			let mut processes = self.processes.lock().expect("not poisoned");
+			let id = loop {
+				let id = rand::rng().next_u64();
+				if !processes.contains_key(&id) {
+					break id;
+				}
+			};
+			processes.insert(
+				id,
+				DetachedEntry {
+					pid,
+					program: program.clone(),
+					args,
+					exit: exit.clone(),
+					terminate,
+				},
+			);
+			id
+		};
+		debug!(id, pid, program, "detached subprocess spawned");
+		let processes = self.processes.clone();
+		tokio::spawn(async move {
+			let _ = exited::<detached::Error>(exit).await;
+			tokio::time::sleep(EXITED_RETENTION).await;
+			processes.lock().expect("not poisoned").remove(&id);
+		});
+		Ok(id)
+	}
+
+	async fn status(
 		&self,
 		_from: Address,
-		spec: SpawnSpec,
-		lifetime: Lifetime,
-	) -> Result<ProcId, Error> {
-		Subprocess::spawn(self, spec, lifetime).await
+		id: ProcId,
+	) -> Result<Option<ExitStatus>, detached::Error> {
+		self.entry(id, |entry| entry.exit.borrow().clone())
 	}
-	async fn wait_status(&self, _from: Address, id: ProcId) -> Result<ExitStatus, Error> {
-		Subprocess::wait_status(self, id).await
+
+	async fn wait(&self, _from: Address, id: ProcId) -> Result<ExitStatus, detached::Error> {
+		let exit = self.entry(id, |entry| entry.exit.clone())?;
+		exited(exit).await
+	}
+
+	async fn kill(&self, _from: Address, id: ProcId, signal: i32) -> Result<(), detached::Error> {
+		let (pid, terminate, gone) = self.entry(id, |entry| {
+			(
+				entry.pid,
+				entry.terminate.clone(),
+				entry.exit.borrow().is_some(),
+			)
+		})?;
+		if gone {
+			return Ok(());
+		}
+		send_signal(pid, &terminate, signal)
+	}
+
+	async fn list(&self, _from: Address) -> Result<Vec<DetachedProcess>, detached::Error> {
+		let processes = self.processes.lock().expect("not poisoned");
+		Ok(processes
+			.iter()
+			.map(|(id, entry)| DetachedProcess {
+				id: *id,
+				program: entry.program.clone(),
+				args: entry.args.clone(),
+				pid: entry.pid,
+				status: entry.exit.borrow().clone(),
+			})
+			.collect())
 	}
 }
 
@@ -327,89 +446,36 @@ async fn merge_to_sock(mut stdout: ChildStdout, mut stderr: ChildStderr, sock: P
 }
 
 #[cfg(unix)]
-fn send_signal(pid: u32, _terminate: &mpsc::UnboundedSender<()>, signal: i32) -> Result<(), Error> {
-	let sig =
-		Signal::try_from(signal).map_err(|_| Error::BadSignal(BadSignal { signal: signal }))?;
+fn send_signal<E>(pid: u32, _terminate: &mpsc::UnboundedSender<()>, signal: i32) -> Result<(), E>
+where
+	E: From<BadSignal> + From<KillFailed>,
+{
+	let sig = Signal::try_from(signal).map_err(|_| BadSignal { signal })?;
 	signal::kill(Pid::from_raw(pid as i32), sig).map_err(|e| {
-		Error::KillFailed(KillFailed {
+		KillFailed {
 			message: e.to_string(),
-		})
+		}
+		.into()
 	})
 }
 
 #[cfg(not(unix))]
-fn send_signal(_pid: u32, terminate: &mpsc::UnboundedSender<()>, signal: i32) -> Result<(), Error> {
+fn send_signal<E>(_pid: u32, terminate: &mpsc::UnboundedSender<()>, signal: i32) -> Result<(), E>
+where
+	E: From<BadSignal> + From<KillFailed>,
+{
 	if signal < 0 {
-		return Err(Error::BadSignal(BadSignal { signal: signal }));
+		return Err(BadSignal { signal }.into());
 	}
 	if signal == 0 {
 		return Ok(());
 	}
 	terminate.send(()).map_err(|_| {
-		Error::KillFailed(KillFailed {
+		KillFailed {
 			message: "the child is gone".to_owned(),
-		})
+		}
+		.into()
 	})
-}
-
-#[derive(Default)]
-struct LinkScope {
-	#[cfg(unix)]
-	groups: HashMap<ProcId, u32>,
-	#[cfg(windows)]
-	job: Option<job::Job>,
-}
-
-#[cfg(unix)]
-impl LinkScope {
-	fn adopt(
-		&mut self,
-		id: ProcId,
-		pid: u32,
-		_child: &tokio::process::Child,
-	) -> std::io::Result<()> {
-		self.groups.insert(id, pid);
-		Ok(())
-	}
-
-	fn forget(&mut self, id: ProcId) {
-		self.groups.remove(&id);
-	}
-
-	fn end(&mut self) {
-		for (id, group) in self.groups.drain() {
-			debug!(id, group, "the link ended, killing the process group");
-			if let Err(e) = signal::killpg(Pid::from_raw(group as i32), Signal::SIGKILL)
-				&& e != nix::errno::Errno::ESRCH
-			{
-				warn!(id, group, "killing the process group failed: {e}");
-			}
-		}
-	}
-}
-
-#[cfg(windows)]
-impl LinkScope {
-	fn adopt(
-		&mut self,
-		_id: ProcId,
-		_pid: u32,
-		child: &tokio::process::Child,
-	) -> std::io::Result<()> {
-		if self.job.is_none() {
-			self.job = Some(job::Job::new()?);
-		}
-		self.job.as_ref().expect("made").assign(child)
-	}
-
-	fn forget(&mut self, _id: ProcId) {}
-
-	fn end(&mut self) {
-		if let Some(job) = self.job.take() {
-			debug!("the link ended, terminating its job");
-			job.terminate();
-		}
-	}
 }
 
 #[cfg(unix)]

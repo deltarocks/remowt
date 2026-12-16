@@ -18,8 +18,6 @@ use tokio::time::Sleep;
 use tokio_vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockAddr, VsockListener};
 use tracing::{debug, warn};
 
-use crate::LinkEnded;
-
 pub fn serial_path(name: &str) -> Result<PathBuf> {
 	if name.contains('/') {
 		return Ok(PathBuf::from(name));
@@ -147,15 +145,15 @@ impl AsyncWrite for SerialWriter {
 	}
 }
 
-pub async fn serve_serial(rpc: &Rpc<BifConfig>, name: &str, on_end: LinkEnded) -> Result<()> {
+pub async fn serve_serial(rpc: &Rpc<BifConfig>, name: &str) -> Result<()> {
 	let path = serial_path(name)?;
 	debug!("serving the link on {}", path.display());
 	let (reader, writer) = open_serial(&path)?;
-	serve_agent(rpc, reader, writer, Medium::Serial, &*on_end).await?;
+	serve_agent(rpc, reader, writer, Medium::Serial, &|| {}).await?;
 	Ok(())
 }
 
-pub async fn serve_vsock(rpc: &Rpc<BifConfig>, port: u32, on_end: LinkEnded) -> Result<()> {
+pub async fn serve_vsock(rpc: &Rpc<BifConfig>, port: u32) -> Result<()> {
 	let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, port))
 		.with_context(|| format!("listening on vsock port {port}"))?;
 	debug!("serving the link on vsock port {port}");
@@ -169,13 +167,11 @@ pub async fn serve_vsock(rpc: &Rpc<BifConfig>, port: u32, on_end: LinkEnded) -> 
 		if let Some(previous) = current.take() {
 			debug!("host reconnected, replacing the previous session");
 			previous.abort();
-			on_end();
 		}
 		let rpc = rpc.clone();
-		let on_end = on_end.clone();
 		current = Some(tokio::spawn(async move {
 			let (reader, writer) = tokio::io::split(stream);
-			if let Err(e) = serve_agent(&rpc, reader, writer, Medium::Connection, &*on_end).await {
+			if let Err(e) = serve_agent(&rpc, reader, writer, Medium::Connection, &|| {}).await {
 				warn!("vsock session failed: {e}");
 			}
 		}));

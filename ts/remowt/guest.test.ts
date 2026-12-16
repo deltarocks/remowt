@@ -1,9 +1,9 @@
-import { assert, assertEquals } from '@std/assert';
-import { type Duplex, Rpc } from '@deltarocks/bifrostlink';
+import { assert, assertEquals, assertRejects } from '@std/assert';
+import { type Duplex, Rpc, RpcError } from '@deltarocks/bifrostlink';
 import { type Address, rpcOptions, USER } from './address.ts';
 import { remowt } from './generated/mod.ts';
 import { connectHost, type HostLink, serveKeepalive } from './session.ts';
-import { sh, sleep, within } from './testing.ts';
+import { detachedSh, sh, sleep, within } from './testing.ts';
 
 const RIG = Deno.env.get('REMOWT_GUEST_RIG');
 const AGENT = Deno.env.get('REMOWT_GUEST_AGENT');
@@ -151,19 +151,35 @@ async function alive(rpc: Rpc<Address>, agent: Address, pid: number) {
 	return stat !== null && !stat.split(')').pop()!.trim().startsWith('Z');
 }
 
-async function spawnSleeper(
+function sleeper(name: string): string {
+	return `echo $$ > /tmp/${name}; exec sleep 600`;
+}
+
+async function spawnLinkedSleeper(
 	rpc: Rpc<Address>,
 	agent: Address,
 	name: string,
-	lifetime: remowt.subprocess.Lifetime.Ty,
+): Promise<{ process: remowt.subprocess.Process.Client; pid: number }> {
+	const linked = new remowt.subprocess.Linked.Client(rpc.remote(agent));
+	const process = await within(linked.spawn({ spec: sh(sleeper(name)) }));
+	return { process, pid: await pidOf(rpc, agent, name) };
+}
+
+async function spawnDetachedSleeper(
+	rpc: Rpc<Address>,
+	agent: Address,
+	name: string,
+): Promise<{ id: bigint; pid: number }> {
+	const detached = new remowt.subprocess.Detached.Client(rpc.remote(agent));
+	const id = await within(detached.spawn({ spec: detachedSh(sleeper(name)) }));
+	return { id, pid: await pidOf(rpc, agent, name) };
+}
+
+async function pidOf(
+	rpc: Rpc<Address>,
+	agent: Address,
+	name: string,
 ): Promise<number> {
-	const sub = new remowt.subprocess.Service.Client(rpc.remote(agent));
-	await within(
-		sub.spawn_with({
-			spec: sh(`echo $$ > /tmp/${name}; exec sleep 600`),
-			lifetime,
-		}),
-	);
 	return await within((async () => {
 		while (true) {
 			const pid = Number((await read(rpc, agent, `/tmp/${name}`))?.trim());
@@ -178,18 +194,17 @@ async function spawnSleeper(
 async function exercise(rpc: Rpc<Address>, agent: Address) {
 	const cmdline = await read(rpc, agent, '/proc/cmdline');
 	assert(cmdline?.includes('remowt.serial=org.remowt.agent'), `${cmdline}`);
-	const sub = new remowt.subprocess.Service.Client(rpc.remote(agent));
+	const linked = new remowt.subprocess.Linked.Client(rpc.remote(agent));
 	const [pipe, accept] = await within(rpc.remote(agent).pipe('stdout'));
-	const id = await within(
-		sub.spawn_with({
+	using process = await within(
+		linked.spawn({
 			spec: sh('echo vm-$((40+2)); exit 7', { kind: 'tunnel', value: pipe }),
-			lifetime: { kind: 'detached' },
 		}),
 	);
 	const stream = await within(accept.accept());
 	assertEquals(await within(new Response(stream.readable).text()), 'vm-42\n');
 	await stream.writable.close().catch(() => {});
-	assertEquals(await within(sub.wait_status({ id })), {
+	assertEquals(await within(process.wait()), {
 		kind: 'code',
 		value: 7,
 	});
@@ -212,15 +227,11 @@ Deno.test({
 			let serial = await serialLink(rpc, vm.serial);
 			const first = await within(serial.connected(), BOOT);
 			await exercise(rpc, first);
-			const linked = await spawnSleeper(rpc, first, 'linked', {
-				kind: 'link',
-			});
-			const detached = await spawnSleeper(rpc, first, 'detached', {
-				kind: 'detached',
-			});
+			const linked = await spawnLinkedSleeper(rpc, first, 'linked');
+			const detached = await spawnDetachedSleeper(rpc, first, 'detached');
 			await sleep(HOST_SILENCE_MS + 5000);
 			assert(
-				await alive(rpc, first, linked),
+				await alive(rpc, first, linked.pid),
 				'an idle Deno host lost its serial session',
 			);
 
@@ -230,16 +241,32 @@ Deno.test({
 			assertEquals(await within(serial.connected(), BOOT), first);
 			await exercise(rpc, first);
 			assert(
-				!(await alive(rpc, first, linked)),
+				!(await alive(rpc, first, linked.pid)),
 				'a link child outlived its session',
 			);
 			assert(
-				await alive(rpc, first, detached),
+				await alive(rpc, first, detached.pid),
 				'a detached child died with the session',
 			);
+			const detachedClient = new remowt.subprocess.Detached.Client(
+				rpc.remote(first),
+			);
+			const listed = await within(detachedClient.list());
+			assert(
+				listed.some((p) =>
+					p.id === detached.id && p.pid === detached.pid && p.status === null
+				),
+				'the detached child is not listed after the reconnect',
+			);
+			await assertRejects(
+				() => within(linked.process.wait()),
+				RpcError,
+			);
+			linked.process.dispose();
 
-			const sub = new remowt.subprocess.Service.Client(rpc.remote(first));
-			await within(sub.spawn({ spec: sh('kill -9 $PPID') })).catch(() => {});
+			await within(
+				detachedClient.spawn({ spec: detachedSh('kill -9 $PPID') }),
+			).catch(() => {});
 			const restarted = (await within(
 				serial.waitFor((a) =>
 					a !== null && 'conn' in a && 'conn' in first && a.conn !== first.conn
