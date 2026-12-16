@@ -43,7 +43,9 @@ mod ssh_exec;
 mod subprocess;
 
 use self::ssh_exec::SshExecChild;
-pub use self::subprocess::{RemowtChild, SpawnOptions, StderrMode, StdioMode};
+pub use self::subprocess::{
+	DetachedOptions, RemowtChild, RemowtDetached, SpawnOptions, StderrMode, StdioMode,
+};
 pub use forwarded::{RemowtListener, RemowtStream};
 pub use shell::{RemowtShell, RemowtShellResizer, RemowtShellWaiter};
 
@@ -299,11 +301,11 @@ struct ExitWatch {
 }
 
 impl ExitWatch {
-	fn new(child: RemowtChild) -> Self {
+	fn new(child: RemowtDetached) -> Self {
 		let (tx, exited) = watch::channel(false);
 		let task = tokio::spawn(async move {
 			match child.wait().await {
-				Ok(code) => debug!(?code, "privileged agent exited"),
+				Ok(status) => debug!(?status, "privileged agent exited"),
 				Err(e) => debug!("lost track of the privileged agent: {e:#}"),
 			}
 			let _ = tx.send(true);
@@ -840,13 +842,12 @@ impl Remowt {
 		args.push("--cookie-hash".to_owned());
 		args.push(link.cookie.hash_hex());
 
+		let log = Utf8PathBuf::from(format!("{}.log", link.sock));
 		let child = self
-			.spawn(SpawnOptions {
+			.spawn_detached(DetachedOptions {
 				program: "setsid".to_owned(),
 				args,
-				stdin: StdioMode::Null,
-				stdout: StdioMode::Null,
-				stderr: StderrMode::Inherit,
+				stderr: Some(log.clone()),
 				..Default::default()
 			})
 			.await
@@ -860,7 +861,7 @@ impl Remowt {
 			tokio::select! {
 				_ = tokio::time::sleep(PRIVILEGED_POLL) => {}
 				_ = exit.exited.wait_for(|gone| *gone) => {
-					bail!("privileged agent exited before accepting a connection");
+					bail!("privileged agent exited before accepting a connection; its stderr is in {log}");
 				}
 			}
 		};

@@ -4,9 +4,11 @@ use anyhow::{Result, anyhow, bail};
 use camino::Utf8PathBuf;
 use futures::StreamExt as _;
 use remowt_endpoints::subprocess::{
-	EnvVar, ExitStatus, LinkedClient, Process, SpawnSpec, StderrSpec, StdioSpec,
+	DetachedClient, DetachedOutput, DetachedSpec, EnvVar, ExitStatus, LinkedClient, ProcId,
+	Process, SpawnSpec, StderrSpec, StdioSpec,
 };
 use remowt_link_shared::BifConfig;
+use remowt_link_shared::generated::remowt::subprocess::detached;
 use remowt_link_shared::pipe::{PipeAccept, PipeStream};
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncWriteExt as _;
@@ -88,6 +90,39 @@ impl RemowtChild {
 			.kill(signal)
 			.await
 			.map_err(|e| anyhow!("agent kill failed: {e}"))
+	}
+}
+
+#[derive(Default)]
+pub struct DetachedOptions {
+	pub program: String,
+	pub args: Vec<String>,
+	pub env: Vec<(String, String)>,
+	pub env_clear: bool,
+	pub cwd: Option<Utf8PathBuf>,
+	pub stdout: Option<Utf8PathBuf>,
+	pub stderr: Option<Utf8PathBuf>,
+}
+
+pub struct RemowtDetached {
+	id: ProcId,
+	client: DetachedClient<BifConfig>,
+}
+
+impl RemowtDetached {
+	pub async fn wait(&self) -> Result<ExitStatus> {
+		loop {
+			match self.client.wait(self.id).await {
+				Err(detached::Error::Rpc(bifrostlink::RpcError::Disconnected)) => {
+					warn!(
+						id = self.id,
+						"lost the agent link while waiting for a detached process, asking again"
+					);
+				}
+				Err(e) => return Err(anyhow!("agent wait failed: {e}")),
+				Ok(status) => return Ok(status),
+			}
+		}
 	}
 }
 
@@ -191,6 +226,39 @@ impl Remowt {
 			stderr: stderr_stream,
 			process,
 		})
+	}
+
+	pub async fn spawn_detached(&self, opts: DetachedOptions) -> Result<RemowtDetached> {
+		let DetachedOptions {
+			program,
+			args,
+			env,
+			env_clear,
+			cwd,
+			stdout,
+			stderr,
+		} = opts;
+		let output = |path: Option<Utf8PathBuf>| match path {
+			Some(path) => DetachedOutput::Path(path),
+			None => DetachedOutput::Null,
+		};
+		let client: DetachedClient<BifConfig> = self.endpoints();
+		let id = client
+			.spawn(DetachedSpec {
+				program,
+				args,
+				env: env
+					.into_iter()
+					.map(|(key, value)| EnvVar { key, value })
+					.collect(),
+				env_clear,
+				cwd,
+				stdout: output(stdout),
+				stderr: output(stderr),
+			})
+			.await
+			.map_err(|e| anyhow!("agent spawn failed: {e}"))?;
+		Ok(RemowtDetached { id, client })
 	}
 
 	pub fn cmd(&self, program: impl AsRef<str>) -> RemowtCommand {
