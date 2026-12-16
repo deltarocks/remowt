@@ -225,3 +225,85 @@ Deno.test('a shell reports how it exited', async () => {
 	await stream.writable.close().catch(() => {});
 	assertEquals(await shell.wait(), { kind: 'code', value: 6 });
 });
+
+async function openWrite(
+	remote: ReturnType<Rpc<Address>['remote']>,
+	spec: remowt.fs.WriteSpec.Ty,
+) {
+	const fs = new remowt.fs.Service.Client(remote);
+	const [pipe, accept] = await remote.pipe('write');
+	const write = await fs.write_file({ spec, data: pipe });
+	const stream = await accept.accept();
+	return { write, writer: stream.writable.getWriter() };
+}
+
+async function temps(dir: string): Promise<string[]> {
+	const names = [];
+	for await (const entry of Deno.readDir(dir)) {
+		if (entry.name.startsWith('.') && entry.name.endsWith('.tmp')) {
+			names.push(entry.name);
+		}
+	}
+	return names;
+}
+
+Deno.test('a file is written whole with its mode', async () => {
+	await using link = overStdio();
+	const dir = await Deno.makeTempDir();
+	try {
+		const path = `${dir}/secrets/one.json`;
+		const data = new TextEncoder().encode('{"a":1}');
+		const { write, writer } = await openWrite(link.rpc.remote(link.agent), {
+			path,
+			mode: 0o600,
+			parents: 0o700,
+		});
+		using _write = write;
+		await writer.write(data);
+		await writer.close();
+		await write.finish({ len: BigInt(data.length) });
+		assertEquals(await Deno.readFile(path), data);
+		assertEquals((await Deno.stat(path)).mode! & 0o777, 0o600);
+		assertEquals((await Deno.stat(`${dir}/secrets`)).mode! & 0o777, 0o700);
+		assertEquals(await temps(`${dir}/secrets`), []);
+	} finally {
+		await Deno.remove(dir, { recursive: true });
+	}
+});
+
+Deno.test('a released or short write leaves the target as it was', async () => {
+	await using link = overStdio();
+	const dir = await Deno.makeTempDir();
+	try {
+		const path = `${dir}/secret`;
+		await Deno.writeTextFile(path, 'old');
+		const remote = link.rpc.remote(link.agent);
+
+		const released = await openWrite(remote, {
+			path,
+			mode: 0o600,
+			parents: null,
+		});
+		await released.writer.write(new TextEncoder().encode('new'));
+		await released.writer.close();
+		released.write.dispose();
+		for (let i = 0; (await temps(dir)).length > 0; i++) {
+			assert(i < 400, 'the released write left its temporary file');
+			await sleep(25);
+		}
+		assertEquals(await Deno.readTextFile(path), 'old');
+
+		const short = await openWrite(remote, { path, mode: 0o600, parents: null });
+		using _short = short.write;
+		await short.writer.write(new TextEncoder().encode('ne'));
+		await short.writer.close();
+		await assertRejects(
+			() => short.write.finish({ len: 3n }),
+			remowt.fs.WriteFailed.Error,
+		);
+		assertEquals(await Deno.readTextFile(path), 'old');
+		assertEquals(await temps(dir), []);
+	} finally {
+		await Deno.remove(dir, { recursive: true });
+	}
+});

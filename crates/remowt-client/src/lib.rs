@@ -43,6 +43,9 @@ mod forwarded;
 mod shell;
 mod ssh_exec;
 mod subprocess;
+#[cfg(all(test, target_os = "linux"))]
+mod testing;
+mod write;
 
 use self::ssh_exec::SshExecChild;
 pub use self::subprocess::{
@@ -50,6 +53,7 @@ pub use self::subprocess::{
 };
 pub use forwarded::{RemowtListener, RemowtStream};
 pub use shell::{RemowtShell, RemowtShellResizer, RemowtShellWaiter};
+pub use write::WriteOptions;
 
 type Subs = Arc<Mutex<HashMap<Utf8PathBuf, oneshot::Sender<Channel<Msg>>>>>;
 

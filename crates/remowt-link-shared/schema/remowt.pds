@@ -85,7 +85,26 @@ namespace(remowt) {
 		@display("unknown fs error")
 		error(Unknown);
 
-		throws(NotFound, InvalidUtf8, Unknown);
+		@display("writing the file failed: {message}")
+		error(WriteFailed) {
+			field(message) => text;
+		};
+
+		throws(NotFound, InvalidUtf8, Unknown, WriteFailed);
+
+		def(WriteSpec) {
+			export;
+		} => container {
+			field(path) => path;
+			field(mode) => option => u32;
+			field(parents) => option => u32;
+		};
+
+		interface(FileWrite) {
+			request(finish, id: 1) {
+				field(len) => varu64;
+			};
+		};
 
 		service(Service) {
 			request(read_file_tiny, id: 1) {
@@ -105,6 +124,11 @@ namespace(remowt) {
 			request(rm_file, id: 5) {
 				field(path) => path;
 			};
+
+			request(write_file, id: 6) {
+				field(spec) => WriteSpec;
+				field(data) => pipe;
+			} => FileWrite;
 		};
 	};
 

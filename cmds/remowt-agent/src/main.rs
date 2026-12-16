@@ -399,6 +399,7 @@ async fn main_real_agent(
 		Transport::Stdio => {
 			if let Some(closed) = stdio_closed {
 				let _ = closed.await;
+				rpc.remove_direct(Address::User);
 				debug!("client link closed, exiting");
 			}
 			Ok(())
