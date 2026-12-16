@@ -170,7 +170,7 @@ Deno.test('a shell runs its program in its directory with its environment', asyn
 		const remote = link.rpc.remote(link.agent);
 		const pty = new remowt.pty.Service.Client(remote);
 		const [pipe, accept] = await remote.pipe('shell');
-		await pty.open_shell_with({
+		using _shell = await pty.open_shell_with({
 			tunnel: pipe,
 			spec: {
 				program: 'sh',
@@ -208,7 +208,7 @@ Deno.test('a shell reports how it exited', async () => {
 	const remote = link.rpc.remote(link.agent);
 	const pty = new remowt.pty.Service.Client(remote);
 	const [pipe, accept] = await remote.pipe('shell');
-	const id = await pty.open_shell_with({
+	using shell = await pty.open_shell_with({
 		tunnel: pipe,
 		spec: {
 			program: 'sh',
@@ -223,5 +223,5 @@ Deno.test('a shell reports how it exited', async () => {
 	const stream = await accept.accept();
 	await new Response(stream.readable).arrayBuffer();
 	await stream.writable.close().catch(() => {});
-	assertEquals(await pty.wait_shell({ id }), { kind: 'code', value: 6 });
+	assertEquals(await shell.wait(), { kind: 'code', value: 6 });
 });

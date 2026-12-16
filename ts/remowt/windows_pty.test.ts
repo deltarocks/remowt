@@ -136,12 +136,12 @@ async function opened(
 		pty: remowt.pty.Service.Client<Address>,
 		tunnel: remowt.pty.Service.open_shell_with.Request.Ty['tunnel'],
 	) => Promise<remowt.pty.Service.open_shell_with.Response.Ty>,
-): Promise<{ id: bigint; terminal: Terminal }> {
+): Promise<{ shell: remowt.pty.Shell.Client; terminal: Terminal }> {
 	const remote = rpc.remote(agent);
 	const pty = new remowt.pty.Service.Client(remote);
 	const [pipe, accept] = await within(remote.pipe('shell'), STEP);
 	return {
-		id: await within(request(pty, pipe), STEP),
+		shell: await within(request(pty, pipe), STEP),
 		terminal: new Terminal(await within(accept.accept(), STEP)),
 	};
 }
@@ -167,8 +167,7 @@ async function exerciseShells(
 	owner: RegExp,
 	home: RegExp,
 ) {
-	const pty = new remowt.pty.Service.Client(rpc.remote(agent));
-	const { id, terminal } = await opened(
+	const { shell, terminal } = await opened(
 		rpc,
 		agent,
 		(pty, tunnel) => pty.open_shell_with({ tunnel, spec: spec(120, 30) }),
@@ -180,20 +179,20 @@ async function exerciseShells(
 	let from = terminal.mark();
 	await terminal.type('mode con');
 	await terminal.waitFor(/Lines:\s*30\s*Columns:\s*120/, from);
-	await within(pty.resize({ id, cols: 100, rows: 40 }), STEP);
+	await within(shell.resize({ cols: 100, rows: 40 }), STEP);
 	from = terminal.mark();
 	await terminal.type('mode con');
 	await terminal.waitFor(/Lines:\s*40\s*Columns:\s*100/, from);
 
 	await terminal.type('exit 5');
 	await within(terminal.ended, STEP);
-	assertEquals(await within(pty.wait_shell({ id }), STEP), {
+	assertEquals(await within(shell.wait(), STEP), {
 		kind: 'code',
 		value: 5,
 	});
 	await assertRejects(
-		() => within(pty.resize({ id, cols: 80, rows: 24 }), STEP),
-		remowt.pty.NoSuchShell.Error,
+		() => within(shell.resize({ cols: 80, rows: 24 }), STEP),
+		remowt.pty.ShellEnded.Error,
 	);
 
 	const tree = await opened(
@@ -221,7 +220,8 @@ async function exerciseShells(
 		`the shell's tree was gone ${Date.now() - left} ms after its client`,
 	);
 	await within(tree.terminal.ended, STEP);
-	assertEquals(await within(pty.wait_shell({ id: tree.id }), STEP), {
+	shell.dispose();
+	assertEquals(await within(tree.shell.wait(), STEP), {
 		kind: 'code',
 		value: 1,
 	});
@@ -236,6 +236,8 @@ async function exerciseShells(
 	await plain.terminal.waitFor(home);
 	await plain.terminal.type('exit');
 	await within(plain.terminal.ended, STEP);
+	tree.shell.dispose();
+	plain.shell.dispose();
 }
 
 async function session(link: HostLink): Promise<Address> {

@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow};
 use bifrostlink::Remote;
-use remowt_endpoints::pty::{PtyClient, ShellId, ShellSpec};
+use remowt_endpoints::pty::{PtyClient, Shell, ShellSpec};
 use remowt_endpoints::subprocess::ExitStatus;
 use remowt_link_shared::BifConfig;
 use remowt_link_shared::pipe::PipeStream;
@@ -8,36 +8,32 @@ use remowt_link_shared::pipe::PipeStream;
 use crate::Remowt;
 
 pub struct RemowtShell {
-	pub id: ShellId,
 	pub stream: PipeStream,
-	remote: Remote<BifConfig>,
+	shell: Shell,
 }
 impl RemowtShell {
 	pub fn resizer(&self) -> RemowtShellResizer {
 		RemowtShellResizer {
-			remote: self.remote.clone(),
-			id: self.id,
+			shell: self.shell.clone(),
 		}
 	}
 
 	pub fn waiter(&self) -> RemowtShellWaiter {
 		RemowtShellWaiter {
-			remote: self.remote.clone(),
-			id: self.id,
+			shell: self.shell.clone(),
 		}
 	}
 }
 
 #[derive(Clone)]
 pub struct RemowtShellResizer {
-	remote: Remote<BifConfig>,
-	id: ShellId,
+	shell: Shell,
 }
 
 impl RemowtShellResizer {
 	pub async fn resize(&self, cols: u16, rows: u16) -> Result<()> {
-		PtyClient::new(self.remote.clone())
-			.resize(self.id, cols, rows)
+		self.shell
+			.resize(cols, rows)
 			.await
 			.map_err(|e| anyhow!("failed to resize remote shell: {e}"))
 	}
@@ -45,14 +41,13 @@ impl RemowtShellResizer {
 
 #[derive(Clone)]
 pub struct RemowtShellWaiter {
-	remote: Remote<BifConfig>,
-	id: ShellId,
+	shell: Shell,
 }
 
 impl RemowtShellWaiter {
 	pub async fn wait(&self) -> Result<ExitStatus> {
-		PtyClient::new(self.remote.clone())
-			.wait_shell(self.id)
+		self.shell
+			.wait()
 			.await
 			.map_err(|e| anyhow!("failed to wait for remote shell: {e}"))
 	}
@@ -76,25 +71,25 @@ impl Remowt {
 	) -> Result<RemowtShell> {
 		let remote = self.shell_remote(escalate).await?;
 		let (tunnel, forwarded) = self.pipe(escalate, "shell").await?;
-		let id = PtyClient::new(remote.clone())
+		let shell = PtyClient::new(remote)
 			.open_shell(tunnel, term.to_owned(), cols, rows)
 			.await
 			.map_err(|e| anyhow!("agent failed to open shell: {e}"))?;
 		let stream = forwarded.accept().await?;
 
-		Ok(RemowtShell { id, stream, remote })
+		Ok(RemowtShell { stream, shell })
 	}
 
 	pub async fn open_shell_with(&self, spec: ShellSpec, escalate: bool) -> Result<RemowtShell> {
 		let remote = self.shell_remote(escalate).await?;
 		let (tunnel, forwarded) = self.pipe(escalate, "shell").await?;
-		let id = PtyClient::new(remote.clone())
+		let shell = PtyClient::new(remote)
 			.open_shell_with(tunnel, spec)
 			.await
 			.map_err(|e| anyhow!("agent failed to open shell: {e}"))?;
 		let stream = forwarded.accept().await?;
 
-		Ok(RemowtShell { id, stream, remote })
+		Ok(RemowtShell { stream, shell })
 	}
 }
 
@@ -205,11 +200,6 @@ mod tests {
 			.await
 			.expect("in time")
 			.expect("escalated shell");
-		assert_eq!(
-			plain.id, escalated.id,
-			"each agent numbers its shells from 0"
-		);
-
 		timeout(STEP, escalated.resizer().resize(132, 50))
 			.await
 			.expect("in time")

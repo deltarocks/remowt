@@ -29,7 +29,7 @@ pub(super) struct Shell {
 pub(super) struct Resizer(OwnedFd);
 
 impl Resizer {
-	pub(super) fn resize(&self, cols: u16, rows: u16) -> Result<(), Error> {
+	pub(super) fn resize<E: From<ResizeFailed>>(&self, cols: u16, rows: u16) -> Result<(), E> {
 		let ws = libc::winsize {
 			ws_row: rows,
 			ws_col: cols,
@@ -39,9 +39,10 @@ impl Resizer {
 		// SAFETY: `self.0` is a live PTY master
 		let rc = unsafe { libc::ioctl(self.0.as_raw_fd(), libc::TIOCSWINSZ as _, &ws) };
 		if rc < 0 {
-			return Err(Error::ResizeFailed(ResizeFailed {
+			return Err(ResizeFailed {
 				message: io::Error::last_os_error().to_string(),
-			}));
+			}
+			.into());
 		}
 		Ok(())
 	}

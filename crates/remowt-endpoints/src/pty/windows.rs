@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::command_line::{command_line, environment_block};
 use remowt_link_shared::generated::remowt::pty::{
-	NoSuchShell, OpenFailed, ResizeFailed, SpawnFailed,
+	OpenFailed, ResizeFailed, ShellEnded, SpawnFailed,
 };
 
 use super::{Error, ShellSpec};
@@ -46,16 +46,21 @@ pub(super) struct Shell {
 pub(super) struct Resizer(Mutex<Option<HPCON>>);
 
 impl Resizer {
-	pub(super) fn resize(&self, cols: u16, rows: u16) -> Result<(), Error> {
+	pub(super) fn resize<E: From<ResizeFailed> + From<ShellEnded>>(
+		&self,
+		cols: u16,
+		rows: u16,
+	) -> Result<(), E> {
 		let console = self.0.lock().expect("not poisoned");
 		let Some(console) = *console else {
-			return Err(Error::NoSuchShell(NoSuchShell {}));
+			return Err(ShellEnded {}.into());
 		};
 		let result = unsafe { ResizePseudoConsole(console, size(cols, rows)) };
 		if result < 0 {
-			return Err(Error::ResizeFailed(ResizeFailed {
+			return Err(ResizeFailed {
 				message: io::Error::from_raw_os_error(result).to_string(),
-			}));
+			}
+			.into());
 		}
 		Ok(())
 	}

@@ -198,10 +198,6 @@ namespace(remowt) {
 	};
 
 	namespace(pty) {
-		def(ShellId) {
-			export;
-		} => varu64;
-
 		@display("openpty failed: {message}")
 		error(OpenFailed) {
 			field(message) => text;
@@ -217,8 +213,8 @@ namespace(remowt) {
 			field(message) => text;
 		};
 
-		@display("no shell with that id")
-		error(NoSuchShell);
+		@display("the shell has ended")
+		error(ShellEnded);
 
 		@display("resize failed: {message}")
 		error(ResizeFailed) {
@@ -230,7 +226,7 @@ namespace(remowt) {
 			field(message) => text;
 		};
 
-		throws(OpenFailed, SpawnFailed, ConnectFailed, NoSuchShell, ResizeFailed, IoFailed);
+		throws(OpenFailed, SpawnFailed, ConnectFailed, ShellEnded, ResizeFailed, IoFailed);
 
 		def(ShellSpec) {
 			export;
@@ -244,28 +240,27 @@ namespace(remowt) {
 			field(rows) => u16;
 		};
 
+		interface(Shell) {
+			request(resize, id: 1) {
+				field(cols) => u16;
+				field(rows) => u16;
+			};
+
+			request(wait, id: 2) {} => subprocess::ExitStatus;
+		};
+
 		service(Service) {
 			request(open_shell, id: 1) {
 				field(tunnel) => pipe;
 				field(term) => text;
 				field(cols) => u16;
 				field(rows) => u16;
-			} => ShellId;
+			} => Shell;
 
-			request(resize, id: 2) {
-				field(id) => ShellId;
-				field(cols) => u16;
-				field(rows) => u16;
-			};
-
-			request(open_shell_with, id: 3) {
+			request(open_shell_with, id: 2) {
 				field(tunnel) => pipe;
 				field(spec) => ShellSpec;
-			} => ShellId;
-
-			request(wait_shell, id: 4) {
-				field(id) => ShellId;
-			} => subprocess::ExitStatus;
+			} => Shell;
 		};
 	};
 
