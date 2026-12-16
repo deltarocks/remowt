@@ -135,7 +135,11 @@ mod tests {
 			});
 			Ok(())
 		}
-		async fn open_udp(&self, _from: Address, _addr: String) -> Result<u64, Error> {
+		async fn open_udp(
+			&self,
+			_from: Address,
+			_addr: String,
+		) -> Result<bifrostlink::Resource<u64>, Error> {
 			Err(NoIroh {}.into())
 		}
 		async fn connect_unix(
@@ -268,7 +272,11 @@ mod tests {
 			let _ = self.0.send(tunnel);
 			Ok(())
 		}
-		async fn open_udp(&self, _from: Address, _addr: String) -> Result<u64, Error> {
+		async fn open_udp(
+			&self,
+			_from: Address,
+			_addr: String,
+		) -> Result<bifrostlink::Resource<u64>, Error> {
 			Err(NoIroh {}.into())
 		}
 		async fn connect_unix(

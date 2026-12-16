@@ -1,6 +1,6 @@
 import("specializer:bytes", u8, u16, u32, i32, bool, void, varu64);
 import("specializer:protodef", container, union, array, option, pstring, buffer);
-import("specializer:bifrostlink", pipe);
+import("specializer:bifrostlink", pipe, resource);
 
 def_native(path);
 
@@ -100,7 +100,7 @@ namespace(remowt) {
 				field(path) => path;
 			} => paths;
 
-			request(mktemp_dir_raw, id: 4) {} => path;
+			request(mktemp_dir_raw, id: 4) {} => resource => path;
 
 			request(rm_file, id: 5) {
 				field(path) => path;
@@ -279,11 +279,11 @@ namespace(remowt) {
 
 			request(expose_tcp, id: 2) {
 				field(addr) => text;
-			} => u16;
+			} => resource => u16;
 
 			request(expose_udp, id: 3) {
 				field(addr) => text;
-			} => u16;
+			} => resource => u16;
 		};
 	};
 
@@ -308,12 +308,12 @@ namespace(remowt) {
 			request(load_plugin, id: 1) {
 				field(id) => u16;
 				field(name) => text;
-			};
+			} => resource => void;
 
 			request(load_plugin_path, id: 2) {
 				field(id) => u16;
 				field(path) => text;
-			};
+			} => resource => void;
 		};
 	};
 
@@ -497,7 +497,7 @@ namespace(remowt) {
 		service(Service) {
 			request(setup, id: 1) {
 				field(client_id) => endpoint_id;
-			} => IrohEndpointAddr;
+			} => resource => IrohEndpointAddr;
 
 			request(peer_addr, id: 2) {
 			} => IrohEndpointAddr;
@@ -505,12 +505,12 @@ namespace(remowt) {
 			request(peer_allow, id: 3) {
 				field(peer) => address;
 				field(id) => endpoint_id;
-			};
+			} => resource => void;
 
 			request(peer_dial, id: 4) {
 				field(peer) => address;
 				field(addr) => IrohEndpointAddr;
-			};
+			} => resource => void;
 
 			request(peer_report, id: 5) {
 				field(peer) => address;
@@ -548,7 +548,7 @@ namespace(remowt) {
 
 			request(open_udp, id: 2) {
 				field(addr) => text;
-			} => varu64;
+			} => resource => varu64;
 
 			request(connect_unix, id: 3) {
 				field(tunnel) => pipe;

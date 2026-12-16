@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use bifrostlink::Resource;
 use remowt_endpoints::forward::ForwardClient;
 use remowt_link_shared::BifConfig;
 use remowt_link_shared::editor::{EditorBackend, Error};
@@ -84,7 +85,7 @@ impl EditorBackend for SshEditor {
 		}
 	}
 
-	async fn expose_tcp(&self, addr: String) -> Result<u16, Error> {
+	async fn expose_tcp(&self, addr: String) -> Result<Resource<u16>, Error> {
 		let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| {
 			Error::EditorFailed(EditorFailed {
 				message: e.to_string(),
@@ -100,7 +101,7 @@ impl EditorBackend for SshEditor {
 			.port();
 
 		let conn = self.conn.clone();
-		tokio::spawn(async move {
+		let accepting = tokio::spawn(async move {
 			loop {
 				let Ok((mut tcp, _)) = listener.accept().await else {
 					break;
@@ -133,14 +134,14 @@ impl EditorBackend for SshEditor {
 			}
 		});
 
-		Ok(local)
+		Ok(Resource::new(local, move || accepting.abort()))
 	}
 
-	async fn expose_udp(&self, addr: String) -> Result<u16, Error> {
+	async fn expose_udp(&self, addr: String) -> Result<Resource<u16>, Error> {
 		let router = self.conn.datagram_router();
 
 		let fclient: ForwardClient<BifConfig> = self.conn.endpoints();
-		let session = fclient.open_udp(addr).await.map_err(|e| {
+		let held = fclient.open_udp(addr).await.map_err(|e| {
 			Error::EditorFailed(EditorFailed {
 				message: format!("agent open_udp: {e}"),
 			})
@@ -165,12 +166,13 @@ impl EditorBackend for SshEditor {
 		let source_for_sub: Arc<Mutex<HashMap<u64, SocketAddr>>> =
 			Arc::new(Mutex::new(HashMap::new()));
 		let next_sub = Arc::new(AtomicU64::new(0));
+		let session = *held;
 		let mut rx = router.register(session);
 
 		let up_sock = sock.clone();
 		let up_router = router.clone();
 		let down_source_for_sub = source_for_sub.clone();
-		tokio::spawn(async move {
+		let up = tokio::spawn(async move {
 			let mut buf = vec![0u8; 65535];
 			loop {
 				let (n, src) = match up_sock.recv_from(&mut buf).await {
@@ -193,10 +195,11 @@ impl EditorBackend for SshEditor {
 				}
 			}
 			up_router.unregister(session);
+			drop(held);
 		});
 
 		let down_sock = sock.clone();
-		tokio::spawn(async move {
+		let down = tokio::spawn(async move {
 			while let Some((sub, payload)) = rx.recv().await {
 				let dst = down_source_for_sub.lock().expect("lock").get(&sub).copied();
 				if let Some(dst) = dst {
@@ -205,6 +208,84 @@ impl EditorBackend for SshEditor {
 			}
 		});
 
-		Ok(local)
+		Ok(Resource::new(local, move || {
+			up.abort();
+			down.abort();
+		}))
+	}
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+	use std::path::PathBuf;
+	use std::time::Duration;
+
+	use remowt_link_shared::editor::EditorBackend as _;
+	use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+	use tokio::net::{TcpListener, TcpStream};
+	use tokio::time::{sleep, timeout};
+
+	use super::SshEditor;
+	use crate::{AgentBundle, Remowt};
+
+	const STEP: Duration = Duration::from_secs(20);
+
+	async fn local() -> (Remowt, tempfile::TempDir) {
+		let agent = std::env::var_os("REMOWT_TEST_AGENT")
+			.map(PathBuf::from)
+			.unwrap_or_else(|| {
+				PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/remowt-agent")
+			});
+		assert!(agent.is_file(), "build remowt-agent first");
+		let dir = tempfile::tempdir().expect("tempdir");
+		let arch = std::env::consts::ARCH;
+		std::fs::write(dir.path().join("hashes"), format!("{arch} test\n")).expect("hashes");
+		std::os::unix::fs::symlink(&agent, dir.path().join(format!("remowt-agent-{arch}")))
+			.expect("symlink");
+		let bundle = AgentBundle::from_dir(dir.path()).expect("bundle");
+		let remowt = Remowt::connect_local(&bundle, "test".to_owned())
+			.await
+			.expect("local agent");
+		(remowt, dir)
+	}
+
+	#[tokio::test]
+	async fn a_released_tcp_forward_stops_accepting() {
+		let (remowt, _dir) = local().await;
+		let echo = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+		let target = echo.local_addr().expect("addr");
+		tokio::spawn(async move {
+			while let Ok((mut stream, _)) = echo.accept().await {
+				tokio::spawn(async move {
+					let (mut r, mut w) = stream.split();
+					let _ = tokio::io::copy(&mut r, &mut w).await;
+				});
+			}
+		});
+		let editor = SshEditor { conn: remowt };
+		let exposed = timeout(STEP, editor.expose_tcp(target.to_string()))
+			.await
+			.expect("in time")
+			.expect("exposed");
+		let port = *exposed;
+		let mut stream = TcpStream::connect(("127.0.0.1", port))
+			.await
+			.expect("connected");
+		stream.write_all(b"ping").await.expect("write");
+		let mut pong = [0u8; 4];
+		timeout(STEP, stream.read_exact(&mut pong))
+			.await
+			.expect("in time")
+			.expect("read");
+		assert_eq!(&pong, b"ping");
+
+		drop(exposed);
+		timeout(STEP, async {
+			while TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+				sleep(Duration::from_millis(20)).await;
+			}
+		})
+		.await
+		.expect("the released forward stopped accepting");
 	}
 }

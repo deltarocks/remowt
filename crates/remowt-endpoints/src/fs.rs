@@ -1,24 +1,21 @@
 use std::io::ErrorKind;
-use std::sync::Mutex;
 
+use bifrostlink::Resource;
 use camino::Utf8PathBuf;
 use remowt_link_shared::generated::remowt::fs::service;
 pub use remowt_link_shared::generated::remowt::fs::service::Client as FsClient;
 pub use remowt_link_shared::generated::remowt::fs::service::Error;
 use remowt_link_shared::generated::remowt::fs::{InvalidUtf8, NotFound, Unknown};
 use remowt_link_shared::{Address, BifConfig};
-use tempfile::TempDir;
 
 type Answer<T> = Result<T, Error>;
 
 #[derive(Default)]
-pub struct Fs {
-	tempdirs: Mutex<Vec<TempDir>>,
-}
+pub struct Fs;
 
 impl Fs {
 	pub fn new() -> Self {
-		Self::default()
+		Self
 	}
 }
 
@@ -47,16 +44,14 @@ impl Fs {
 		}
 		Ok(out)
 	}
-	async fn mktemp_dir_raw(&self) -> Result<Utf8PathBuf, Error> {
+	async fn mktemp_dir_raw(&self) -> Result<Resource<Utf8PathBuf>, Error> {
 		let dir = tempfile::Builder::new()
 			.prefix("remowt.")
 			.tempdir()
 			.map_err(|_| Error::Unknown(Unknown {}))?;
-		let mut tempdirs = self.tempdirs.lock().expect("not poisoned");
 		let path = Utf8PathBuf::try_from(dir.path().to_owned())
-			.map_err(|_| Error::InvalidUtf8(InvalidUtf8 {}));
-		tempdirs.push(dir);
-		path
+			.map_err(|_| Error::InvalidUtf8(InvalidUtf8 {}))?;
+		Ok(Resource::new(path, move || drop(dir)))
 	}
 	async fn rm_file(&self, path: Utf8PathBuf) -> Result<(), Error> {
 		match tokio::fs::remove_file(path).await {
@@ -77,7 +72,7 @@ impl service::Server<BifConfig> for Fs {
 	async fn read_dir_raw(&self, _from: Address, path: Utf8PathBuf) -> Answer<Vec<Utf8PathBuf>> {
 		Fs::read_dir_raw(self, path).await
 	}
-	async fn mktemp_dir_raw(&self, _from: Address) -> Answer<Utf8PathBuf> {
+	async fn mktemp_dir_raw(&self, _from: Address) -> Answer<Resource<Utf8PathBuf>> {
 		Fs::mktemp_dir_raw(self).await
 	}
 	async fn rm_file(&self, _from: Address, path: Utf8PathBuf) -> Answer<()> {

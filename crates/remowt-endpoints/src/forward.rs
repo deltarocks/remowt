@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use bifrostlink::Resource;
 use remowt_link_shared::generated::remowt::forward::service;
 pub use remowt_link_shared::generated::remowt::forward::service::Client as ForwardClient;
 pub use remowt_link_shared::generated::remowt::forward::service::Error;
@@ -56,13 +57,14 @@ impl Forward {
 		Ok(())
 	}
 
-	async fn open_udp(&self, addr: String) -> Result<u64, Error> {
+	async fn open_udp(&self, addr: String) -> Result<Resource<u64>, Error> {
 		let target: SocketAddr = addr
 			.parse()
 			.map_err(|_| Error::BadAddr(BadAddr { addr: addr.clone() }))?;
 		let router = self.router.clone();
 		let session = self.next_session.fetch_add(1, Ordering::Relaxed);
 		let mut rx = router.register(session);
+		let released = router.clone();
 
 		let sockets: Arc<Mutex<HashMap<u64, Arc<UdpSocket>>>> =
 			Arc::new(Mutex::new(HashMap::new()));
@@ -104,7 +106,7 @@ impl Forward {
 			router.unregister(session);
 		});
 
-		Ok(session)
+		Ok(Resource::new(session, move || released.unregister(session)))
 	}
 
 	#[cfg(unix)]
@@ -141,7 +143,7 @@ impl service::Server<BifConfig> for Forward {
 	async fn connect_tcp(&self, _from: Address, tunnel: Pipe, addr: String) -> Result<(), Error> {
 		Forward::connect_tcp(self, tunnel, addr).await
 	}
-	async fn open_udp(&self, _from: Address, addr: String) -> Result<u64, Error> {
+	async fn open_udp(&self, _from: Address, addr: String) -> Result<Resource<u64>, Error> {
 		Forward::open_udp(self, addr).await
 	}
 	async fn connect_unix(&self, _from: Address, tunnel: Pipe, path: String) -> Result<(), Error> {

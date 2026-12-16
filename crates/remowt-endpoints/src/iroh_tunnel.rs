@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bifrostlink::{Rpc, WeakRpc};
+use bifrostlink::{Resource, Rpc, WeakRpc};
 use iroh::{Endpoint, EndpointId, SecretKey};
 use remowt_link_shared::generated::remowt::iroh_tunnel::IrohFailed;
 use remowt_link_shared::generated::remowt::iroh_tunnel::service;
@@ -141,15 +141,27 @@ impl IrohTunnel {
 		Ok(addr_to_wire(&self.peer_endpoint().await?.addr()))
 	}
 
-	async fn peer_allow(&self, peer: Address, id: EndpointId) -> Result<(), Error> {
+	async fn peer_allow(&self, peer: Address, id: EndpointId) -> Result<Resource<()>, Error> {
 		self.peer_endpoint().await?;
 		let mut allowed = self.peers.allowed.lock().expect("not poisoned");
 		allowed.retain(|_, known| *known != peer);
-		allowed.insert(id, peer);
-		Ok(())
+		allowed.insert(id, peer.clone());
+		let peers = Arc::downgrade(&self.peers);
+		Ok(Resource::new((), move || {
+			if let Some(peers) = peers.upgrade() {
+				let mut allowed = peers.allowed.lock().expect("not poisoned");
+				if allowed.get(&id) == Some(&peer) {
+					allowed.remove(&id);
+				}
+			}
+		}))
 	}
 
-	async fn peer_dial(&self, peer: Address, addr: IrohEndpointAddr) -> Result<(), Error> {
+	async fn peer_dial(
+		&self,
+		peer: Address,
+		addr: IrohEndpointAddr,
+	) -> Result<Resource<()>, Error> {
 		let ep = self.peer_endpoint().await?;
 		let expected = addr.id;
 		let addr = addr_from_wire(&addr).map_err(|e| {
@@ -175,8 +187,11 @@ impl IrohTunnel {
 				message: "the agent is stopping".to_owned(),
 			})
 		})?;
+		let dialed = conn.clone();
 		serve_iroh(&rpc, &self.peers.dialer(&peer), conn, peer);
-		Ok(())
+		Ok(Resource::new((), move || {
+			dialed.close(0u32.into(), b"released");
+		}))
 	}
 
 	fn peer_report(&self, peer: &Address) -> Result<String, Error> {
@@ -201,6 +216,12 @@ impl IrohTunnel {
 	}
 }
 
+fn close_later(ep: Endpoint) {
+	if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+		runtime.spawn(async move { ep.close().await });
+	}
+}
+
 fn user_only(from: &Address) -> Result<(), Error> {
 	if *from == Address::User {
 		Ok(())
@@ -212,7 +233,11 @@ fn user_only(from: &Address) -> Result<(), Error> {
 }
 
 impl IrohTunnel {
-	async fn setup(&self, from: Address, client_id: EndpointId) -> Result<IrohEndpointAddr, Error> {
+	async fn setup(
+		&self,
+		from: Address,
+		client_id: EndpointId,
+	) -> Result<Resource<IrohEndpointAddr>, Error> {
 		let secret = SecretKey::generate();
 		let ep = build_endpoint(secret, true).await.map_err(|e| {
 			Error::IrohFailed(IrohFailed {
@@ -263,7 +288,7 @@ impl IrohTunnel {
 			.replace(ep.clone());
 		if let Some(previous) = previous {
 			debug!("replacing the previous iroh endpoint");
-			tokio::spawn(async move { previous.close().await });
+			close_later(previous);
 		}
 
 		if tokio::time::timeout(ONLINE_TIMEOUT, ep.online())
@@ -272,19 +297,38 @@ impl IrohTunnel {
 		{
 			debug!("iroh endpoint has no home relay yet, offering direct addresses only");
 		}
-		Ok(addr_to_wire(&ep.addr()))
+		let current = self.endpoint.clone();
+		let id = ep.id();
+		Ok(Resource::new(addr_to_wire(&ep.addr()), move || {
+			let mut current = current.lock().expect("not poisoned");
+			if current.as_ref().is_some_and(|ep| ep.id() == id)
+				&& let Some(ep) = current.take()
+			{
+				debug!("the client released its iroh endpoint");
+				close_later(ep);
+			}
+		}))
 	}
 }
 
 impl service::Server<BifConfig> for IrohTunnel {
-	async fn setup(&self, from: Address, client_id: EndpointId) -> Result<IrohEndpointAddr, Error> {
+	async fn setup(
+		&self,
+		from: Address,
+		client_id: EndpointId,
+	) -> Result<Resource<IrohEndpointAddr>, Error> {
 		IrohTunnel::setup(self, from, client_id).await
 	}
 	async fn peer_addr(&self, from: Address) -> Result<IrohEndpointAddr, Error> {
 		user_only(&from)?;
 		IrohTunnel::peer_addr(self).await
 	}
-	async fn peer_allow(&self, from: Address, peer: Address, id: EndpointId) -> Result<(), Error> {
+	async fn peer_allow(
+		&self,
+		from: Address,
+		peer: Address,
+		id: EndpointId,
+	) -> Result<Resource<()>, Error> {
 		user_only(&from)?;
 		IrohTunnel::peer_allow(self, peer, id).await
 	}
@@ -293,7 +337,7 @@ impl service::Server<BifConfig> for IrohTunnel {
 		from: Address,
 		peer: Address,
 		addr: IrohEndpointAddr,
-	) -> Result<(), Error> {
+	) -> Result<Resource<()>, Error> {
 		user_only(&from)?;
 		IrohTunnel::peer_dial(self, peer, addr).await
 	}

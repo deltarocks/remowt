@@ -18,7 +18,13 @@ pub async fn forward(udp: bool, addr: String) -> anyhow::Result<()> {
 		editor.expose_tcp(addr).await
 	}
 	.map_err(|e| anyhow!("forward failed: {e}"))?;
-	println!("{local}");
+	println!("{}", *local);
+	let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+	tokio::select! {
+		_ = tokio::signal::ctrl_c() => {}
+		_ = terminate.recv() => {}
+	}
+	drop(local);
 	Ok(())
 }
 

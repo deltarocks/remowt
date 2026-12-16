@@ -1,9 +1,8 @@
 use std::ffi::OsStr;
 use std::process::Stdio;
-use std::sync::Mutex;
 
-use bifrostlink::{Rpc, Rtt, WeakRpc};
-use tokio::process::{Child, Command};
+use bifrostlink::{Resource, Rpc, Rtt, WeakRpc};
+use tokio::process::Command;
 
 use remowt_link_shared::generated::remowt::plugin::service::Server as _;
 use remowt_link_shared::generated::remowt::plugin::{
@@ -18,7 +17,6 @@ pub fn serve(rpc: &Rpc<BifConfig>) {
 	let host = Host {
 		me: rpc.me(),
 		rpc: rpc.clone().downgrade(),
-		children: Mutex::new(Vec::new()),
 	};
 	PluginEndpoints(host).register_endpoints(rpc);
 }
@@ -26,11 +24,10 @@ pub fn serve(rpc: &Rpc<BifConfig>) {
 struct Host {
 	me: Address,
 	rpc: WeakRpc<BifConfig>,
-	children: Mutex<Vec<Child>>,
 }
 
 impl Host {
-	async fn spawn(&self, id: u16, path: impl AsRef<OsStr>) -> Result<(), Error> {
+	async fn spawn(&self, id: u16, path: impl AsRef<OsStr>) -> Result<Resource<()>, Error> {
 		let rpc = self.rpc.clone().upgrade().ok_or(Error::Gone(Gone {}))?;
 
 		let mut child = Command::new(path)
@@ -67,14 +64,12 @@ impl Host {
 				return Err(Error::ConnectionWaitFailed(ConnectionWaitFailed {}))
 			}
 		};
-		self.children.lock().expect("not poisoned").push(child);
-
-		Ok(())
+		Ok(Resource::new((), move || drop(child)))
 	}
 }
 
 impl PluginHost for Host {
-	async fn load_plugin(&self, id: u16, name: String) -> Result<(), Error> {
+	async fn load_plugin(&self, id: u16, name: String) -> Result<Resource<()>, Error> {
 		// TODO: Right now loads plugin next to the binary...
 		// But with our CA addressed schema, the plugins should be located in content-addressed subdir...
 		// Maybe it should just be scrapped in favor of load_plugin_path.
@@ -94,7 +89,7 @@ impl PluginHost for Host {
 		self.spawn(id, dir.join(&name)).await
 	}
 
-	async fn load_plugin_path(&self, id: u16, path: String) -> Result<(), Error> {
+	async fn load_plugin_path(&self, id: u16, path: String) -> Result<Resource<()>, Error> {
 		if path.is_empty() || path.contains('\0') {
 			return Err(Error::BadName(BadName {}));
 		}

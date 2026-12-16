@@ -7,9 +7,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use bifrostlink::{Remote, Rpc, Rtt};
+use bifrostlink::{Remote, Resource, Rpc, Rtt};
 use camino::{Utf8Path, Utf8PathBuf};
-use remowt_link_shared::iroh_tunnel::{DatagramHub, DatagramRouter, TunnelDialer};
+use remowt_link_shared::iroh_tunnel::{
+	DatagramHub, DatagramRouter, IrohEndpointAddr, TunnelDialer,
+};
 use remowt_link_shared::pipe;
 pub use remowt_link_shared::pipe::{Pipe, PipeAccept, PipeStream};
 use remowt_link_shared::plugin::PluginEndpointsClient;
@@ -490,7 +492,13 @@ struct RemowtInner {
 	reconnect: Option<ReconnectCtx>,
 }
 
-type Peering = Arc<tokio::sync::Mutex<Option<(u64, u64)>>>;
+type Peering = Arc<tokio::sync::Mutex<Option<Peered>>>;
+
+struct Peered {
+	epochs: (u64, u64),
+	_allowed: Resource<()>,
+	_dialed: Resource<()>,
+}
 
 struct NetworkInner {
 	rpc: Rpc<BifConfig>,
@@ -532,6 +540,7 @@ impl Default for Network {
 
 struct IrohState {
 	endpoint: Mutex<Option<iroh::Endpoint>>,
+	setup: Mutex<Option<Resource<IrohEndpointAddr>>>,
 	dialer: Arc<TunnelDialer>,
 }
 
@@ -541,12 +550,14 @@ impl IrohState {
 		net.0.carriers.add(agent, &dialer);
 		Self {
 			endpoint: Mutex::new(None),
+			setup: Mutex::new(None),
 			dialer,
 		}
 	}
 
 	fn reset(&self) {
 		self.dialer.clear();
+		self.setup.lock().expect("lock").take();
 		let endpoint = self.endpoint.lock().expect("lock").take();
 		if let Some(endpoint) = endpoint {
 			tokio::spawn(async move { endpoint.close().await });
@@ -756,14 +767,14 @@ impl Remowt {
 		Address::Plugin(self.0.id, id)
 	}
 
-	pub async fn load_plugin(&self, id: u16, name: &str) -> Result<()> {
+	pub async fn load_plugin(&self, id: u16, name: &str) -> Result<Resource<()>> {
 		let client: PluginEndpointsClient<BifConfig> = self.endpoints();
 		client
 			.load_plugin(id, name.to_owned())
 			.await
 			.map_err(|e| anyhow!("agent failed to load plugin: {e}"))
 	}
-	pub async fn run0_load_plugin_path(&self, id: u16, path: &str) -> Result<()> {
+	pub async fn run0_load_plugin_path(&self, id: u16, path: &str) -> Result<Resource<()>> {
 		self.ensure_escalated().await?;
 		let client: PluginEndpointsClient<BifConfig> =
 			PluginEndpointsClient::new(self.0.rpc.remote(self.privileged_agent()));
@@ -1006,6 +1017,7 @@ impl Remowt {
 		remowt_link_shared::iroh_tunnel::spawn_path_logger(conn.clone(), "client");
 		pipe::serve_iroh(&self.0.rpc, &self.0.iroh.dialer, conn, self.agent());
 
+		self.0.iroh.setup.lock().expect("lock").replace(agent);
 		let previous = self.0.iroh.endpoint.lock().expect("lock").replace(ep);
 		if let Some(previous) = previous {
 			tokio::spawn(async move { previous.close().await });
@@ -1048,7 +1060,7 @@ impl Remowt {
 			.clone();
 		let mut peering = peering.lock().await;
 		let epochs = (*accepting.0.epoch.borrow(), *dialing.0.epoch.borrow());
-		if *peering == Some(epochs) {
+		if peering.as_ref().is_some_and(|p| p.epochs == epochs) {
 			return Ok(());
 		}
 		let acceptor: IrohTunnelClient<BifConfig> = accepting.endpoints();
@@ -1056,15 +1068,19 @@ impl Remowt {
 		let failed = |e| anyhow!("agent iroh peering failed: {e}");
 		let accept_addr = acceptor.peer_addr().await.map_err(failed)?;
 		let dial_addr = dialer.peer_addr().await.map_err(failed)?;
-		acceptor
+		let allowed = acceptor
 			.peer_allow(dialing.agent(), dial_addr.id)
 			.await
 			.map_err(failed)?;
-		dialer
+		let dialed = dialer
 			.peer_dial(accepting.agent(), accept_addr)
 			.await
 			.map_err(failed)?;
-		*peering = Some(epochs);
+		*peering = Some(Peered {
+			epochs,
+			_allowed: allowed,
+			_dialed: dialed,
+		});
 		Ok(())
 	}
 

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use bifrostlink::RpcError;
 use bifrostlink::{Rpc, Rtt};
+use remowt_endpoints::fs::FsClient;
 use remowt_endpoints::subprocess::{
 	DetachedClient, DetachedOutput, DetachedSpec, ExitStatus, LinkedClient, ProcId, Process,
 	SpawnSpec, StderrSpec, StdioSpec,
@@ -486,4 +487,26 @@ async fn an_unknown_detached_id_is_refused() {
 		matches!(kill, Err(detached::Error::NoSuchProcess(_))),
 		"{kill:?}"
 	);
+}
+
+#[tokio::test]
+async fn a_released_temp_dir_is_removed() {
+	let agent = over_stdio();
+	let fs = FsClient::<BifConfig>::new(agent.rpc.remote(Address::Agent(agent.id)));
+	let dir = timeout(STEP, fs.mktemp_dir())
+		.await
+		.expect("in time")
+		.expect("made");
+	let path = PathBuf::from(dir.as_str());
+	std::fs::write(path.join("inside"), "x").expect("write");
+	assert!(path.is_dir());
+	drop(dir);
+	timeout(STEP, async {
+		while path.exists() {
+			sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the released temp dir was removed");
+	assert!(agent.agent.id().is_some(), "the agent is still running");
 }

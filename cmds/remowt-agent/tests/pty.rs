@@ -86,6 +86,7 @@ impl StdioAgent {
 			.await
 			.expect("in time")
 			.expect("a scratch directory")
+			.get_and_leak()
 			.into_string()
 	}
 
