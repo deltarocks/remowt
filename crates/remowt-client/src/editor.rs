@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use remowt_endpoints::forward::ForwardClient;
 use remowt_link_shared::BifConfig;
 use remowt_link_shared::editor::{EditorBackend, Error};
+use remowt_link_shared::generated::remowt::editor::EditorFailed;
 use tokio::net::{TcpListener, UdpSocket, UnixListener};
 use tracing::error;
 
@@ -18,7 +19,11 @@ impl EditorBackend for SshEditor {
 	async fn open_editor(&self, socket_path: String) -> Result<(), Error> {
 		let local = std::env::temp_dir().join(format!("remowt-nvim-{}.sock", uuid::Uuid::new_v4()));
 		let _ = std::fs::remove_file(&local);
-		let listener = UnixListener::bind(&local).map_err(|e| Error::Failed(e.to_string()))?;
+		let listener = UnixListener::bind(&local).map_err(|e| {
+			Error::EditorFailed(EditorFailed {
+				message: e.to_string(),
+			})
+		})?;
 
 		let conn = self.conn.clone();
 		let forward = tokio::spawn(async move {
@@ -40,13 +45,9 @@ impl EditorBackend for SshEditor {
 					};
 					let fclient: ForwardClient<BifConfig> = conn.endpoints();
 					match fclient.connect_unix(tunnel, remote).await {
-						Ok(Ok(())) => {}
-						Ok(Err(e)) => {
-							error!("editor: agent connect_unix failed: {e}");
-							return;
-						}
+						Ok(()) => {}
 						Err(e) => {
-							error!("editor: connect_unix rpc failed: {e}");
+							error!("editor: agent connect_unix failed: {e}");
 							return;
 						}
 					}
@@ -66,24 +67,36 @@ impl EditorBackend for SshEditor {
 			.arg(&local)
 			.status()
 			.await
-			.map_err(|e| Error::Failed(format!("spawning neovide: {e}")));
+			.map_err(|e| {
+				Error::EditorFailed(EditorFailed {
+					message: format!("spawning neovide: {e}"),
+				})
+			});
 
 		forward.abort();
 		let _ = std::fs::remove_file(&local);
 
 		match status? {
 			s if s.success() => Ok(()),
-			s => Err(Error::Failed(format!("neovide exited with {s}"))),
+			s => Err(Error::EditorFailed(EditorFailed {
+				message: format!("neovide exited with {s}"),
+			})),
 		}
 	}
 
 	async fn expose_tcp(&self, addr: String) -> Result<u16, Error> {
-		let listener = TcpListener::bind(("127.0.0.1", 0))
-			.await
-			.map_err(|e| Error::Failed(e.to_string()))?;
+		let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| {
+			Error::EditorFailed(EditorFailed {
+				message: e.to_string(),
+			})
+		})?;
 		let local = listener
 			.local_addr()
-			.map_err(|e| Error::Failed(e.to_string()))?
+			.map_err(|e| {
+				Error::EditorFailed(EditorFailed {
+					message: e.to_string(),
+				})
+			})?
 			.port();
 
 		let conn = self.conn.clone();
@@ -104,13 +117,9 @@ impl EditorBackend for SshEditor {
 					};
 					let fclient: ForwardClient<BifConfig> = conn.endpoints();
 					match fclient.connect_tcp(tunnel, addr).await {
-						Ok(Ok(())) => {}
-						Ok(Err(e)) => {
-							error!("forward: agent connect_tcp failed: {e}");
-							return;
-						}
+						Ok(()) => {}
 						Err(e) => {
-							error!("forward: connect_tcp rpc failed: {e}");
+							error!("forward: agent connect_tcp failed: {e}");
 							return;
 						}
 					}
@@ -131,20 +140,24 @@ impl EditorBackend for SshEditor {
 		let router = self.conn.datagram_router();
 
 		let fclient: ForwardClient<BifConfig> = self.conn.endpoints();
-		let session = fclient
-			.open_udp(addr)
-			.await
-			.map_err(|e| Error::Failed(format!("open_udp rpc: {e}")))?
-			.map_err(|e| Error::Failed(format!("agent open_udp: {e}")))?;
+		let session = fclient.open_udp(addr).await.map_err(|e| {
+			Error::EditorFailed(EditorFailed {
+				message: format!("agent open_udp: {e}"),
+			})
+		})?;
 
-		let sock = Arc::new(
-			UdpSocket::bind(("127.0.0.1", 0))
-				.await
-				.map_err(|e| Error::Failed(e.to_string()))?,
-		);
+		let sock = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.map_err(|e| {
+			Error::EditorFailed(EditorFailed {
+				message: e.to_string(),
+			})
+		})?);
 		let local = sock
 			.local_addr()
-			.map_err(|e| Error::Failed(e.to_string()))?
+			.map_err(|e| {
+				Error::EditorFailed(EditorFailed {
+					message: e.to_string(),
+				})
+			})?
 			.port();
 
 		let sub_for_source: Arc<Mutex<HashMap<SocketAddr, u64>>> =

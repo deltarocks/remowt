@@ -134,8 +134,16 @@ async function read(
 	path: string,
 ): Promise<string | null> {
 	const fs = new remowt.fs.Service.Client(rpc.remote(agent));
-	const read = await within(fs.read_file_tiny({ path }));
-	return read.kind === 'ok' ? new TextDecoder().decode(read.value) : null;
+	try {
+		return new TextDecoder().decode(
+			await within(fs.read_file_tiny({ path })),
+		);
+	} catch (e) {
+		if (e instanceof remowt.fs.NotFound.Error) {
+			return null;
+		}
+		throw e;
+	}
 }
 
 async function alive(rpc: Rpc<Address>, agent: Address, pid: number) {
@@ -150,13 +158,12 @@ async function spawnSleeper(
 	lifetime: remowt.subprocess.Lifetime.Ty,
 ): Promise<number> {
 	const sub = new remowt.subprocess.Service.Client(rpc.remote(agent));
-	const spawned = await within(
+	await within(
 		sub.spawn_with({
 			spec: sh(`echo $$ > /tmp/${name}; exec sleep 600`),
 			lifetime,
 		}),
 	);
-	assertEquals(spawned.kind, 'ok');
 	return await within((async () => {
 		while (true) {
 			const pid = Number((await read(rpc, agent, `/tmp/${name}`))?.trim());
@@ -173,21 +180,18 @@ async function exercise(rpc: Rpc<Address>, agent: Address) {
 	assert(cmdline?.includes('remowt.serial=org.remowt.agent'), `${cmdline}`);
 	const sub = new remowt.subprocess.Service.Client(rpc.remote(agent));
 	const [pipe, accept] = await within(rpc.remote(agent).pipe('stdout'));
-	const spawned = await within(
+	const id = await within(
 		sub.spawn_with({
 			spec: sh('echo vm-$((40+2)); exit 7', { kind: 'tunnel', value: pipe }),
 			lifetime: { kind: 'detached' },
 		}),
 	);
-	if (spawned.kind !== 'ok') {
-		throw new Error(`spawn failed: ${JSON.stringify(spawned)}`);
-	}
 	const stream = await within(accept.accept());
 	assertEquals(await within(new Response(stream.readable).text()), 'vm-42\n');
 	await stream.writable.close().catch(() => {});
-	assertEquals(await within(sub.wait_status({ id: spawned.value })), {
-		kind: 'ok',
-		value: { kind: 'code', value: 7 },
+	assertEquals(await within(sub.wait_status({ id })), {
+		kind: 'code',
+		value: 7,
 	});
 }
 

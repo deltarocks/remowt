@@ -180,7 +180,6 @@ async fn read(rpc: &Rpc<BifConfig>, agent: &Address, path: &str) -> String {
 	let bytes = timeout(STEP, fs.read_file_tiny(Utf8PathBuf::from(path)))
 		.await
 		.expect("in time")
-		.expect("linked")
 		.expect("read");
 	String::from_utf8_lossy(&bytes).into_owned()
 }
@@ -237,12 +236,11 @@ async fn spawn_sleeper(
 	)
 	.await
 	.expect("in time")
-	.expect("linked")
 	.expect("spawned");
 	timeout(STEP, async {
 		loop {
 			let fs: FsClient<BifConfig> = FsClient::new(rpc.remote(agent.clone()));
-			if let Ok(Ok(pid)) = fs
+			if let Ok(pid) = fs
 				.read_file_tiny(Utf8PathBuf::from(format!("/tmp/{name}")))
 				.await && let Ok(pid) = String::from_utf8_lossy(&pid).trim().parse()
 			{
@@ -263,7 +261,6 @@ async fn process_alive(rpc: &Rpc<BifConfig>, agent: &Address, pid: u32) -> bool 
 	)
 	.await
 	.expect("in time")
-	.expect("linked")
 	{
 		Ok(stat) => String::from_utf8_lossy(&stat)
 			.rsplit_once(')')
@@ -299,7 +296,6 @@ async fn exercise(rpc: &Rpc<BifConfig>, agent: &Address) {
 	)
 	.await
 	.expect("in time")
-	.expect("linked")
 	.expect("spawned");
 	let mut stream = timeout(STEP, accept.accept())
 		.await
@@ -314,7 +310,6 @@ async fn exercise(rpc: &Rpc<BifConfig>, agent: &Address) {
 	let code = timeout(STEP, sub.wait(id))
 		.await
 		.expect("in time")
-		.expect("linked")
 		.expect("waited");
 	assert_eq!(code, Some(7));
 }

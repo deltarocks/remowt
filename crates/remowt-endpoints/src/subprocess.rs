@@ -10,8 +10,12 @@ use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
 use remowt_link_shared::generated::remowt::subprocess::service;
 pub use remowt_link_shared::generated::remowt::subprocess::service::Client as SubprocessClient;
+pub use remowt_link_shared::generated::remowt::subprocess::service::Error;
+use remowt_link_shared::generated::remowt::subprocess::{
+	BadMerge, BadSignal, ConnectFailed, IoFailed, KillFailed, NoSuchProcess, SpawnFailed,
+};
 pub use remowt_link_shared::generated::remowt::subprocess::{
-	EnvVar, Error, ExitStatus, Lifetime, ProcId, SpawnSpec, StderrSpec, StdioSpec,
+	EnvVar, ExitStatus, Lifetime, ProcId, SpawnSpec, StderrSpec, StdioSpec,
 };
 use remowt_link_shared::pipe::PipeStream;
 use remowt_link_shared::{Address, BifConfig};
@@ -56,7 +60,7 @@ impl Subprocess {
 
 		if matches!(stderr, StderrSpec::MergeWithStdout) && !matches!(stdout, StdioSpec::Tunnel(_))
 		{
-			return Err(Error::BadMerge);
+			return Err(Error::BadMerge(BadMerge {}));
 		}
 
 		let mut cmd = Command::new(&program);
@@ -89,10 +93,16 @@ impl Subprocess {
 			die_with_agent(&mut cmd);
 		}
 
-		let mut child = cmd.spawn().map_err(|e| Error::Spawn(e.to_string()))?;
-		let pid = child
-			.id()
-			.ok_or_else(|| Error::Spawn("child exited before pid available".to_owned()))?;
+		let mut child = cmd.spawn().map_err(|e| {
+			Error::SpawnFailed(SpawnFailed {
+				message: e.to_string(),
+			})
+		})?;
+		let pid = child.id().ok_or_else(|| {
+			Error::SpawnFailed(SpawnFailed {
+				message: "child exited before pid available".to_owned(),
+			})
+		})?;
 		let id = self.next_id.fetch_add(1, Ordering::Relaxed);
 		if linked {
 			let adopted = self
@@ -102,15 +112,18 @@ impl Subprocess {
 				.adopt(id, pid, &child);
 			if let Err(e) = adopted {
 				let _ = child.start_kill();
-				return Err(Error::Spawn(format!("tying the child to the link: {e}")));
+				return Err(Error::SpawnFailed(SpawnFailed {
+					message: format!("tying the child to the link: {e}"),
+				}));
 			}
 		}
 
 		if let StdioSpec::Tunnel(pipe) = stdin {
-			let sock = pipe
-				.connect()
-				.await
-				.map_err(|e| Error::Connect(e.to_string()))?;
+			let sock = pipe.connect().await.map_err(|e| {
+				Error::ConnectFailed(ConnectFailed {
+					message: e.to_string(),
+				})
+			})?;
 			let mut stdin_w = child.stdin.take().expect("piped");
 			tokio::spawn(async move {
 				let (mut sr, _) = tokio::io::split(sock);
@@ -124,31 +137,35 @@ impl Subprocess {
 
 		match (stdout, stderr, stdout_handle, stderr_handle) {
 			(StdioSpec::Tunnel(out_pipe), StderrSpec::MergeWithStdout, Some(out), Some(err)) => {
-				let sock = out_pipe
-					.connect()
-					.await
-					.map_err(|e| Error::Connect(e.to_string()))?;
+				let sock = out_pipe.connect().await.map_err(|e| {
+					Error::ConnectFailed(ConnectFailed {
+						message: e.to_string(),
+					})
+				})?;
 				tokio::spawn(merge_to_sock(out, err, sock));
 			}
 			(StdioSpec::Tunnel(out_pipe), err_spec, Some(out), err_opt) => {
-				let sock = out_pipe
-					.connect()
-					.await
-					.map_err(|e| Error::Connect(e.to_string()))?;
+				let sock = out_pipe.connect().await.map_err(|e| {
+					Error::ConnectFailed(ConnectFailed {
+						message: e.to_string(),
+					})
+				})?;
 				tokio::spawn(pump_to_sock(out, sock));
 				if let (StderrSpec::Tunnel(err_pipe), Some(err)) = (err_spec, err_opt) {
-					let err_sock = err_pipe
-						.connect()
-						.await
-						.map_err(|e| Error::Connect(e.to_string()))?;
+					let err_sock = err_pipe.connect().await.map_err(|e| {
+						Error::ConnectFailed(ConnectFailed {
+							message: e.to_string(),
+						})
+					})?;
 					tokio::spawn(pump_to_sock(err, err_sock));
 				}
 			}
 			(StdioSpec::Null, StderrSpec::Tunnel(err_pipe), _, Some(err)) => {
-				let sock = err_pipe
-					.connect()
-					.await
-					.map_err(|e| Error::Connect(e.to_string()))?;
+				let sock = err_pipe.connect().await.map_err(|e| {
+					Error::ConnectFailed(ConnectFailed {
+						message: e.to_string(),
+					})
+				})?;
 				tokio::spawn(pump_to_sock(err, sock));
 			}
 			_ => {}
@@ -205,12 +222,14 @@ impl Subprocess {
 	async fn wait_status(&self, id: ProcId) -> Result<ExitStatus, Error> {
 		let mut rx = {
 			let map = self.children.lock().expect("not poisoned");
-			let entry = map.get(&id).ok_or(Error::NoSuchProcess)?;
+			let entry = map.get(&id).ok_or(Error::NoSuchProcess(NoSuchProcess {}))?;
 			entry.exit_rx.clone()
 		};
-		rx.wait_for(|v| v.is_some())
-			.await
-			.map_err(|_| Error::Io("exit channel closed".to_owned()))?;
+		rx.wait_for(|v| v.is_some()).await.map_err(|_| {
+			Error::IoFailed(IoFailed {
+				message: "exit channel closed".to_owned(),
+			})
+		})?;
 		let status = rx.borrow().clone().unwrap_or(ExitStatus::Unknown);
 		Ok(status)
 	}
@@ -218,7 +237,7 @@ impl Subprocess {
 	async fn kill(&self, id: ProcId, signal: i32) -> Result<(), Error> {
 		let (pid, terminate) = {
 			let map = self.children.lock().expect("not poisoned");
-			let entry = map.get(&id).ok_or(Error::NoSuchProcess)?;
+			let entry = map.get(&id).ok_or(Error::NoSuchProcess(NoSuchProcess {}))?;
 			if entry.exit_rx.borrow().is_some() {
 				return Ok(());
 			}
@@ -233,42 +252,25 @@ impl Subprocess {
 }
 
 impl service::Server<BifConfig> for Subprocess {
-	async fn spawn(
-		&self,
-		_from: Address,
-		spec: SpawnSpec,
-	) -> Result<Result<ProcId, Error>, remowt_link_shared::Error> {
-		Ok(Subprocess::spawn(self, spec, Lifetime::Detached).await)
+	async fn spawn(&self, _from: Address, spec: SpawnSpec) -> Result<ProcId, Error> {
+		Subprocess::spawn(self, spec, Lifetime::Detached).await
 	}
-	async fn wait(
-		&self,
-		_from: Address,
-		id: ProcId,
-	) -> Result<Result<Option<i32>, Error>, remowt_link_shared::Error> {
-		Ok(Subprocess::wait(self, id).await)
+	async fn wait(&self, _from: Address, id: ProcId) -> Result<Option<i32>, Error> {
+		Subprocess::wait(self, id).await
 	}
-	async fn kill(
-		&self,
-		_from: Address,
-		id: ProcId,
-		signal: i32,
-	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
-		Ok(Subprocess::kill(self, id, signal).await)
+	async fn kill(&self, _from: Address, id: ProcId, signal: i32) -> Result<(), Error> {
+		Subprocess::kill(self, id, signal).await
 	}
 	async fn spawn_with(
 		&self,
 		_from: Address,
 		spec: SpawnSpec,
 		lifetime: Lifetime,
-	) -> Result<Result<ProcId, Error>, remowt_link_shared::Error> {
-		Ok(Subprocess::spawn(self, spec, lifetime).await)
+	) -> Result<ProcId, Error> {
+		Subprocess::spawn(self, spec, lifetime).await
 	}
-	async fn wait_status(
-		&self,
-		_from: Address,
-		id: ProcId,
-	) -> Result<Result<ExitStatus, Error>, remowt_link_shared::Error> {
-		Ok(Subprocess::wait_status(self, id).await)
+	async fn wait_status(&self, _from: Address, id: ProcId) -> Result<ExitStatus, Error> {
+		Subprocess::wait_status(self, id).await
 	}
 }
 
@@ -326,21 +328,28 @@ async fn merge_to_sock(mut stdout: ChildStdout, mut stderr: ChildStderr, sock: P
 
 #[cfg(unix)]
 fn send_signal(pid: u32, _terminate: &mpsc::UnboundedSender<()>, signal: i32) -> Result<(), Error> {
-	let sig = Signal::try_from(signal).map_err(|_| Error::BadSignal(signal))?;
-	signal::kill(Pid::from_raw(pid as i32), sig).map_err(|e| Error::Kill(e.to_string()))
+	let sig =
+		Signal::try_from(signal).map_err(|_| Error::BadSignal(BadSignal { signal: signal }))?;
+	signal::kill(Pid::from_raw(pid as i32), sig).map_err(|e| {
+		Error::KillFailed(KillFailed {
+			message: e.to_string(),
+		})
+	})
 }
 
 #[cfg(not(unix))]
 fn send_signal(_pid: u32, terminate: &mpsc::UnboundedSender<()>, signal: i32) -> Result<(), Error> {
 	if signal < 0 {
-		return Err(Error::BadSignal(signal));
+		return Err(Error::BadSignal(BadSignal { signal: signal }));
 	}
 	if signal == 0 {
 		return Ok(());
 	}
-	terminate
-		.send(())
-		.map_err(|_| Error::Kill("the child is gone".to_owned()))
+	terminate.send(()).map_err(|_| {
+		Error::KillFailed(KillFailed {
+			message: "the child is gone".to_owned(),
+		})
+	})
 }
 
 #[derive(Default)]

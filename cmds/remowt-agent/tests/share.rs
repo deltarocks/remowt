@@ -5,8 +5,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use bifrostlink::{Rpc, Rtt};
-use remowt_link_shared::generated::remowt::guest::Error as GuestError;
 use remowt_link_shared::generated::remowt::guest::service::Client as GuestClient;
+use remowt_link_shared::generated::remowt::guest::service::Error as GuestError;
 use remowt_link_shared::port::child_port;
 use remowt_link_shared::{Address, BifConfig, ConnId};
 use tokio::process::{Child, Command};
@@ -43,9 +43,8 @@ async fn an_agent_without_a_share_answers_no_share() {
 	let (_agent, _rpc, client) = over_stdio(PathBuf::from(env!("CARGO_BIN_EXE_remowt-agent")));
 	let answer = timeout(STEP, client.map_share("hunter2".to_owned()))
 		.await
-		.expect("in time")
-		.expect("linked");
-	assert_eq!(answer, Err(GuestError::NoShare));
+		.expect("in time");
+	assert!(matches!(answer, Err(GuestError::NoShare(_))));
 }
 
 fn backing() -> remowt_link_shared::generated::remowt::guest::ShareBacking {
@@ -70,7 +69,6 @@ async fn an_agent_without_a_share_answers_configure_share_with_no_share() {
 		),
 	)
 	.await
-	.expect("in time")
-	.expect("linked");
-	assert_eq!(answer, Err(GuestError::NoShare));
+	.expect("in time");
+	assert!(matches!(answer, Err(GuestError::NoShare(_))));
 }

@@ -1100,10 +1100,11 @@ pub(crate) async fn keep_share(
 mod tests {
 	use bifrostlink::Rtt;
 	use clap::Parser;
-	use remowt_link_shared::generated::remowt::guest::Error as GuestError;
+	use remowt_link_shared::generated::remowt::guest::service::Error as GuestError;
 	use remowt_link_shared::generated::remowt::guest::service::{
 		Client as GuestClient, Server as _,
 	};
+	use remowt_link_shared::generated::remowt::guest::{InvalidLayout, MapFailed};
 	use remowt_link_shared::port::child_port;
 	use remowt_link_shared::{Address, BifConfig, ConnId};
 	use tokio::time::timeout;
@@ -1684,12 +1685,13 @@ mod tests {
 		)
 		.await
 		.expect("answered in time")
-		.expect("served")
 	}
 
 	fn failed_with(answer: Result<String, GuestError>, needle: &str) {
 		match answer {
-			Err(GuestError::Map(message)) => assert!(message.contains(needle), "{message}"),
+			Err(GuestError::MapFailed(MapFailed { message })) => {
+				assert!(message.contains(needle), "{message}")
+			}
 			other => panic!("{other:?}"),
 		}
 	}
@@ -1741,7 +1743,10 @@ mod tests {
 		}
 
 		async fn mapped(&self) -> u32 {
-			assert_eq!(send(&self.share, "right").await, Ok("Z:".to_owned()));
+			assert_eq!(
+				send(&self.share, "right").await.expect("answered"),
+				"Z:".to_owned()
+			);
 			until_runs(&self.log, 2).await;
 			self.fake.watch().await
 		}
@@ -1776,7 +1781,10 @@ mod tests {
 		assert_eq!(t.runs(), Vec::<String>::new(), "ran before the secret came");
 		t.mapped().await;
 		assert_eq!(t.runs(), [MAPPED, WATCHING]);
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		sleep(Duration::from_millis(200)).await;
 		assert_eq!(t.runs().len(), 2, "mapped again: {:?}", t.runs());
 		t.stop().await;
@@ -1792,7 +1800,7 @@ mod tests {
 		sleep(Duration::from_millis(400)).await;
 		assert!(!answer.is_finished(), "answered before the link was made");
 		std::fs::remove_file(t.path("hold")).expect("release");
-		assert_eq!(answer.await.expect("joined"), Ok("Z:".to_owned()));
+		assert_eq!(answer.await.expect("joined").expect("answered"), "Z:");
 		t.stop().await;
 	}
 
@@ -1846,7 +1854,10 @@ mod tests {
 		std::fs::remove_file(t.path("server")).expect("found");
 		until_runs(&t.log, 4).await;
 		assert_eq!(t.runs(), [MAPPED, WATCHING, UNMAP, MAPPED]);
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		assert!(t.fake.running(watch), "the watch was stopped");
 		t.stop().await;
 	}
@@ -1863,7 +1874,10 @@ mod tests {
 			asked.elapsed()
 		);
 		std::fs::remove_file(t.path("applyfail")).expect("found");
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		assert_eq!(t.runs(), [MAPPED, WATCHING]);
 		t.stop().await;
 	}
@@ -1901,7 +1915,10 @@ mod tests {
 			asked.elapsed()
 		);
 		std::fs::remove_file(t.path("hold")).expect("found");
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		assert_eq!(t.runs(), [MAPPED, WATCHING]);
 		t.stop().await;
 	}
@@ -1941,7 +1958,10 @@ mod tests {
 		sleep(Duration::from_millis(500)).await;
 		assert_eq!(t.fake.hanging(), 1, "{:?}", t.runs());
 		let started = std::time::Instant::now();
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		assert!(
 			started.elapsed() < Duration::from_secs(1),
 			"{:?}",
@@ -1962,13 +1982,16 @@ mod tests {
 		let hanging = tokio::spawn(async move { send(&share, "hang").await });
 		t.fake.until_hanging(1).await;
 		let replaced = std::time::Instant::now();
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		assert!(
 			replaced.elapsed() < Duration::from_secs(1),
 			"{:?}",
 			replaced.elapsed()
 		);
-		assert_eq!(hanging.await.expect("joined"), Ok("Z:".to_owned()));
+		assert_eq!(hanging.await.expect("joined").expect("answered"), "Z:");
 		assert_eq!(t.fake.hanging(), 1, "the replaced map was not left to end");
 		t.touch("release", "");
 		t.fake.until_hanging(0).await;
@@ -1976,7 +1999,10 @@ mod tests {
 			t.path("connection").exists(),
 			"the late answer of the replaced map undid the new one"
 		);
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		t.stop().await;
 	}
 
@@ -1990,7 +2016,10 @@ mod tests {
 		assert_eq!(t.runs(), [MAPPED, WATCHING, MAPPED]);
 		assert!(t.fake.running(watch), "the watch was stopped");
 		assert_eq!(t.fake.watch().await, watch);
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		t.touch("lost", "67");
 		until_runs(&t.log, 4).await;
 		sleep(Duration::from_millis(300)).await;
@@ -2027,7 +2056,10 @@ mod tests {
 		assert!(!t.path("connection").exists());
 		failed_with(send(&t.share, "right").await, "rejected");
 		assert_eq!(t.runs().len(), 3, "{:?}", t.runs());
-		assert_eq!(send(&t.share, "rotated").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "rotated").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		assert_eq!(t.runs(), [MAPPED, WATCHING, UNMAP, ROTATED]);
 		assert!(t.fake.running(watch), "the watch was stopped");
 		t.stop().await;
@@ -2042,7 +2074,10 @@ mod tests {
 		t.touch("failing", &format!("1326 {}", now_ms()));
 		until_runs(&t.log, 3).await;
 		assert!(t.path("backoff").exists());
-		assert_eq!(send(&t.share, "rotated").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "rotated").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		let mapped = std::time::Instant::now();
 		timeout(Duration::from_secs(2), async {
 			while t.path("backoff").exists() {
@@ -2137,9 +2172,15 @@ mod tests {
 		t.mapped().await;
 		assert_eq!(watches.counts(), (1, 0));
 		assert_eq!(watches.opened.lock().expect("opened")[0], t.path("backing"));
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		assert_eq!(watches.counts(), (1, 0), "watched again without a map");
-		assert_eq!(send(&t.share, "rotated").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "rotated").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		assert_eq!(t.runs(), [MAPPED, WATCHING, ROTATED, UNMAP, ROTATED]);
 		assert_eq!(
 			watches.counts(),
@@ -2163,8 +2204,14 @@ mod tests {
 			timing(10_000, 5000),
 			watcher,
 		));
-		assert_eq!(send(&share, "right").await, Ok("Z:".to_owned()));
-		assert_eq!(send(&share, "rotated").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
+		assert_eq!(
+			send(&share, "rotated").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		let all = runs(&log);
 		let at = |line: &str| all.iter().position(|run| run == line);
 		let closed = at(SHARE_WATCH_CLOSED).expect("the watch was closed");
@@ -2198,7 +2245,10 @@ mod tests {
 			timing(10_000, 5000),
 			watcher,
 		));
-		assert_eq!(send(&share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		std::fs::write(dir.path().join("server"), "rotated").expect("write");
 		std::fs::write(dir.path().join("lost"), "1326").expect("write");
 		until_runs(&log, 5).await;
@@ -2308,7 +2358,6 @@ mod tests {
 		)
 		.await
 		.expect("answered in time")
-		.expect("served")
 	}
 
 	struct Configured {
@@ -2370,21 +2419,31 @@ mod tests {
 	async fn a_service_without_a_layout_maps_and_keeps_the_one_the_host_configures() {
 		let t = Configured::start(timing(100, 5000), None);
 		sleep(Duration::from_millis(200)).await;
-		assert_eq!(send(&t.share, "right").await, Err(GuestError::NoShare));
+		assert!(matches!(
+			send(&t.share, "right").await,
+			Err(GuestError::NoShare(_))
+		));
 		assert_eq!(t.runs(), Vec::<String>::new(), "ran without a layout");
 		assert_eq!(
-			configure(&t.share, &first(), "right").await,
-			Ok("Z:".to_owned())
+			configure(&t.share, &first(), "right")
+				.await
+				.expect("answered"),
+			"Z:".to_owned()
 		);
 		assert_eq!(t.runs(), [map_of(&first(), "right"), watch_of(&first())]);
 		assert_eq!(t.kept(), Some(first()));
 		let kept = std::fs::read_to_string(&t.store).expect("kept");
 		assert!(!kept.contains("right"), "the secret was kept: {kept}");
 		assert_eq!(
-			configure(&t.share, &first(), "right").await,
-			Ok("Z:".to_owned())
+			configure(&t.share, &first(), "right")
+				.await
+				.expect("answered"),
+			"Z:".to_owned()
 		);
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		sleep(Duration::from_millis(200)).await;
 		assert_eq!(t.runs().len(), 2, "mapped again: {:?}", t.runs());
 		t.stop().await;
@@ -2395,14 +2454,18 @@ mod tests {
 		let t = Configured::start(timing(10_000, 5000), None);
 		let watch = {
 			assert_eq!(
-				configure(&t.share, &first(), "right").await,
-				Ok("Z:".to_owned())
+				configure(&t.share, &first(), "right")
+					.await
+					.expect("answered"),
+				"Z:".to_owned()
 			);
 			t.fake.watch().await
 		};
 		assert_eq!(
-			configure(&t.share, &first(), "rotated").await,
-			Ok("Z:".to_owned())
+			configure(&t.share, &first(), "rotated")
+				.await
+				.expect("answered"),
+			"Z:".to_owned()
 		);
 		assert_eq!(
 			t.runs(),
@@ -2422,13 +2485,17 @@ mod tests {
 	async fn a_changed_layout_removes_the_old_one_before_it_maps_and_links_the_new_one() {
 		let t = Configured::start(timing(10_000, 5000), None);
 		assert_eq!(
-			configure(&t.share, &first(), "right").await,
-			Ok("Z:".to_owned())
+			configure(&t.share, &first(), "right")
+				.await
+				.expect("answered"),
+			"Z:".to_owned()
 		);
 		let old_watch = t.fake.watch().await;
 		assert_eq!(
-			configure(&t.share, &second(), "right").await,
-			Ok("Z:".to_owned())
+			configure(&t.share, &second(), "right")
+				.await
+				.expect("answered"),
+			"Z:".to_owned()
 		);
 		assert_eq!(
 			t.runs(),
@@ -2448,7 +2515,10 @@ mod tests {
 		let new_watch = t.fake.newer(old_watch).await;
 		assert!(t.fake.running(new_watch));
 		assert_eq!(t.kept(), Some(second()));
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		t.stop().await;
 	}
 
@@ -2456,14 +2526,18 @@ mod tests {
 	async fn a_changed_layout_removes_the_old_links_only_once_the_old_watch_stopped() {
 		let t = Configured::start(timing(10_000, 5000), None);
 		assert_eq!(
-			configure(&t.share, &first(), "right").await,
-			Ok("Z:".to_owned())
+			configure(&t.share, &first(), "right")
+				.await
+				.expect("answered"),
+			"Z:".to_owned()
 		);
 		t.fake.watch().await;
 		std::fs::write(t.path("note-ends"), "").expect("note ends");
 		assert_eq!(
-			configure(&t.share, &second(), "right").await,
-			Ok("Z:".to_owned())
+			configure(&t.share, &second(), "right")
+				.await
+				.expect("answered"),
+			"Z:".to_owned()
 		);
 		assert_eq!(
 			t.runs(),
@@ -2484,8 +2558,10 @@ mod tests {
 	async fn a_layout_change_is_answered_only_once_the_new_link_is_made() {
 		let t = Configured::start(timing(10_000, 5000), None);
 		assert_eq!(
-			configure(&t.share, &first(), "right").await,
-			Ok("Z:".to_owned())
+			configure(&t.share, &first(), "right")
+				.await
+				.expect("answered"),
+			"Z:".to_owned()
 		);
 		t.touch_hold();
 		let share = t.share.clone();
@@ -2497,7 +2573,7 @@ mod tests {
 			"answered before the new link was made"
 		);
 		std::fs::remove_file(t.path("hold")).expect("release");
-		assert_eq!(answer.await.expect("joined"), Ok("Z:".to_owned()));
+		assert_eq!(answer.await.expect("joined").expect("answered"), "Z:");
 		t.stop().await;
 	}
 
@@ -2513,11 +2589,15 @@ mod tests {
 		let mut bad = first();
 		bad.root = r"C:\Windows\x".to_owned();
 		match configure(&t.share, &bad, "right").await {
-			Err(GuestError::Invalid(reason)) => assert!(reason.contains("system"), "{reason}"),
+			Err(GuestError::InvalidLayout(InvalidLayout { reason })) => {
+				assert!(reason.contains("system"), "{reason}")
+			}
 			other => panic!("{other:?}"),
 		}
 		match configure(&t.share, &first(), "").await {
-			Err(GuestError::Invalid(reason)) => assert!(reason.contains("secret"), "{reason}"),
+			Err(GuestError::InvalidLayout(InvalidLayout { reason })) => {
+				assert!(reason.contains("secret"), "{reason}")
+			}
 			other => panic!("{other:?}"),
 		}
 		sleep(Duration::from_millis(300)).await;
@@ -2537,12 +2617,17 @@ mod tests {
 			[watch_of(&first())],
 			"mapped before the host's secret"
 		);
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		assert_eq!(t.runs(), [watch_of(&first()), map_of(&first(), "right")]);
 		assert!(t.fake.running(watch), "the early watch was stopped");
 		assert_eq!(
-			configure(&t.share, &first(), "right").await,
-			Ok("Z:".to_owned())
+			configure(&t.share, &first(), "right")
+				.await
+				.expect("answered"),
+			"Z:".to_owned()
 		);
 		assert_eq!(t.runs().len(), 2, "{:?}", t.runs());
 		t.stop().await;
@@ -2565,7 +2650,7 @@ mod tests {
 			"an apply-failed from before the map answered"
 		);
 		std::fs::remove_file(t.path("applyfail")).expect("found");
-		assert_eq!(answer.await.expect("joined"), Ok("Z:".to_owned()));
+		assert_eq!(answer.await.expect("joined").expect("answered"), "Z:");
 		t.stop().await;
 	}
 
@@ -2581,14 +2666,16 @@ mod tests {
 			timing(100, 5000),
 		));
 		match configure(&share, &second(), "right").await {
-			Err(GuestError::Invalid(reason)) => {
+			Err(GuestError::InvalidLayout(InvalidLayout { reason })) => {
 				assert!(reason.contains("install flags"), "{reason}")
 			}
 			other => panic!("{other:?}"),
 		}
 		assert_eq!(
-			configure(&share, &first(), "right").await,
-			Ok("Z:".to_owned())
+			configure(&share, &first(), "right")
+				.await
+				.expect("answered"),
+			"Z:".to_owned()
 		);
 		assert_eq!(runs(&log), [map_of(&first(), "right"), watch_of(&first())]);
 		task.abort();
@@ -2604,7 +2691,7 @@ mod tests {
 		let answer = tokio::spawn(async move { send(&share, "rotated").await });
 		sleep(Duration::from_millis(200)).await;
 		t.touch("lost", "1326");
-		assert_eq!(answer.await.expect("joined"), Ok("Z:".to_owned()));
+		assert_eq!(answer.await.expect("joined").expect("answered"), "Z:");
 		sleep(Duration::from_millis(600)).await;
 		assert_eq!(t.runs(), [MAPPED, WATCHING, ROTATED, UNMAP, ROTATED]);
 		assert_eq!(
@@ -2613,7 +2700,10 @@ mod tests {
 				.trim(),
 			"rotated"
 		);
-		assert_eq!(send(&t.share, "rotated").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "rotated").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		t.stop().await;
 	}
 
@@ -2626,11 +2716,17 @@ mod tests {
 		t.mapped().await;
 		sleep(Duration::from_millis(2100)).await;
 		let checked = now_ms();
-		assert_eq!(send(&t.share, "rotated").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "rotated").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		t.touch("lost", &format!("1326 {checked}"));
 		sleep(Duration::from_millis(500)).await;
 		assert_eq!(t.runs(), [MAPPED, WATCHING, ROTATED, UNMAP, ROTATED]);
-		assert_eq!(send(&t.share, "rotated").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "rotated").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		t.stop().await;
 	}
 
@@ -2655,7 +2751,10 @@ mod tests {
 		);
 		assert_eq!(t.runs(), [MAPPED, WATCHING, UNMAP, MAPPED]);
 		assert!(t.fake.running(watch), "the watch was stopped");
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		t.stop().await;
 	}
 
@@ -2686,7 +2785,10 @@ mod tests {
 			"{:?}",
 			again.elapsed()
 		);
-		assert_eq!(send(&t.share, "rotated").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "rotated").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		assert_eq!(t.runs(), [MAPPED, ROTATED, ROTATED, WATCHING]);
 		t.stop().await;
 	}
@@ -2696,11 +2798,17 @@ mod tests {
 		let t = Running::start(timing(10_000, 5000));
 		let watch = t.mapped().await;
 		let replaced = std::time::Instant::now();
-		assert_eq!(send(&t.share, "rotated").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "rotated").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		assert!(replaced.elapsed() < Duration::from_secs(1));
 		assert_eq!(t.runs(), [MAPPED, WATCHING, ROTATED, UNMAP, ROTATED]);
 		assert!(t.fake.running(watch), "the watch was stopped");
-		assert_eq!(send(&t.share, "rotated").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "rotated").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		sleep(Duration::from_millis(200)).await;
 		assert_eq!(t.runs().len(), 5, "mapped again: {:?}", t.runs());
 		t.stop().await;
@@ -2711,7 +2819,10 @@ mod tests {
 		let t = Running::start(timing(10_000, 5000));
 		t.mapped().await;
 		let t = t.restarted(timing(10_000, 5000)).await;
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		until_runs(&t.log, 4).await;
 		sleep(Duration::from_millis(200)).await;
 		assert_eq!(t.runs(), [MAPPED, WATCHING, MAPPED, WATCHING]);
@@ -2737,7 +2848,10 @@ mod tests {
 		t.touch("quit", "");
 		until_runs(&t.log, 3).await;
 		assert!(t.fake.gone(first).await);
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		sleep(Duration::from_millis(300)).await;
 		assert_eq!(t.runs(), [MAPPED, WATCHING, WATCHING]);
 		let again = t.fake.newer(first).await;
@@ -2757,7 +2871,10 @@ mod tests {
 		again.sort();
 		assert_eq!(again, [MAPPED, WATCHING], "{all:?}");
 		std::fs::remove_file(t.path("noapply")).expect("found");
-		assert_eq!(send(&t.share, "right").await, Ok("Z:".to_owned()));
+		assert_eq!(
+			send(&t.share, "right").await.expect("answered"),
+			"Z:".to_owned()
+		);
 		assert!(!t.runs().iter().any(|run| run == UNMAP), "{:?}", t.runs());
 		t.stop().await;
 	}
@@ -2790,7 +2907,7 @@ mod tests {
 		let watch = tokio::select! {
 			() = &mut layout => panic!("the layout ended"),
 			watch = async {
-				assert_eq!(send(&share, "right").await, Ok("Z:".to_owned()));
+				assert_eq!(send(&share, "right").await.expect("answered"), "Z:".to_owned());
 				fake.watch().await
 			} => watch,
 		};
@@ -2865,12 +2982,12 @@ mod tests {
 			}
 		};
 		linked(&agent, &host);
-		assert_eq!(ask(&host).await, Ok("Z:".to_owned()));
+		assert_eq!(ask(&host).await, "Z:");
 		until_runs(&t.log, 2).await;
 		agent.remove_direct(Address::User);
 		host.remove_direct(Address::Agent(id));
 		linked(&agent, &host);
-		assert_eq!(ask(&host).await, Ok("Z:".to_owned()));
+		assert_eq!(ask(&host).await, "Z:");
 		sleep(Duration::from_millis(200)).await;
 		assert_eq!(runs(&t.log), [MAPPED, WATCHING]);
 		t.stop().await;

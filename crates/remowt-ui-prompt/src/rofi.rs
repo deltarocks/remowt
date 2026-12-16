@@ -1,3 +1,4 @@
+use remowt_link_shared::generated::remowt::prompt::{Cancelled, InputFailed};
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -62,36 +63,44 @@ impl Prompter for RofiPrompter {
 		cmd.stdin(Stdio::piped());
 		cmd.stdout(Stdio::piped());
 		cmd.kill_on_drop(true);
-		let mut child = cmd
-			.spawn()
-			.map_err(|e| Error::InputError(format!("failed to spawn rofi: {e}")))?;
+		let mut child = cmd.spawn().map_err(|e| {
+			Error::InputFailed(InputFailed {
+				message: format!("failed to spawn rofi: {e}"),
+			})
+		})?;
 
 		let mut stdin = child.stdin.take().expect("stdin is piped");
 		for var in variants {
 			stdin
 				.write_all(var.replace('\n', " ").as_bytes())
 				.await
-				.map_err(|e| Error::InputError(format!("failed to write rofi variants: {e}")))?;
-			stdin
-				.write_all(b"\n")
-				.await
-				.map_err(|e| Error::InputError(format!("failed to write rofi variants: {e}")))?;
+				.map_err(|e| {
+					Error::InputFailed(InputFailed {
+						message: format!("failed to write rofi variants: {e}"),
+					})
+				})?;
+			stdin.write_all(b"\n").await.map_err(|e| {
+				Error::InputFailed(InputFailed {
+					message: format!("failed to write rofi variants: {e}"),
+				})
+			})?;
 		}
 		// write_all already flushes, just to be sure.
 		let _ = stdin.flush().await;
 		drop(stdin);
 
-		let out = child
-			.wait_with_output()
-			.await
-			.map_err(|e| Error::InputError(format!("failed to wait for rofi: {e}")))?;
+		let out = child.wait_with_output().await.map_err(|e| {
+			Error::InputFailed(InputFailed {
+				message: format!("failed to wait for rofi: {e}"),
+			})
+		})?;
 		match out.status.code() {
 			Some(0) => {}
-			Some(1) => return Err(Error::Cancel),
+			Some(1) => return Err(Error::Cancelled(Cancelled {})),
 			other => {
-				return Err(Error::InputError(format!(
-					"rofi exited with status {other:?}"
-				)));
+				return Err(Error::InputFailed(InputFailed {
+					message: format!("rofi exited with status {other:?}"),
+				}));
 			}
 		}
 		let stdout = out
@@ -101,11 +110,21 @@ impl Prompter for RofiPrompter {
 			.to_owned();
 
 		let id: u32 = String::from_utf8(stdout)
-			.map_err(|e| Error::InputError(format!("rofi produced invalid output: {e}")))?
+			.map_err(|e| {
+				Error::InputFailed(InputFailed {
+					message: format!("rofi produced invalid output: {e}"),
+				})
+			})?
 			.parse()
-			.map_err(|e| Error::InputError(format!("rofi produced invalid output: {e}")))?;
+			.map_err(|e| {
+				Error::InputFailed(InputFailed {
+					message: format!("rofi produced invalid output: {e}"),
+				})
+			})?;
 		if id as usize >= variants.len() {
-			return Err(Error::InputError("invalid rofi response".to_owned()));
+			return Err(Error::InputFailed(InputFailed {
+				message: "invalid rofi response".to_owned(),
+			}));
 		}
 
 		Ok(id)
@@ -141,21 +160,24 @@ impl Prompter for RofiPrompter {
 		cmd.stdin(Stdio::null());
 		cmd.stdout(Stdio::piped());
 		cmd.kill_on_drop(true);
-		let child = cmd
-			.spawn()
-			.map_err(|e| Error::InputError(format!("failed to spawn rofi: {e}")))?;
+		let child = cmd.spawn().map_err(|e| {
+			Error::InputFailed(InputFailed {
+				message: format!("failed to spawn rofi: {e}"),
+			})
+		})?;
 
-		let out = child
-			.wait_with_output()
-			.await
-			.map_err(|e| Error::InputError(format!("failed to wait for rofi: {e}")))?;
+		let out = child.wait_with_output().await.map_err(|e| {
+			Error::InputFailed(InputFailed {
+				message: format!("failed to wait for rofi: {e}"),
+			})
+		})?;
 		match out.status.code() {
 			Some(0) => {}
-			Some(1) => return Err(Error::Cancel),
+			Some(1) => return Err(Error::Cancelled(Cancelled {})),
 			other => {
-				return Err(Error::InputError(format!(
-					"rofi exited with status {other:?}"
-				)));
+				return Err(Error::InputFailed(InputFailed {
+					message: format!("rofi exited with status {other:?}"),
+				}));
 			}
 		}
 		let stdout = out
@@ -189,14 +211,17 @@ impl Prompter for RofiPrompter {
 		cmd.stdin(Stdio::null());
 		cmd.stdout(Stdio::null());
 		cmd.kill_on_drop(true);
-		let mut child = cmd
-			.spawn()
-			.map_err(|e| Error::InputError(format!("failed to spawn rofi: {e}")))?;
+		let mut child = cmd.spawn().map_err(|e| {
+			Error::InputFailed(InputFailed {
+				message: format!("failed to spawn rofi: {e}"),
+			})
+		})?;
 
-		child
-			.wait()
-			.await
-			.map_err(|e| Error::InputError(format!("failed to wait for rofi: {e}")))?;
+		child.wait().await.map_err(|e| {
+			Error::InputFailed(InputFailed {
+				message: format!("failed to wait for rofi: {e}"),
+			})
+		})?;
 
 		Ok(())
 	}

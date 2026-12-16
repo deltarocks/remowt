@@ -1,5 +1,6 @@
 pub use remowt_link_shared::generated::remowt::pty::service::Client as PtyClient;
-pub use remowt_link_shared::generated::remowt::pty::{Error, ShellId, ShellSpec};
+pub use remowt_link_shared::generated::remowt::pty::service::Error;
+pub use remowt_link_shared::generated::remowt::pty::{ShellId, ShellSpec};
 
 #[cfg(any(windows, test))]
 mod command_line;

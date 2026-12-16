@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use remowt_link_shared::generated::remowt::forward::service;
 pub use remowt_link_shared::generated::remowt::forward::service::Client as ForwardClient;
-pub use remowt_link_shared::generated::remowt::forward::{ConnectFailure, Error};
+pub use remowt_link_shared::generated::remowt::forward::service::Error;
+use remowt_link_shared::generated::remowt::forward::{BadAddr, ConnectFailed, TunnelFailed};
 use remowt_link_shared::iroh_tunnel::DatagramRouter;
 use remowt_link_shared::pipe::Pipe;
 use remowt_link_shared::{Address, BifConfig};
@@ -16,7 +17,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tracing::warn;
 
 fn connect_failed(addr: String, error: std::io::Error) -> Error {
-	Error::Connect(ConnectFailure {
+	Error::ConnectFailed(ConnectFailed {
 		addr,
 		error: error.to_string(),
 	})
@@ -39,10 +40,11 @@ impl Forward {
 
 impl Forward {
 	async fn connect_tcp(&self, tunnel: Pipe, addr: String) -> Result<(), Error> {
-		let stream = tunnel
-			.connect()
-			.await
-			.map_err(|e| Error::Tunnel(e.to_string()))?;
+		let stream = tunnel.connect().await.map_err(|e| {
+			Error::TunnelFailed(TunnelFailed {
+				message: e.to_string(),
+			})
+		})?;
 		let tcp = TcpStream::connect(&addr)
 			.await
 			.map_err(|e| connect_failed(addr, e))?;
@@ -55,7 +57,9 @@ impl Forward {
 	}
 
 	async fn open_udp(&self, addr: String) -> Result<u64, Error> {
-		let target: SocketAddr = addr.parse().map_err(|_| Error::BadAddr(addr.clone()))?;
+		let target: SocketAddr = addr
+			.parse()
+			.map_err(|_| Error::BadAddr(BadAddr { addr: addr.clone() }))?;
 		let router = self.router.clone();
 		let session = self.next_session.fetch_add(1, Ordering::Relaxed);
 		let mut rx = router.register(session);
@@ -105,10 +109,11 @@ impl Forward {
 
 	#[cfg(unix)]
 	async fn connect_unix(&self, tunnel: Pipe, path: String) -> Result<(), Error> {
-		let stream = tunnel
-			.connect()
-			.await
-			.map_err(|e| Error::Tunnel(e.to_string()))?;
+		let stream = tunnel.connect().await.map_err(|e| {
+			Error::TunnelFailed(TunnelFailed {
+				message: e.to_string(),
+			})
+		})?;
 		let unix = UnixStream::connect(&path)
 			.await
 			.map_err(|e| connect_failed(path, e))?;
@@ -133,28 +138,14 @@ impl Forward {
 }
 
 impl service::Server<BifConfig> for Forward {
-	async fn connect_tcp(
-		&self,
-		_from: Address,
-		tunnel: Pipe,
-		addr: String,
-	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
-		Ok(Forward::connect_tcp(self, tunnel, addr).await)
+	async fn connect_tcp(&self, _from: Address, tunnel: Pipe, addr: String) -> Result<(), Error> {
+		Forward::connect_tcp(self, tunnel, addr).await
 	}
-	async fn open_udp(
-		&self,
-		_from: Address,
-		addr: String,
-	) -> Result<Result<u64, Error>, remowt_link_shared::Error> {
-		Ok(Forward::open_udp(self, addr).await)
+	async fn open_udp(&self, _from: Address, addr: String) -> Result<u64, Error> {
+		Forward::open_udp(self, addr).await
 	}
-	async fn connect_unix(
-		&self,
-		_from: Address,
-		tunnel: Pipe,
-		path: String,
-	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
-		Ok(Forward::connect_unix(self, tunnel, path).await)
+	async fn connect_unix(&self, _from: Address, tunnel: Pipe, path: String) -> Result<(), Error> {
+		Forward::connect_unix(self, tunnel, path).await
 	}
 }
 

@@ -758,7 +758,7 @@ impl Remowt {
 		let client: PluginEndpointsClient<BifConfig> = self.endpoints();
 		client
 			.load_plugin(id, name.to_owned())
-			.await?
+			.await
 			.map_err(|e| anyhow!("agent failed to load plugin: {e}"))
 	}
 	pub async fn run0_load_plugin_path(&self, id: u16, path: &str) -> Result<()> {
@@ -767,7 +767,7 @@ impl Remowt {
 			PluginEndpointsClient::new(self.0.rpc.remote(self.privileged_agent()));
 		client
 			.load_plugin_path(id, path.to_owned())
-			.await?
+			.await
 			.map_err(|e| anyhow!("privileged agent failed to load plugin: {e}"))
 	}
 	pub fn plugin_endpoints<R: From<Remote<BifConfig>>>(&self, id: u16) -> R {
@@ -995,7 +995,7 @@ impl Remowt {
 			IrohTunnelClient::new(self.0.rpc.remote(self.agent()));
 		let agent = client
 			.setup(client_id)
-			.await?
+			.await
 			.map_err(|e| anyhow!("agent iroh setup failed: {e}"))?;
 		let agent_id = agent.id;
 		debug!(id = %ep.id(), %agent_id, "iroh endpoint bound, connecting to agent");
@@ -1053,15 +1053,15 @@ impl Remowt {
 		let acceptor: IrohTunnelClient<BifConfig> = accepting.endpoints();
 		let dialer: IrohTunnelClient<BifConfig> = dialing.endpoints();
 		let failed = |e| anyhow!("agent iroh peering failed: {e}");
-		let accept_addr = acceptor.peer_addr().await?.map_err(failed)?;
-		let dial_addr = dialer.peer_addr().await?.map_err(failed)?;
+		let accept_addr = acceptor.peer_addr().await.map_err(failed)?;
+		let dial_addr = dialer.peer_addr().await.map_err(failed)?;
 		acceptor
 			.peer_allow(dialing.agent(), dial_addr.id)
-			.await?
+			.await
 			.map_err(failed)?;
 		dialer
 			.peer_dial(accepting.agent(), accept_addr)
-			.await?
+			.await
 			.map_err(failed)?;
 		*peering = Some(epochs);
 		Ok(())
@@ -1074,7 +1074,7 @@ impl Remowt {
 		let client: IrohTunnelClient<BifConfig> = self.endpoints();
 		client
 			.peer_report(other.agent())
-			.await?
+			.await
 			.map_err(|e| anyhow!("{e}"))
 	}
 

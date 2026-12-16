@@ -1,8 +1,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use remowt_link_shared::generated::remowt::guest::service::Error;
 use remowt_link_shared::generated::remowt::guest::service::Server;
-use remowt_link_shared::generated::remowt::guest::{Error, ShareBacking};
+use remowt_link_shared::generated::remowt::guest::{
+	InvalidLayout, MapFailed, NoShare, NotHost, ShareBacking,
+};
 use remowt_link_shared::{Address, BifConfig};
 use tokio::sync::watch;
 
@@ -123,21 +126,17 @@ impl ShareState {
 pub(crate) struct Guest(pub Option<Arc<ShareState>>);
 
 impl Server<BifConfig> for Guest {
-	async fn map_share(
-		&self,
-		from: Address,
-		secret: String,
-	) -> Result<Result<String, Error>, remowt_link_shared::Error> {
+	async fn map_share(&self, from: Address, secret: String) -> Result<String, Error> {
 		if from != Address::User {
-			return Ok(Err(Error::NotHost));
+			return Err(NotHost {}.into());
 		}
 		let Some(share) = &self.0 else {
-			return Ok(Err(Error::NoShare));
+			return Err(NoShare {}.into());
 		};
 		if !share.has_layout() {
-			return Ok(Err(Error::NoShare));
+			return Err(NoShare {}.into());
 		}
-		Ok(share.map(secret, None).await.map_err(Error::Map))
+		share.map(secret, None).await.map_err(map_failed)
 	}
 
 	async fn configure_share(
@@ -147,12 +146,12 @@ impl Server<BifConfig> for Guest {
 		backing: ShareBacking,
 		owned: Vec<String>,
 		secret: String,
-	) -> Result<Result<String, Error>, remowt_link_shared::Error> {
+	) -> Result<String, Error> {
 		if from != Address::User {
-			return Ok(Err(Error::NotHost));
+			return Err(NotHost {}.into());
 		}
 		let Some(share) = &self.0 else {
-			return Ok(Err(Error::NoShare));
+			return Err(NoShare {}.into());
 		};
 		let backing = Backing {
 			server: backing.server,
@@ -160,24 +159,25 @@ impl Server<BifConfig> for Guest {
 			share: backing.share,
 			user: backing.user,
 		};
-		let layout = match ShareLayout::checked(&root, backing, owned) {
-			Ok(layout) => layout,
-			Err(reason) => return Ok(Err(Error::Invalid(reason))),
-		};
-		if let Err(reason) = checked_secret(&secret) {
-			return Ok(Err(Error::Invalid(reason)));
-		}
+		let layout = ShareLayout::checked(&root, backing, owned)
+			.map_err(|reason| InvalidLayout { reason })?;
+		checked_secret(&secret).map_err(|reason| InvalidLayout { reason })?;
 		let layout = match &share.mode {
 			Mode::Fixed(Some(fixed)) if *fixed == layout => None,
 			Mode::Fixed(_) => {
-				return Ok(Err(Error::Invalid(
-					"the service's layout is set by its install flags (--layout-*); install it without --layout-* to set the layout from the host".to_owned(),
-				)));
+				return Err(InvalidLayout {
+					reason: "the service's layout is set by its install flags (--layout-*); install it without --layout-* to set the layout from the host".to_owned(),
+				}
+				.into());
 			}
 			Mode::Configurable => Some(Arc::new(layout)),
 		};
-		Ok(share.map(secret, layout).await.map_err(Error::Map))
+		share.map(secret, layout).await.map_err(map_failed)
 	}
+}
+
+fn map_failed(message: String) -> Error {
+	MapFailed { message }.into()
 }
 
 #[cfg(test)]
@@ -200,13 +200,10 @@ mod tests {
 			Address::Plugin(conn, 1),
 			Address::Ephemeral(Some(conn), conn.0),
 		] {
-			assert_eq!(
-				guest
-					.map_share(from, "hunter2".to_owned())
-					.await
-					.expect("answered"),
-				Err(Error::NotHost)
-			);
+			assert!(matches!(
+				guest.map_share(from, "hunter2".to_owned()).await,
+				Err(Error::NotHost(_))
+			));
 		}
 		assert!(share.secrets().borrow().is_none());
 	}
@@ -226,7 +223,7 @@ mod tests {
 		let guest = Guest(Some(share.clone()));
 		let conn = ConnId::generate();
 		for from in [Address::Agent(conn), Address::Plugin(conn, 1)] {
-			assert_eq!(
+			assert!(matches!(
 				guest
 					.configure_share(
 						from,
@@ -235,17 +232,16 @@ mod tests {
 						vec![],
 						"hunter2".to_owned()
 					)
-					.await
-					.expect("answered"),
-				Err(Error::NotHost)
-			);
+					.await,
+				Err(Error::NotHost(_))
+			));
 		}
 		assert!(share.secrets().borrow().is_none());
 	}
 
 	#[tokio::test]
 	async fn an_agent_that_is_not_the_service_cannot_be_configured() {
-		assert_eq!(
+		assert!(matches!(
 			Guest(None)
 				.configure_share(
 					Address::User,
@@ -254,32 +250,29 @@ mod tests {
 					vec![],
 					"hunter2".to_owned()
 				)
-				.await
-				.expect("answered"),
-			Err(Error::NoShare)
-		);
+				.await,
+			Err(Error::NoShare(_))
+		));
 	}
 
 	#[tokio::test]
 	async fn map_share_without_a_layout_yet_says_there_is_no_share() {
-		assert_eq!(
+		assert!(matches!(
 			Guest(Some(ShareState::configurable()))
 				.map_share(Address::User, "hunter2".to_owned())
-				.await
-				.expect("answered"),
-			Err(Error::NoShare)
-		);
+				.await,
+			Err(Error::NoShare(_))
+		));
 	}
 
 	#[tokio::test]
 	async fn an_agent_without_a_share_says_so() {
-		assert_eq!(
+		assert!(matches!(
 			Guest(None)
 				.map_share(Address::User, "hunter2".to_owned())
-				.await
-				.expect("answered"),
-			Err(Error::NoShare)
-		);
+				.await,
+			Err(Error::NoShare(_))
+		));
 	}
 
 	#[tokio::test]
@@ -303,9 +296,8 @@ mod tests {
 			client.map_share("hunter2".to_owned()),
 		)
 		.await
-		.expect("in time")
-		.expect("linked");
-		assert_eq!(answer, Err(Error::NotHost));
+		.expect("in time");
+		assert!(matches!(answer, Err(Error::NotHost(_))));
 		assert!(share.secrets().borrow().is_none());
 	}
 }

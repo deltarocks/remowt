@@ -17,7 +17,6 @@ pub async fn forward(udp: bool, addr: String) -> anyhow::Result<()> {
 	} else {
 		editor.expose_tcp(addr).await
 	}
-	.map_err(|e| anyhow!("requesting forward on the User: {e}"))?
 	.map_err(|e| anyhow!("forward failed: {e}"))?;
 	println!("{local}");
 	Ok(())
@@ -65,8 +64,7 @@ pub async fn edit(path: String) -> anyhow::Result<()> {
 	let result = editor
 		.open_editor(sock_str)
 		.await
-		.map_err(|e| anyhow!("requesting editor on the User: {e}"))
-		.and_then(|r| r.map_err(|e| anyhow!("editor failed: {e}")));
+		.map_err(|e| anyhow!("editor failed: {e}"));
 
 	if tokio::time::timeout(Duration::from_secs(2), child.wait())
 		.await

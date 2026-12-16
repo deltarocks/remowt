@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow, bail};
 use camino::Utf8PathBuf;
 use futures::StreamExt as _;
 use remowt_endpoints::subprocess::{
-	EnvVar, ProcId, SpawnSpec, StderrSpec, StdioSpec, SubprocessClient,
+	EnvVar, Error, ProcId, SpawnSpec, StderrSpec, StdioSpec, SubprocessClient,
 };
 use remowt_link_shared::BifConfig;
 use remowt_link_shared::pipe::{PipeAccept, PipeStream};
@@ -77,14 +77,14 @@ impl RemowtChild {
 		let wait = async move {
 			loop {
 				match client.wait(id).await {
-					Err(remowt_link_shared::Error::Rpc(bifrostlink::RpcError::Disconnected)) => {
+					Err(Error::Rpc(bifrostlink::RpcError::Disconnected)) => {
 						warn!(
 							id,
 							"lost the agent link while waiting for a process, asking again"
 						);
 					}
-					Err(e) => return Err(e.into()),
-					Ok(result) => return result.map_err(|e| anyhow!("agent wait failed: {e}")),
+					Err(e) => return Err(anyhow!("agent wait failed: {e}")),
+					Ok(code) => return Ok(code),
 				}
 			}
 		};
@@ -95,7 +95,7 @@ impl RemowtChild {
 	pub async fn kill(&self, signal: i32) -> Result<()> {
 		self.client
 			.kill(self.id, signal)
-			.await?
+			.await
 			.map_err(|e| anyhow!("agent kill failed: {e}"))
 	}
 }
@@ -181,7 +181,7 @@ impl Remowt {
 		};
 		let id = client
 			.spawn(spec)
-			.await?
+			.await
 			.map_err(|e| anyhow!("agent spawn failed: {e}"))?;
 
 		let (stdin_res, stdout_res, stderr_res) = tokio::join!(

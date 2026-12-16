@@ -10,7 +10,7 @@ use crate::{Error, Prompter, Source};
 
 pub struct PromptEndpoints<P>(pub P);
 
-type Answer<T> = Result<Result<T, Error>, remowt_link_shared::Error>;
+type Answer<T> = Result<T, Error>;
 
 impl<P> service::Server<BifConfig> for PromptEndpoints<P>
 where
@@ -25,10 +25,9 @@ where
 		source: Vec<Source>,
 	) -> Answer<u32> {
 		let variants: Vec<&str> = variants.iter().map(|v| v.as_str()).collect();
-		Ok(self
-			.0
+		self.0
 			.prompt_enum(&prompt, &description, &variants, &source)
-			.await)
+			.await
 	}
 
 	async fn prompt_text(
@@ -39,10 +38,9 @@ where
 		description: String,
 		source: Vec<Source>,
 	) -> Answer<String> {
-		Ok(self
-			.0
+		self.0
 			.prompt_text(echo, &prompt, &description, &source)
-			.await)
+			.await
 	}
 
 	async fn display_text(
@@ -52,14 +50,11 @@ where
 		description: String,
 		source: Vec<Source>,
 	) -> Answer<()> {
-		Ok(self.0.display_text(error, &description, &source).await)
+		self.0.display_text(error, &description, &source).await
 	}
 }
 
-impl<C: Config> Prompter for PromptEndpointsClient<C>
-where
-	Error: ToString,
-{
+impl<C: Config> Prompter for PromptEndpointsClient<C> {
 	async fn prompt_enum(
 		&self,
 		prompt: &str,
@@ -74,7 +69,6 @@ where
 			source.to_vec(),
 		)
 		.await
-		.map_err(|e| Error::Remote(e.to_string()))?
 	}
 
 	async fn prompt_text(
@@ -91,7 +85,6 @@ where
 			source.to_vec(),
 		)
 		.await
-		.map_err(|e| Error::Remote(e.to_string()))?
 	}
 
 	async fn display_text(
@@ -102,7 +95,6 @@ where
 	) -> crate::Result<()> {
 		self.display_text(error, description.to_owned(), source.to_vec())
 			.await
-			.map_err(|e| Error::Remote(e.to_string()))?
 	}
 }
 
@@ -150,10 +142,9 @@ where
 	) -> Answer<u32> {
 		let variants: Vec<&str> = variants.iter().map(|v| v.as_str()).collect();
 		let source = self.sources.of(&from, source);
-		Ok(self
-			.prompter
+		self.prompter
 			.prompt_enum(&prompt, &description, &variants, &source)
-			.await)
+			.await
 	}
 
 	async fn prompt_text(
@@ -165,10 +156,9 @@ where
 		source: Vec<Source>,
 	) -> Answer<String> {
 		let source = self.sources.of(&from, source);
-		Ok(self
-			.prompter
+		self.prompter
 			.prompt_text(echo, &prompt, &description, &source)
-			.await)
+			.await
 	}
 
 	async fn display_text(
@@ -179,10 +169,9 @@ where
 		source: Vec<Source>,
 	) -> Answer<()> {
 		let source = self.sources.of(&from, source);
-		Ok(self
-			.prompter
+		self.prompter
 			.display_text(error, &description, &source)
-			.await)
+			.await
 	}
 }
 

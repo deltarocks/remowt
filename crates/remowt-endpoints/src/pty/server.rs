@@ -13,6 +13,8 @@ use tracing::{debug, info, warn};
 use super::linux as sys;
 #[cfg(windows)]
 use super::windows as sys;
+use remowt_link_shared::generated::remowt::pty::{ConnectFailed, IoFailed, NoSuchShell};
+
 use super::{Error, ShellId, ShellSpec};
 use crate::subprocess::{EXITED_RETENTION, ExitStatus};
 
@@ -73,7 +75,9 @@ impl Pty {
 			Err(e) => {
 				self.shells.lock().expect("not poisoned").remove(&id);
 				process.end().await;
-				return Err(Error::Connect(e.to_string()));
+				return Err(Error::ConnectFailed(ConnectFailed {
+					message: e.to_string(),
+				}));
 			}
 		};
 		debug!(id, program, "shell opened");
@@ -99,7 +103,7 @@ impl Pty {
 			.expect("not poisoned")
 			.get(&id)
 			.and_then(|entry| entry.resizer.clone())
-			.ok_or(Error::NoSuchShell)?;
+			.ok_or(Error::NoSuchShell(NoSuchShell {}))?;
 		resizer.resize(cols, rows)
 	}
 
@@ -109,13 +113,17 @@ impl Pty {
 			.lock()
 			.expect("not poisoned")
 			.get(&id)
-			.ok_or(Error::NoSuchShell)?
+			.ok_or(Error::NoSuchShell(NoSuchShell {}))?
 			.exit
 			.clone();
 		let status = exit
 			.wait_for(Option::is_some)
 			.await
-			.map_err(|_| Error::Io("the shell ended without a status".to_owned()))?
+			.map_err(|_| {
+				Error::IoFailed(IoFailed {
+					message: "the shell ended without a status".to_owned(),
+				})
+			})?
 			.clone();
 		Ok(status.unwrap_or(ExitStatus::Unknown))
 	}
@@ -153,31 +161,21 @@ impl service::Server<BifConfig> for Pty {
 		term: String,
 		cols: u16,
 		rows: u16,
-	) -> Result<Result<ShellId, Error>, remowt_link_shared::Error> {
-		Ok(Pty::open_shell(self, tunnel, term, cols, rows).await)
+	) -> Result<ShellId, Error> {
+		Pty::open_shell(self, tunnel, term, cols, rows).await
 	}
 	async fn open_shell_with(
 		&self,
 		_from: Address,
 		tunnel: Pipe,
 		spec: ShellSpec,
-	) -> Result<Result<ShellId, Error>, remowt_link_shared::Error> {
-		Ok(Pty::open_shell_with(self, tunnel, spec).await)
+	) -> Result<ShellId, Error> {
+		Pty::open_shell_with(self, tunnel, spec).await
 	}
-	async fn resize(
-		&self,
-		_from: Address,
-		id: ShellId,
-		cols: u16,
-		rows: u16,
-	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
-		Ok(Pty::resize(self, id, cols, rows).await)
+	async fn resize(&self, _from: Address, id: ShellId, cols: u16, rows: u16) -> Result<(), Error> {
+		Pty::resize(self, id, cols, rows).await
 	}
-	async fn wait_shell(
-		&self,
-		_from: Address,
-		id: ShellId,
-	) -> Result<Result<ExitStatus, Error>, remowt_link_shared::Error> {
-		Ok(Pty::wait_shell(self, id).await)
+	async fn wait_shell(&self, _from: Address, id: ShellId) -> Result<ExitStatus, Error> {
+		Pty::wait_shell(self, id).await
 	}
 }

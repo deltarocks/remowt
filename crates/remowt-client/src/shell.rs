@@ -38,7 +38,7 @@ impl RemowtShellResizer {
 	pub async fn resize(&self, cols: u16, rows: u16) -> Result<()> {
 		PtyClient::new(self.remote.clone())
 			.resize(self.id, cols, rows)
-			.await?
+			.await
 			.map_err(|e| anyhow!("failed to resize remote shell: {e}"))
 	}
 }
@@ -53,7 +53,7 @@ impl RemowtShellWaiter {
 	pub async fn wait(&self) -> Result<ExitStatus> {
 		PtyClient::new(self.remote.clone())
 			.wait_shell(self.id)
-			.await?
+			.await
 			.map_err(|e| anyhow!("failed to wait for remote shell: {e}"))
 	}
 }
@@ -78,7 +78,7 @@ impl Remowt {
 		let (tunnel, forwarded) = self.pipe(escalate, "shell").await?;
 		let id = PtyClient::new(remote.clone())
 			.open_shell(tunnel, term.to_owned(), cols, rows)
-			.await?
+			.await
 			.map_err(|e| anyhow!("agent failed to open shell: {e}"))?;
 		let stream = forwarded.accept().await?;
 
@@ -90,7 +90,7 @@ impl Remowt {
 		let (tunnel, forwarded) = self.pipe(escalate, "shell").await?;
 		let id = PtyClient::new(remote.clone())
 			.open_shell_with(tunnel, spec)
-			.await?
+			.await
 			.map_err(|e| anyhow!("agent failed to open shell: {e}"))?;
 		let stream = forwarded.accept().await?;
 

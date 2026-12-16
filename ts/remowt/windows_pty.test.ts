@@ -1,4 +1,4 @@
-import { assert, assertEquals, assertMatch } from '@std/assert';
+import { assert, assertEquals, assertMatch, assertRejects } from '@std/assert';
 import { Rpc } from '@deltarocks/bifrostlink';
 import { type Address, rpcOptions, USER } from './address.ts';
 import { remowt } from './generated/mod.ts';
@@ -140,14 +140,8 @@ async function opened(
 	const remote = rpc.remote(agent);
 	const pty = new remowt.pty.Service.Client(remote);
 	const [pipe, accept] = await within(remote.pipe('shell'), STEP);
-	const result = await within(request(pty, pipe), STEP);
-	if (result.kind !== 'ok') {
-		throw new Error(
-			`opening the shell failed: ${JSON.stringify(result.value)}`,
-		);
-	}
 	return {
-		id: result.value,
+		id: await within(request(pty, pipe), STEP),
 		terminal: new Terminal(await within(accept.accept(), STEP)),
 	};
 }
@@ -186,8 +180,7 @@ async function exerciseShells(
 	let from = terminal.mark();
 	await terminal.type('mode con');
 	await terminal.waitFor(/Lines:\s*30\s*Columns:\s*120/, from);
-	const resized = await within(pty.resize({ id, cols: 100, rows: 40 }), STEP);
-	assertEquals(resized.kind, 'ok', JSON.stringify(resized));
+	await within(pty.resize({ id, cols: 100, rows: 40 }), STEP);
 	from = terminal.mark();
 	await terminal.type('mode con');
 	await terminal.waitFor(/Lines:\s*40\s*Columns:\s*100/, from);
@@ -195,11 +188,13 @@ async function exerciseShells(
 	await terminal.type('exit 5');
 	await within(terminal.ended, STEP);
 	assertEquals(await within(pty.wait_shell({ id }), STEP), {
-		kind: 'ok',
-		value: { kind: 'code', value: 5 },
+		kind: 'code',
+		value: 5,
 	});
-	const after = await within(pty.resize({ id, cols: 80, rows: 24 }), STEP);
-	assertEquals(after, { kind: 'err', value: { kind: 'no_such_shell' } });
+	await assertRejects(
+		() => within(pty.resize({ id, cols: 80, rows: 24 }), STEP),
+		remowt.pty.NoSuchShell.Error,
+	);
 
 	const tree = await opened(
 		rpc,
@@ -227,8 +222,8 @@ async function exerciseShells(
 	);
 	await within(tree.terminal.ended, STEP);
 	assertEquals(await within(pty.wait_shell({ id: tree.id }), STEP), {
-		kind: 'ok',
-		value: { kind: 'code', value: 1 },
+		kind: 'code',
+		value: 1,
 	});
 
 	const plain = await opened(

@@ -108,7 +108,8 @@ mod tests {
 	use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 	use super::{IROH, IROH_RANK, IrohCarrier, Pipe, serve_iroh};
-	use crate::generated::remowt::forward::{Error, service};
+	use crate::generated::remowt::forward::NoIroh;
+	use crate::generated::remowt::forward::service::{self, Error};
 	use crate::iroh_tunnel::tests::connected_pair;
 	use crate::iroh_tunnel::{DatagramRouter, TunnelDialer};
 	use crate::port::child_port;
@@ -122,7 +123,7 @@ mod tests {
 			_from: Address,
 			tunnel: Pipe,
 			_addr: String,
-		) -> Result<Result<(), Error>, crate::Error> {
+		) -> Result<(), Error> {
 			let stream = tunnel
 				.connect()
 				.await
@@ -132,22 +133,18 @@ mod tests {
 				let _ = tokio::io::copy(&mut r, &mut w).await;
 				let _ = w.shutdown().await;
 			});
-			Ok(Ok(()))
+			Ok(())
 		}
-		async fn open_udp(
-			&self,
-			_from: Address,
-			_addr: String,
-		) -> Result<Result<u64, Error>, crate::Error> {
-			Ok(Err(Error::NoIroh))
+		async fn open_udp(&self, _from: Address, _addr: String) -> Result<u64, Error> {
+			Err(NoIroh {}.into())
 		}
 		async fn connect_unix(
 			&self,
 			_from: Address,
 			_tunnel: Pipe,
 			_path: String,
-		) -> Result<Result<(), Error>, crate::Error> {
-			Ok(Err(Error::NoIroh))
+		) -> Result<(), Error> {
+			Err(NoIroh {}.into())
 		}
 	}
 
@@ -190,7 +187,6 @@ mod tests {
 		service::Client::new(user.remote(crate::TEST_AGENT))
 			.connect_tcp(pipe, String::new())
 			.await
-			.expect("rpc")
 			.expect("connect");
 		let stream = tokio::time::timeout(Duration::from_secs(5), accept.accept())
 			.await
@@ -256,7 +252,7 @@ mod tests {
 			)
 			.await
 			.expect("answered");
-			assert!(matches!(answered, Ok(Err(Error::NoIroh))));
+			assert!(matches!(answered, Err(Error::NoIroh(_))));
 		}
 	}
 
@@ -268,24 +264,20 @@ mod tests {
 			_from: Address,
 			tunnel: Pipe,
 			_addr: String,
-		) -> Result<Result<(), Error>, crate::Error> {
+		) -> Result<(), Error> {
 			let _ = self.0.send(tunnel);
-			Ok(Ok(()))
+			Ok(())
 		}
-		async fn open_udp(
-			&self,
-			_from: Address,
-			_addr: String,
-		) -> Result<Result<u64, Error>, crate::Error> {
-			Ok(Err(Error::NoIroh))
+		async fn open_udp(&self, _from: Address, _addr: String) -> Result<u64, Error> {
+			Err(NoIroh {}.into())
 		}
 		async fn connect_unix(
 			&self,
 			_from: Address,
 			_tunnel: Pipe,
 			_path: String,
-		) -> Result<Result<(), Error>, crate::Error> {
-			Ok(Err(Error::NoIroh))
+		) -> Result<(), Error> {
+			Err(NoIroh {}.into())
 		}
 	}
 
@@ -314,7 +306,6 @@ mod tests {
 		service::Client::new(user.remote(first))
 			.connect_tcp(x, String::new())
 			.await
-			.expect("rpc")
 			.expect("stashed");
 		let x = stashed.recv().await.expect("stashed");
 		let to_b = service::Client::new(user.remote(second));
@@ -323,7 +314,7 @@ mod tests {
 		})
 		.await
 		.expect("connected");
-		echoing.expect("rpc").expect("echo");
+		echoing.expect("echo");
 		let (mut reader, mut writer) = tokio::io::split(stream.expect("stream"));
 		let data: Vec<u8> = (0..1 << 20).map(|i: u32| (i * 7 + i / 13) as u8).collect();
 		let expected = data.clone();
@@ -380,7 +371,6 @@ mod tests {
 		service::Client::new(user.remote(first))
 			.connect_tcp(x, String::new())
 			.await
-			.expect("rpc")
 			.expect("stashed");
 		let x = stashed.recv().await.expect("stashed");
 		let to_b = service::Client::new(user.remote(second.clone()));
@@ -389,7 +379,7 @@ mod tests {
 		})
 		.await
 		.expect("connected");
-		echoing.expect("rpc").expect("echo");
+		echoing.expect("echo");
 		let (mut reader, mut writer) = tokio::io::split(stream.expect("stream"));
 		writer.write_all(b"hello").await.expect("write");
 		let mut hello = [0u8; 5];

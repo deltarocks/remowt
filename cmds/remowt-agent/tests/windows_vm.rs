@@ -97,7 +97,6 @@ async fn spawned(client: &SubprocessClient<BifConfig>, spec: SpawnSpec, lifetime
 	timeout(STEP, client.spawn_with(spec, lifetime))
 		.await
 		.expect("in time")
-		.expect("linked")
 		.expect("spawned")
 }
 
@@ -105,7 +104,6 @@ async fn status(client: &SubprocessClient<BifConfig>, id: u64) -> ExitStatus {
 	timeout(STEP, client.wait_status(id))
 		.await
 		.expect("in time")
-		.expect("linked")
 		.expect("waited")
 }
 
@@ -139,7 +137,6 @@ async fn exercise(rpc: &Rpc<BifConfig>, agent: &Address) {
 	)
 	.await
 	.expect("in time")
-	.expect("linked")
 	.expect("read");
 	assert!(!hosts.is_empty());
 
@@ -153,7 +150,6 @@ async fn exercise(rpc: &Rpc<BifConfig>, agent: &Address) {
 	timeout(STEP, sub.kill(id, 15))
 		.await
 		.expect("in time")
-		.expect("linked")
 		.expect("killed");
 	assert_eq!(status(&sub, id).await, ExitStatus::Code(1));
 }

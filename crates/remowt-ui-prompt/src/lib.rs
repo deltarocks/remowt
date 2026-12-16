@@ -7,7 +7,7 @@ pub mod bifrost;
 pub mod rofi;
 
 pub use remowt_link_shared::Source;
-pub use remowt_link_shared::generated::remowt::prompt::Error;
+pub use remowt_link_shared::generated::remowt::prompt::service::Error;
 
 pub type Result<T, E = Error> = result::Result<T, E>;
 

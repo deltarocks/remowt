@@ -24,6 +24,10 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::command_line::{command_line, environment_block};
+use remowt_link_shared::generated::remowt::pty::{
+	NoSuchShell, OpenFailed, ResizeFailed, SpawnFailed,
+};
+
 use super::{Error, ShellSpec};
 use crate::subprocess::ExitStatus;
 use crate::subprocess::job::Job;
@@ -45,13 +49,13 @@ impl Resizer {
 	pub(super) fn resize(&self, cols: u16, rows: u16) -> Result<(), Error> {
 		let console = self.0.lock().expect("not poisoned");
 		let Some(console) = *console else {
-			return Err(Error::NoSuchShell);
+			return Err(Error::NoSuchShell(NoSuchShell {}));
 		};
 		let result = unsafe { ResizePseudoConsole(console, size(cols, rows)) };
 		if result < 0 {
-			return Err(Error::Resize(
-				io::Error::from_raw_os_error(result).to_string(),
-			));
+			return Err(Error::ResizeFailed(ResizeFailed {
+				message: io::Error::from_raw_os_error(result).to_string(),
+			}));
 		}
 		Ok(())
 	}
@@ -223,7 +227,11 @@ pub(super) async fn spawn(spec: ShellSpec) -> Result<Shell, Error> {
 	let environment = environment_block(base, set);
 	let mut line = wide(&command_line(&program, &spec.args));
 
-	let open = |e: io::Error| Error::Open(e.to_string());
+	let open = |e: io::Error| {
+		Error::OpenFailed(OpenFailed {
+			message: e.to_string(),
+		})
+	};
 	let (console_in, input_writer) = pipe().map_err(open)?;
 	let (output_reader, console_out) = pipe().map_err(open)?;
 	let mut console: HPCON = 0;
@@ -237,9 +245,9 @@ pub(super) async fn spawn(spec: ShellSpec) -> Result<Shell, Error> {
 		)
 	};
 	if result < 0 {
-		return Err(Error::Open(
-			io::Error::from_raw_os_error(result).to_string(),
-		));
+		return Err(Error::OpenFailed(OpenFailed {
+			message: io::Error::from_raw_os_error(result).to_string(),
+		}));
 	}
 	drop(console_in);
 	drop(console_out);
@@ -247,7 +255,11 @@ pub(super) async fn spawn(spec: ShellSpec) -> Result<Shell, Error> {
 
 	let spawned = create_process(console, &mut line, &environment, cwd.as_deref())
 		.and_then(started)
-		.map_err(|e| Error::Spawn(format!("{program}: {e}")));
+		.map_err(|e| {
+			Error::SpawnFailed(SpawnFailed {
+				message: format!("{program}: {e}"),
+			})
+		});
 	let (process, job) = match spawned {
 		Ok(spawned) => spawned,
 		Err(e) => {

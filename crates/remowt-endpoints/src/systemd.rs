@@ -1,6 +1,7 @@
-pub use remowt_link_shared::generated::remowt::systemd::Error;
+use remowt_link_shared::generated::remowt::systemd::UnitFailed;
 use remowt_link_shared::generated::remowt::systemd::service;
 pub use remowt_link_shared::generated::remowt::systemd::service::Client as SystemdClient;
+pub use remowt_link_shared::generated::remowt::systemd::service::Error;
 use remowt_link_shared::{Address, BifConfig};
 use zbus::proxy;
 use zbus::zvariant::OwnedObjectPath;
@@ -18,12 +19,16 @@ trait Manager {
 }
 
 async fn manager() -> Result<ManagerProxy<'static>, Error> {
-	let conn = zbus::Connection::system()
-		.await
-		.map_err(|e| Error::Failed(e.to_string()))?;
-	ManagerProxy::new(&conn)
-		.await
-		.map_err(|e| Error::Failed(e.to_string()))
+	let conn = zbus::Connection::system().await.map_err(|e| {
+		Error::UnitFailed(UnitFailed {
+			message: e.to_string(),
+		})
+	})?;
+	ManagerProxy::new(&conn).await.map_err(|e| {
+		Error::UnitFailed(UnitFailed {
+			message: e.to_string(),
+		})
+	})
 }
 
 impl Systemd {
@@ -32,7 +37,11 @@ impl Systemd {
 			.await?
 			.start_unit(&unit, "replace")
 			.await
-			.map_err(|e| Error::Failed(e.to_string()))?;
+			.map_err(|e| {
+				Error::UnitFailed(UnitFailed {
+					message: e.to_string(),
+				})
+			})?;
 		Ok(())
 	}
 	async fn stop(&self, unit: String) -> Result<(), Error> {
@@ -40,24 +49,20 @@ impl Systemd {
 			.await?
 			.stop_unit(&unit, "replace")
 			.await
-			.map_err(|e| Error::Failed(e.to_string()))?;
+			.map_err(|e| {
+				Error::UnitFailed(UnitFailed {
+					message: e.to_string(),
+				})
+			})?;
 		Ok(())
 	}
 }
 
 impl service::Server<BifConfig> for Systemd {
-	async fn start(
-		&self,
-		_from: Address,
-		unit: String,
-	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
-		Ok(Systemd::start(self, unit).await)
+	async fn start(&self, _from: Address, unit: String) -> Result<(), Error> {
+		Systemd::start(self, unit).await
 	}
-	async fn stop(
-		&self,
-		_from: Address,
-		unit: String,
-	) -> Result<Result<(), Error>, remowt_link_shared::Error> {
-		Ok(Systemd::stop(self, unit).await)
+	async fn stop(&self, _from: Address, unit: String) -> Result<(), Error> {
+		Systemd::stop(self, unit).await
 	}
 }

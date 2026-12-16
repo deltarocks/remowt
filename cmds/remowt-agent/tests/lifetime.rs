@@ -118,7 +118,6 @@ async fn spawn(client: &SubprocessClient<BifConfig>, spec: SpawnSpec, lifetime: 
 	timeout(STEP, client.spawn_with(spec, lifetime))
 		.await
 		.expect("in time")
-		.expect("linked")
 		.expect("spawned")
 }
 
@@ -179,7 +178,6 @@ async fn the_exit_code_or_signal_is_reported() {
 	let status = timeout(STEP, client.wait_status(id))
 		.await
 		.expect("in time")
-		.expect("linked")
 		.expect("waited");
 	assert_eq!(status, ExitStatus::Code(3));
 
@@ -187,13 +185,11 @@ async fn the_exit_code_or_signal_is_reported() {
 	let status = timeout(STEP, client.wait_status(id))
 		.await
 		.expect("in time")
-		.expect("linked")
 		.expect("waited");
 	assert_eq!(status, ExitStatus::Signal(9));
 	let code = timeout(STEP, client.wait(id))
 		.await
 		.expect("in time")
-		.expect("linked")
 		.expect("waited");
 	assert_eq!(code, None);
 }
@@ -278,7 +274,6 @@ async fn under_listen_a_link_child_dies_at_disconnect_and_the_agent_stays() {
 	let status = timeout(STEP, client.wait_status(id))
 		.await
 		.expect("in time")
-		.expect("linked")
 		.expect("waited");
 	assert_eq!(status, ExitStatus::Code(5));
 }

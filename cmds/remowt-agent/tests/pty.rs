@@ -10,6 +10,7 @@ use remowt_endpoints::pty::{Error as PtyError, PtyClient, ShellId, ShellSpec};
 use remowt_endpoints::subprocess::{
 	EnvVar, ExitStatus, Lifetime, ProcId, SpawnSpec, StderrSpec, StdioSpec, SubprocessClient,
 };
+use remowt_link_shared::generated::remowt::pty::SpawnFailed;
 use remowt_link_shared::pipe::PipeStream;
 use remowt_link_shared::port::child_port;
 use remowt_link_shared::{Address, BifConfig, ConnId};
@@ -83,7 +84,6 @@ impl StdioAgent {
 		timeout(STEP, self.fs().mktemp_dir_raw())
 			.await
 			.expect("in time")
-			.expect("linked")
 			.expect("a scratch directory")
 			.into_string()
 	}
@@ -91,8 +91,7 @@ impl StdioAgent {
 	async fn read(&self, path: &str) -> Option<String> {
 		let read = timeout(STEP, self.fs().read_file_tiny(path.into()))
 			.await
-			.expect("in time")
-			.expect("linked");
+			.expect("in time");
 		read.ok()
 			.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 	}
@@ -159,7 +158,6 @@ impl StdioAgent {
 		)
 		.await
 		.expect("in time")
-		.expect("linked")
 		.expect("spawned");
 		let stdin = timeout(STEP, stdin_accept.accept())
 			.await
@@ -189,7 +187,6 @@ async fn open_on(rpc: &Rpc<BifConfig>, agent: Address, spec: ShellSpec) -> (Shel
 	)
 	.await
 	.expect("in time")
-	.expect("linked")
 	.expect("opened");
 	let stream = timeout(STEP, accept.accept())
 		.await
@@ -223,7 +220,6 @@ async fn waited(agent: &StdioAgent, id: ShellId) -> Result<ExitStatus, PtyError>
 	timeout(STEP, agent.pty().wait_shell(id))
 		.await
 		.expect("in time")
-		.expect("linked")
 }
 
 #[tokio::test]
@@ -266,7 +262,6 @@ async fn open_shell_runs_the_agents_shell_in_its_home() {
 	)
 	.await
 	.expect("in time")
-	.expect("linked")
 	.expect("opened");
 	let mut stream = timeout(STEP, accept.accept())
 		.await
@@ -289,7 +284,6 @@ async fn a_resize_reaches_the_shell() {
 	timeout(STEP, agent.pty().resize(id, 132, 50))
 		.await
 		.expect("in time")
-		.expect("linked")
 		.expect("resized");
 	stream.write_all(b"go\n").await.expect("write");
 	let out = output(&mut stream).await;
@@ -309,10 +303,9 @@ async fn a_shell_that_cannot_start_is_reported() {
 	spec.program = Some("/nonexistent/remowt-shell".to_owned());
 	let opened = timeout(STEP, agent.pty().open_shell_with(tunnel, spec))
 		.await
-		.expect("in time")
-		.expect("linked");
+		.expect("in time");
 	match opened {
-		Err(PtyError::Spawn(message)) => {
+		Err(PtyError::SpawnFailed(SpawnFailed { message })) => {
 			assert!(message.contains("/nonexistent/remowt-shell"), "{message}")
 		}
 		other => panic!("expected a spawn error, got {other:?}"),
@@ -436,14 +429,13 @@ async fn the_shells_tree_ends_when_its_agent_is_killed() {
 	timeout(STEP, subprocess.kill(proc, 9))
 		.await
 		.expect("in time")
-		.expect("linked")
 		.expect("killed");
 	assert_eq!(
 		timeout(STEP, subprocess.wait_status(proc))
 			.await
 			.expect("in time")
-			.expect("linked"),
-		Ok(ExitStatus::Signal(9))
+			.expect("waited"),
+		ExitStatus::Signal(9)
 	);
 	assert!(agent.gone(shell).await, "the shell outlived its agent");
 	assert!(
@@ -459,13 +451,18 @@ async fn the_exit_code_is_reported_after_the_shell_ended() {
 	let (id, mut stream) = agent.open_with(sh("echo bye; exit 3")).await;
 	let out = output(&mut stream).await;
 	assert_eq!(out, "bye\n");
-	assert_eq!(waited(&agent, id).await, Ok(ExitStatus::Code(3)));
-	assert_eq!(waited(&agent, id).await, Ok(ExitStatus::Code(3)));
+	assert_eq!(
+		waited(&agent, id).await.expect("waited"),
+		ExitStatus::Code(3)
+	);
+	assert_eq!(
+		waited(&agent, id).await.expect("waited"),
+		ExitStatus::Code(3)
+	);
 	let resized = timeout(STEP, agent.pty().resize(id, 100, 40))
 		.await
-		.expect("in time")
-		.expect("linked");
-	assert_eq!(resized, Err(PtyError::NoSuchShell));
+		.expect("in time");
+	assert!(matches!(resized, Err(PtyError::NoSuchShell(_))));
 }
 
 #[tokio::test]
@@ -478,7 +475,10 @@ async fn a_shell_that_exits_keeps_its_code_and_takes_its_leftovers_along() {
 	let daemon = agent.pid(&format!("{dir}/daemon")).await;
 	stream.write_all(b"go\n").await.expect("write");
 	let _ = output(&mut stream).await;
-	assert_eq!(waited(&agent, id).await, Ok(ExitStatus::Code(7)));
+	assert_eq!(
+		waited(&agent, id).await.expect("waited"),
+		ExitStatus::Code(7)
+	);
 	assert!(
 		agent.gone(daemon).await,
 		"the setsid program outlived the shell"
@@ -490,7 +490,10 @@ async fn a_shell_ended_by_a_signal_reports_it() {
 	let agent = StdioAgent::start(&[]);
 	let (id, mut stream) = agent.open_with(sh("kill -TERM $$")).await;
 	let _ = output(&mut stream).await;
-	assert_eq!(waited(&agent, id).await, Ok(ExitStatus::Signal(15)));
+	assert_eq!(
+		waited(&agent, id).await.expect("waited"),
+		ExitStatus::Signal(15)
+	);
 }
 
 #[tokio::test]
@@ -508,9 +511,8 @@ async fn a_wait_made_while_the_shell_runs_answers_when_it_exits() {
 	let status = timeout(STEP, waiting)
 		.await
 		.expect("in time")
-		.expect("joined")
-		.expect("linked");
-	assert_eq!(status, Ok(ExitStatus::Code(4)));
+		.expect("joined");
+	assert_eq!(status.expect("waited"), ExitStatus::Code(4));
 }
 
 #[tokio::test]
@@ -518,11 +520,17 @@ async fn a_shell_ended_by_its_leaving_client_reports_sigkill() {
 	let agent = StdioAgent::start(&[]);
 	let (id, stream) = agent.open_with(sh("exec sleep 600")).await;
 	drop(stream);
-	assert_eq!(waited(&agent, id).await, Ok(ExitStatus::Signal(9)));
+	assert_eq!(
+		waited(&agent, id).await.expect("waited"),
+		ExitStatus::Signal(9)
+	);
 }
 
 #[tokio::test]
 async fn an_unknown_shell_has_no_status() {
 	let agent = StdioAgent::start(&[]);
-	assert_eq!(waited(&agent, 41).await, Err(PtyError::NoSuchShell));
+	assert!(matches!(
+		waited(&agent, 41).await,
+		Err(PtyError::NoSuchShell(_))
+	));
 }

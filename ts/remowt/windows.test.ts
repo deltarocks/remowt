@@ -1,5 +1,5 @@
-import { assert, assertEquals } from '@std/assert';
-import { Rpc } from '@deltarocks/bifrostlink';
+import { assert, assertEquals, assertRejects } from '@std/assert';
+import { BifrostError, Rpc } from '@deltarocks/bifrostlink';
 import { type Address, rpcOptions, USER } from './address.ts';
 import { remowt } from './generated/mod.ts';
 import {
@@ -10,6 +10,27 @@ import {
 	type ShareResult,
 } from './session.ts';
 import { sleep, within } from './testing.ts';
+
+type Answer<T> = { kind: 'ok'; value: T } | { kind: 'err'; error: unknown };
+
+function settled<T>(promise: Promise<T>): Promise<Answer<T>> {
+	return promise.then(
+		(value) => ({ kind: 'ok', value }),
+		(error) => ({ kind: 'err', error }),
+	);
+}
+
+function answered(value: unknown): string {
+	return JSON.stringify(
+		value,
+		(_key, v) =>
+			v instanceof Error
+				? `${v.name}: ${v.message}`
+				: typeof v === 'bigint'
+				? v.toString()
+				: v,
+	) ?? String(value);
+}
 
 const SCRIPT = Deno.env.get('SBX_WIN_VM');
 const DIR = Deno.env.get('SBX_WIN_VM_DIR');
@@ -124,11 +145,7 @@ async function spawned(
 	lifetime: remowt.subprocess.Lifetime.Ty,
 ): Promise<remowt.subprocess.ProcId.Ty> {
 	const sub = new remowt.subprocess.Service.Client(rpc.remote(agent));
-	const result = await within(sub.spawn_with({ spec, lifetime }), STEP);
-	if (result.kind !== 'ok') {
-		throw new Error(`spawn failed: ${String(result.value)}`);
-	}
-	return result.value;
+	return await within(sub.spawn_with({ spec, lifetime }), STEP);
 }
 
 async function status(
@@ -146,7 +163,7 @@ async function exercise(rpc: Rpc<Address>, agent: Address) {
 		fs.read_file_tiny({ path: 'C:\\Windows\\System32\\drivers\\etc\\hosts' }),
 		STEP,
 	);
-	assert(hosts.kind === 'ok' && hosts.value.length > 0, hosts.kind);
+	assert(hosts.length > 0, 'the hosts file is empty');
 
 	const [pipe, accept] = await within(rpc.remote(agent).pipe('stdout'), STEP);
 	const echo = await spawned(
@@ -161,15 +178,9 @@ async function exercise(rpc: Rpc<Address>, agent: Address) {
 		'win-42',
 	);
 	await stream.writable.close().catch(() => {});
-	assertEquals(await status(rpc, agent, echo), {
-		kind: 'ok',
-		value: { kind: 'code', value: 0 },
-	});
+	assertEquals(await status(rpc, agent, echo), { kind: 'code', value: 0 });
 	const seven = await spawned(rpc, agent, cmd('exit 7'), { kind: 'detached' });
-	assertEquals(await status(rpc, agent, seven), {
-		kind: 'ok',
-		value: { kind: 'code', value: 7 },
-	});
+	assertEquals(await status(rpc, agent, seven), { kind: 'code', value: 7 });
 }
 
 async function families(
@@ -347,8 +358,16 @@ async function readThrough(
 	path: string,
 ): Promise<string | null> {
 	const fs = new remowt.fs.Service.Client(rpc.remote(agent));
-	const read = await within(fs.read_file_tiny({ path }), STEP);
-	return read.kind === 'ok' ? new TextDecoder().decode(read.value) : null;
+	try {
+		return new TextDecoder().decode(
+			await within(fs.read_file_tiny({ path }), STEP),
+		);
+	} catch (e) {
+		if (e instanceof BifrostError) {
+			return null;
+		}
+		throw e;
+	}
 }
 
 function readsHello(rpc: Rpc<Address>, agent: Address): Promise<boolean> {
@@ -592,17 +611,19 @@ class ShareRig {
 	}
 
 	configure(root: string, secret: string) {
-		return this.guest().configure_share({
-			root,
-			backing: {
-				server: SERVER,
-				port: SHARE_PORT,
-				share: 'remowt',
-				user: 'remowt',
-			},
-			owned: ['target'],
-			secret,
-		});
+		return settled(
+			this.guest().configure_share({
+				root,
+				backing: {
+					server: SERVER,
+					port: SHARE_PORT,
+					share: 'remowt',
+					user: 'remowt',
+				},
+				owned: ['target'],
+				secret,
+			}),
+		);
 	}
 
 	get shared(): string {
@@ -768,7 +789,7 @@ class ShareRig {
 	}
 
 	async probe(name: string, interval: number) {
-		const probe = await within(
+		await within(
 			new remowt.subprocess.Service.Client(this.rpc.remote(this.agent!))
 				.spawn_with({
 					spec: {
@@ -790,7 +811,6 @@ class ShareRig {
 				}),
 			STEP,
 		);
-		assert(probe.kind === 'ok', 'the probe did not start');
 		return {
 			stop: async () => {
 				await outputOf(
@@ -950,8 +970,10 @@ class ShareRig {
 					STEP * 2,
 				))!;
 				const guest = new remowt.guest.Service.Client(this.rpc.remote(found));
-				const answer = await within(guest.map_share({ secret: 'x' }), STEP);
-				assertEquals(answer, { kind: 'err', value: { kind: 'no_share' } });
+				await assertRejects(
+					() => within(guest.map_share({ secret: 'x' }), STEP),
+					remowt.guest.NoShare.Error,
+				);
 				plain = found;
 				return JSON.stringify(found);
 			});
@@ -979,7 +1001,10 @@ class ShareRig {
 					});
 					await step(`${root} lists only target`, async () => {
 						const fs = new remowt.fs.Service.Client(this.rpc.remote(agent));
-						const list = await within(fs.read_dir_raw({ path: root }), STEP);
+						const list = await within(
+							settled(fs.read_dir_raw({ path: root })),
+							STEP,
+						);
 						const names = list.kind === 'ok'
 							? list.value.map((p) => p.split('\\').pop())
 							: [];
@@ -1151,7 +1176,7 @@ Deno.test({
 			const listener = await rig.hang();
 			const timed = (value: string) => {
 				const at = Date.now();
-				return rig.guest().map_share({ secret: value }).then((r) => ({
+				return settled(rig.guest().map_share({ secret: value })).then((r) => ({
 					r,
 					ms: Date.now() - at,
 				}));
@@ -1183,10 +1208,10 @@ Deno.test({
 			const one = await within(first, 120_000);
 			const two = await within(second, 120_000);
 			rig.note(
-				`first map answered after ${one.ms} ms: ${JSON.stringify(one.r)}`,
+				`first map answered after ${one.ms} ms: ${answered(one.r)}`,
 			);
 			rig.note(
-				`second map answered after ${two.ms} ms: ${JSON.stringify(two.r)}`,
+				`second map answered after ${two.ms} ms: ${answered(two.r)}`,
 			);
 			rig.note(
 				`maps started: ${
@@ -1197,10 +1222,10 @@ Deno.test({
 			await rig.serve(secret);
 			const wrongFrom = lines(await rig.log());
 			const wrong = await within(
-				rig.guest().map_share({ secret: 'not-the-password' }),
+				settled(rig.guest().map_share({ secret: 'not-the-password' })),
 				120_000,
 			);
-			rig.note(`wrong password answered: ${JSON.stringify(wrong)}`);
+			rig.note(`wrong password answered: ${answered(wrong)}`);
 			await sleep(25_000);
 			const afterWrong = serviceEvents(await rig.log(), wrongFrom);
 			rig.note(`25 s after the wrong password: ${afterWrong.join('; ')}`);
@@ -1208,7 +1233,7 @@ Deno.test({
 			const right = answers(rig, secret);
 			const answeredRight = await right.next(1, 120_000);
 			rig.note(
-				`right password answered: ${JSON.stringify(answeredRight?.result)}`,
+				`right password answered: ${answered(answeredRight?.result)}`,
 			);
 			assert(
 				await readsWithin(rig, STEP),
@@ -1251,7 +1276,7 @@ Deno.test({
 			rig.note(
 				`Stop/Start-Service: re-sent password answered after ${
 					reSent ? ((reSent.at - restartAt) / 1000).toFixed(1) : '?'
-				} s: ${JSON.stringify(reSent?.result)}; reads ${await readsWithin(
+				} s: ${answered(reSent?.result)}; reads ${await readsWithin(
 					rig,
 					STEP,
 				)}`,
@@ -1278,7 +1303,7 @@ Deno.test({
 			rig.note(
 				`killed process: re-sent password answered after ${
 					reSentKill ? ((reSentKill.at - killedAt) / 1000).toFixed(1) : '?'
-				} s: ${JSON.stringify(reSentKill?.result)}; reads ${await readsWithin(
+				} s: ${answered(reSentKill?.result)}; reads ${await readsWithin(
 					rig,
 					STEP,
 				)}`,
@@ -1355,7 +1380,7 @@ Deno.test({
 			rig.note(
 				`restart during the outage: answered after ${
 					duringAnswer ? ((duringAnswer.at - duringAt) / 1000).toFixed(1) : '?'
-				} s: ${JSON.stringify(duringAnswer?.result)}; read as SYSTEM ${await rig
+				} s: ${answered(duringAnswer?.result)}; read as SYSTEM ${await rig
 					.tryRead(HELLO)}`,
 			);
 			await rig.serve(secret);
@@ -1399,7 +1424,7 @@ Deno.test({
 			await rig.serve(a);
 			const withA = answers(rig, a);
 			rig.note(
-				`A answered: ${JSON.stringify((await withA.next(1, 120_000))?.result)}`,
+				`A answered: ${answered((await withA.next(1, 120_000))?.result)}`,
 			);
 			assert(await readsWithin(rig, STEP), 'the link does not read with A');
 			const probe = await rig.probe('password', 1000);
@@ -1414,7 +1439,7 @@ Deno.test({
 			rig.note(
 				`B sent at once: answered after ${
 					answerB ? ((answerB.at - sentB) / 1000).toFixed(1) : '?'
-				} s: ${JSON.stringify(answerB?.result)}`,
+				} s: ${answered(answerB?.result)}`,
 			);
 			const readsB = await readsWithin(rig, 180_000);
 			rig.note(`B: the link reads ${readsB}, ${since(sentB)} after B was sent`);
@@ -1475,7 +1500,7 @@ Deno.test({
 			rig.note(
 				`C sent: answered after ${
 					answerC ? ((answerC.at - sentC) / 1000).toFixed(1) : '?'
-				} s: ${JSON.stringify(answerC?.result)}`,
+				} s: ${answered(answerC?.result)}`,
 			);
 			const readsC = await readsWithin(rig, 180_000);
 			rig.note(`C: the link reads ${readsC}, ${since(sentC)} after C was sent`);
@@ -1512,7 +1537,7 @@ Deno.test({
 			await rig.serve(secret);
 			const asked = answers(rig, secret);
 			const first = await asked.next(1, 120_000);
-			rig.note(`first map answered: ${JSON.stringify(first?.result)}`);
+			rig.note(`first map answered: ${answered(first?.result)}`);
 			const order = serviceEvents(await rig.log()).filter((e) =>
 				e.endsWith(' mapped') || e.includes('links made')
 			);
@@ -1547,7 +1572,7 @@ Deno.test({
 			rig.note(
 				`restarted with the server down and no link: answered after ${
 					down ? ((down.at - restartAt) / 1000).toFixed(1) : '?'
-				} s: ${JSON.stringify(down?.result)}`,
+				} s: ${answered(down?.result)}`,
 			);
 			if (down === null || (down.at - restartAt) > 95_000) {
 				rig.failures.push('no answer within the limit with the server down');
@@ -1559,8 +1584,11 @@ Deno.test({
 			rig.note(
 				`the link reads ${back}, ${since(up)} after the server came back`,
 			);
-			const resend = await within(rig.guest().map_share({ secret }), STEP);
-			rig.note(`a request after that: ${JSON.stringify(resend)}`);
+			const resend = await within(
+				settled(rig.guest().map_share({ secret })),
+				STEP,
+			);
+			rig.note(`a request after that: ${answered(resend)}`);
 			rig.note(
 				`service: ${serviceEvents(await rig.log(), restartFrom).join('; ')}`,
 			);
@@ -1579,7 +1607,6 @@ Deno.test({
 		const secret = randomSecret();
 		await withRig([secret, 'hang-a', 'hang-b'], async (rig) => {
 			const [a, b] = rig.layouts.map((l) => l.root);
-			const answered = (r: unknown) => JSON.stringify(r);
 
 			const listener = await rig.hang();
 			const before = await rig.mapsStarted();
@@ -1603,7 +1630,7 @@ Deno.test({
 			}
 			const resentAt = Date.now();
 			const resent = await within(
-				rig.guest().map_share({ secret: 'hang-a' }),
+				settled(rig.guest().map_share({ secret: 'hang-a' })),
 				STEP,
 			);
 			rig.note(
@@ -1617,7 +1644,7 @@ Deno.test({
 				);
 			}
 			const otherAt = Date.now();
-			const other = rig.guest().map_share({ secret: 'hang-b' });
+			const other = settled(rig.guest().map_share({ secret: 'hang-b' }));
 			const started = await eventually(
 				async () => (await rig.mapsStarted()) - before >= 2,
 				10_000,
@@ -1681,7 +1708,7 @@ Deno.test({
 			if (oldA === 'ok') rig.failures.push(`${a} still reads the share`);
 			await sleep(5000);
 			const fs = new remowt.fs.Service.Client(rig.rpc.remote(rig.agent!));
-			const listA = await within(fs.read_dir_raw({ path: a }), STEP);
+			const listA = await within(settled(fs.read_dir_raw({ path: a })), STEP);
 			const namesA = listA.kind === 'ok'
 				? listA.value.map((p) => p.split('\\').pop())
 				: [];
@@ -1734,7 +1761,7 @@ Deno.test({
 			await rig.serve(secret);
 			const remapAt = Date.now();
 			const remapped = await within(
-				rig.guest().map_share({ secret }),
+				settled(rig.guest().map_share({ secret })),
 				120_000,
 			);
 			rig.note(

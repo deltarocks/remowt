@@ -13,6 +13,8 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf, ReadHalf, Wri
 use tokio::process::{Child, ChildStdin};
 use tracing::warn;
 
+use remowt_link_shared::generated::remowt::pty::{OpenFailed, ResizeFailed, SpawnFailed};
+
 use super::{Error, ShellSpec};
 use crate::subprocess::{ExitStatus, exit_status};
 
@@ -37,7 +39,9 @@ impl Resizer {
 		// SAFETY: `self.0` is a live PTY master
 		let rc = unsafe { libc::ioctl(self.0.as_raw_fd(), libc::TIOCSWINSZ as _, &ws) };
 		if rc < 0 {
-			return Err(Error::Resize(io::Error::last_os_error().to_string()));
+			return Err(Error::ResizeFailed(ResizeFailed {
+				message: io::Error::last_os_error().to_string(),
+			}));
 		}
 		Ok(())
 	}
@@ -68,7 +72,11 @@ pub(super) async fn spawn(spec: ShellSpec) -> Result<Shell, Error> {
 		ws_xpixel: 0,
 		ws_ypixel: 0,
 	};
-	let open = |e: nix::Error| Error::Open(e.to_string());
+	let open = |e: nix::Error| {
+		Error::OpenFailed(OpenFailed {
+			message: e.to_string(),
+		})
+	};
 	let OpenptyResult { master, slave } = openpty(Some(&ws), None).map_err(open)?;
 	fcntl(&master, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(open)?;
 	let tty = fcntl(&slave, FcntlArg::F_DUPFD_CLOEXEC(3)).map_err(open)?;
@@ -113,7 +121,11 @@ pub(super) async fn spawn(spec: ShellSpec) -> Result<Shell, Error> {
 		});
 	}
 
-	let mut guard = cmd.spawn().map_err(|e| Error::Spawn(e.to_string()))?;
+	let mut guard = cmd.spawn().map_err(|e| {
+		Error::SpawnFailed(SpawnFailed {
+			message: e.to_string(),
+		})
+	})?;
 	drop(tty);
 	let control = guard.stdin.take();
 	let mut report = String::new();
@@ -123,7 +135,9 @@ pub(super) async fn spawn(spec: ShellSpec) -> Result<Shell, Error> {
 	let process = Process { guard, control };
 	if !report.is_empty() {
 		process.end().await;
-		return Err(Error::Spawn(report.trim_end().to_owned()));
+		return Err(Error::SpawnFailed(SpawnFailed {
+			message: report.trim_end().to_owned(),
+		}));
 	}
 	let resizer = match master.try_clone() {
 		Ok(fd) => Arc::new(Resizer(fd)),

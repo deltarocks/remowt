@@ -191,9 +191,9 @@ where
 fn prompt_err(value: remowt_ui_prompt::Error) -> fdo::Error {
 	use remowt_ui_prompt::Error;
 	match value {
-		Error::Cancel => fdo::Error::NoReply("input was cancelled".to_owned()),
-		Error::Remote(e) => fdo::Error::NoReply(format!("remote error occured: {e}")),
-		Error::InputError(e) => fdo::Error::Failed(e),
+		Error::Cancelled(_) => fdo::Error::NoReply("input was cancelled".to_owned()),
+		Error::Rpc(e) => fdo::Error::NoReply(format!("remote error occured: {e}")),
+		Error::InputFailed(e) => fdo::Error::Failed(e.message),
 	}
 }
 
