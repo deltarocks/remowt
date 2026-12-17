@@ -2,15 +2,17 @@ use std::io::{self, ErrorKind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bifrostlink::{Pipe, Resource};
+use bifrostlink::{PipeReader, PipeWriter, Resource};
 use camino::{Utf8Path, Utf8PathBuf};
 use rand::Rng as _;
 use remowt_link_shared::generated::remowt::fs::service;
 pub use remowt_link_shared::generated::remowt::fs::service::Client as FsClient;
 pub use remowt_link_shared::generated::remowt::fs::service::Error;
-pub use remowt_link_shared::generated::remowt::fs::{FileWrite, WriteSpec};
+pub use remowt_link_shared::generated::remowt::fs::{
+	DirEntry, EntryKind, FileRead, FileWrite, WriteSpec,
+};
 use remowt_link_shared::generated::remowt::fs::{
-	InvalidUtf8, NotFound, Unknown, WriteFailed, file_write,
+	InvalidUtf8, NotFound, ReadFailed, Unknown, WriteFailed, file_write,
 };
 use remowt_link_shared::{Address, BifConfig};
 use tokio::io::AsyncWriteExt as _;
@@ -199,8 +201,40 @@ async fn create_temp(path: &Utf8Path, mode: Option<u32>) -> io::Result<tokio::fs
 		.await
 }
 
+#[cfg(unix)]
+fn metadata_mode(meta: &std::fs::Metadata) -> Option<u32> {
+	use std::os::unix::fs::PermissionsExt as _;
+	Some(meta.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn metadata_mode(_meta: &std::fs::Metadata) -> Option<u32> {
+	None
+}
+
+fn entry_from_meta(name: Utf8PathBuf, meta: &std::fs::Metadata) -> DirEntry {
+	let kind = if meta.is_file() {
+		EntryKind::File(meta.len())
+	} else if meta.is_dir() {
+		EntryKind::Dir
+	} else {
+		EntryKind::Other
+	};
+	DirEntry {
+		name,
+		kind,
+		mode: metadata_mode(meta),
+	}
+}
+
+fn read_failed(message: impl Into<String>) -> ReadFailed {
+	ReadFailed {
+		message: message.into(),
+	}
+}
+
 impl Fs {
-	async fn write_file(&self, spec: WriteSpec, data: Pipe) -> Result<FileWrite, Error> {
+	async fn write_file(&self, spec: WriteSpec, data: PipeReader) -> Result<FileWrite, Error> {
 		let WriteSpec {
 			path,
 			mode,
@@ -215,7 +249,7 @@ impl Fs {
 		if let Some(mode) = parents {
 			create_parents(dir, mode).map_err(|e| write_failed(format!("creating {dir}: {e}")))?;
 		}
-		let stream = data
+		let mut from = data
 			.connect()
 			.await
 			.map_err(|e| write_failed(format!("connecting the data pipe: {e}")))?;
@@ -227,7 +261,6 @@ impl Fs {
 			.await
 			.map_err(|e| write_failed(format!("creating {temp}: {e}")))?;
 		let copy = tokio::spawn(async move {
-			let (mut from, _) = tokio::io::split(stream);
 			let received = tokio::io::copy(&mut from, &mut file).await?;
 			file.flush().await?;
 			Ok((file, received))
@@ -238,6 +271,82 @@ impl Fs {
 			copy: Mutex::new(Some(copy)),
 			committed: AtomicBool::new(false),
 		}))
+	}
+
+	async fn read_file(&self, path: Utf8PathBuf, data: PipeWriter) -> Result<FileRead, Error> {
+		if !path.is_absolute() {
+			return Err(read_failed(format!("{path} is not absolute")).into());
+		}
+		let mut file = match tokio::fs::File::open(&path).await {
+			Ok(file) => file,
+			Err(e) if e.kind() == ErrorKind::NotFound => return Err(Error::NotFound(NotFound {})),
+			Err(e) => return Err(read_failed(format!("opening {path}: {e}")).into()),
+		};
+		let meta = file
+			.metadata()
+			.await
+			.map_err(|e| read_failed(format!("stat {path}: {e}")))?;
+		if !meta.is_file() {
+			return Err(read_failed(format!("{path} is not a regular file")).into());
+		}
+		let len = meta.len();
+		let mode = metadata_mode(&meta);
+		tokio::spawn(async move {
+			let mut stream = match data.connect().await {
+				Ok(stream) => stream,
+				Err(e) => {
+					debug!("read_file pipe connect failed for {path}: {e}");
+					return;
+				}
+			};
+			match tokio::io::copy(&mut file, &mut stream).await {
+				Ok(_) => {
+					let _ = stream.shutdown().await;
+				}
+				Err(e) => {
+					debug!("read_file copy failed for {path}: {e}");
+					stream.abort(format!("reading {path}: {e}"));
+				}
+			}
+		});
+		Ok(FileRead { len, mode })
+	}
+
+	async fn stat(&self, path: Utf8PathBuf) -> Result<DirEntry, Error> {
+		let meta = match tokio::fs::metadata(&path).await {
+			Ok(meta) => meta,
+			Err(e) if e.kind() == ErrorKind::NotFound => return Err(Error::NotFound(NotFound {})),
+			Err(e) => return Err(read_failed(format!("stat {path}: {e}")).into()),
+		};
+		let name = path
+			.file_name()
+			.map(Utf8PathBuf::from)
+			.unwrap_or_else(|| path.clone());
+		Ok(entry_from_meta(name, &meta))
+	}
+
+	async fn list_dir(&self, path: Utf8PathBuf) -> Result<Vec<DirEntry>, Error> {
+		let mut dir = match tokio::fs::read_dir(&path).await {
+			Ok(dir) => dir,
+			Err(e) if e.kind() == ErrorKind::NotFound => return Err(Error::NotFound(NotFound {})),
+			Err(e) => return Err(read_failed(format!("reading dir {path}: {e}")).into()),
+		};
+		let mut out = Vec::new();
+		while let Some(entry) = dir
+			.next_entry()
+			.await
+			.map_err(|e| read_failed(format!("reading dir {path}: {e}")))?
+		{
+			let name = Utf8PathBuf::try_from(entry.file_name())
+				.map_err(|_| Error::InvalidUtf8(InvalidUtf8 {}))?;
+			let meta = entry
+				.metadata()
+				.await
+				.map_err(|e| read_failed(format!("stat {name}: {e}")))?;
+			out.push(entry_from_meta(name, &meta));
+		}
+		out.sort_by(|a, b| a.name.cmp(&b.name));
+		Ok(out)
 	}
 }
 
@@ -257,7 +366,26 @@ impl service::Server<BifConfig> for Fs {
 	async fn rm_file(&self, _from: Address, path: Utf8PathBuf) -> Answer<()> {
 		Fs::rm_file(self, path).await
 	}
-	async fn write_file(&self, _from: Address, spec: WriteSpec, data: Pipe) -> Answer<FileWrite> {
+	async fn write_file(
+		&self,
+		_from: Address,
+		spec: WriteSpec,
+		data: PipeReader,
+	) -> Answer<FileWrite> {
 		Fs::write_file(self, spec, data).await
+	}
+	async fn read_file(
+		&self,
+		_from: Address,
+		path: Utf8PathBuf,
+		data: PipeWriter,
+	) -> Answer<FileRead> {
+		Fs::read_file(self, path, data).await
+	}
+	async fn stat(&self, _from: Address, path: Utf8PathBuf) -> Answer<DirEntry> {
+		Fs::stat(self, path).await
+	}
+	async fn list_dir(&self, _from: Address, path: Utf8PathBuf) -> Answer<Vec<DirEntry>> {
+		Fs::list_dir(self, path).await
 	}
 }

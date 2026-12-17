@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "Inflector"
+version = "0.11.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe438c63458706e03479442743baae6c88256498e6431708f6dfc520a26515d3"
+dependencies = [
+ "lazy_static",
+ "regex",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -102,6 +112,12 @@ checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "allocator-api2"
+version = "0.2.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "android_system_properties"
@@ -428,15 +444,20 @@ dependencies = [
 
 [[package]]
 name = "bifrostlink"
-version = "0.6.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1584c91e7db4bbd861cf3987b0ae935c3b88548dddf5e08984ca81b002f1ed59"
+version = "0.6.8"
 dependencies = [
  "bytes",
  "futures",
  "madsim-tokio",
  "pds-bits-runtime",
  "pds-bytes-runtime",
+ "pds2-build",
+ "pds2-specializer-bifrostlink",
+ "pds2-specializer-bits",
+ "pds2-specializer-bytes",
+ "pds2-specializer-csn1",
+ "pds2-specializer-generic",
+ "pds2-specializer-protodef",
  "rand 0.10.4",
  "thiserror 2.0.21",
  "tokio",
@@ -546,6 +567,9 @@ name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
+dependencies = [
+ "allocator-api2",
+]
 
 [[package]]
 name = "byteorder"
@@ -1111,6 +1135,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
+name = "dprint-core"
+version = "0.80.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de7355b4feb267184971d67cfef37bc2105558f96ff1caa211eccdec74ebb476"
+dependencies = [
+ "bumpalo",
+ "hashbrown 0.15.5",
+ "indexmap",
+ "rustc-hash",
+ "serde",
+ "unicode-width",
+]
+
+[[package]]
 name = "ecdsa"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1325,6 +1363,12 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foldhash"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
+
+[[package]]
+name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
@@ -1451,6 +1495,28 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "genco"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02ec52e6e634c8e0e2f507a7f66ce2aaaeaaf86dadc278893b8b9a489b04c61c"
+dependencies = [
+ "genco-macros",
+ "relative-path",
+ "smallvec",
+]
+
+[[package]]
+name = "genco-macros"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed94ff6bef9533105dd90a7652c7d265109988749244e087b1dafbe875602225"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1591,11 +1657,22 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
+version = "0.15.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
+dependencies = [
+ "allocator-api2",
+ "equivalent",
+ "foldhash 0.1.5",
+]
+
+[[package]]
+name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
- "foldhash",
+ "foldhash 0.2.0",
 ]
 
 [[package]]
@@ -1926,7 +2003,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
- "hashbrown",
+ "hashbrown 0.17.2",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -2359,7 +2438,7 @@ version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
 dependencies = [
- "hashbrown",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -2368,7 +2447,7 @@ version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
 dependencies = [
- "hashbrown",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -3095,21 +3174,160 @@ dependencies = [
 
 [[package]]
 name = "pds-bits-runtime"
-version = "0.2.2"
+version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c93dbc612c63a3dc0d5b069aa7a2cd7072a925d3b3de64f466b5a42d073e9f5f"
+checksum = "eec77d94999badbc4cecee150a2f8e4c1b88a19022c87af966ca4565dfd01744"
 dependencies = [
  "pds-bytes-runtime",
 ]
 
 [[package]]
 name = "pds-bytes-runtime"
-version = "0.2.2"
+version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0158ee8c21d3a9209d502e5f443c6928015500f850e6be2b712eb09ee171a9dc"
+checksum = "33ec195321fd009225e3d89ca23bc3763889d0198b322421e99b3c3506a80352"
 dependencies = [
+ "bytes",
  "psm",
+ "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "pds2-build"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c864bf9107ba0895bb34044ca723edb9eba90ed56fc7ce62a3c574b10d894b72"
+dependencies = [
+ "anyhow",
+ "pds2-core",
+]
+
+[[package]]
+name = "pds2-core"
+version = "0.4.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22ba301cb02107c0a2f82ae6aa18df846dcf621e82ed96d543eb291663bf088a"
+dependencies = [
+ "anyhow",
+ "bitflags",
+ "dprint-core",
+ "genco",
+ "heck",
+ "pds-bits-runtime",
+ "pds-bytes-runtime",
+ "peg",
+ "relative-path",
+ "tracing",
+]
+
+[[package]]
+name = "pds2-specializer-bifrostlink"
+version = "0.3.5"
+dependencies = [
+ "anyhow",
+ "genco",
+ "pds2-core",
+ "pds2-specializer-bytes",
+ "pds2-specializer-protodef",
+ "sha3",
+]
+
+[[package]]
+name = "pds2-specializer-bits"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ba9db46cdd8d461e30704bf0ec8c25925289dc4b4604d3f072a93ecd2d0e304"
+dependencies = [
+ "anyhow",
+ "genco",
+ "pds-bits-runtime",
+ "pds2-core",
+]
+
+[[package]]
+name = "pds2-specializer-bytes"
+version = "0.3.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "880beabb20c7ce56c7ea0d5b6114d48d6327a6943cba359062291eeb5097e501"
+dependencies = [
+ "anyhow",
+ "genco",
+ "pds-bytes-runtime",
+ "pds2-core",
+ "tracing",
+]
+
+[[package]]
+name = "pds2-specializer-csn1"
+version = "0.3.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57fcc36654c1898e1d3f3f434595e3094b7c131e22a99c692dc49fb8b935b486"
+dependencies = [
+ "anyhow",
+ "genco",
+ "pds-bits-runtime",
+ "pds-bytes-runtime",
+ "pds2-core",
+ "pds2-specializer-bits",
+ "pds2-specializer-bytes",
+ "pds2-specializer-protodef",
+]
+
+[[package]]
+name = "pds2-specializer-generic"
+version = "0.3.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2fba7bf1167961a6a2a4260536d7f359cd24c644cbe1cdc8dc21dc3a8347642"
+dependencies = [
+ "anyhow",
+ "genco",
+ "pds-bytes-runtime",
+ "pds2-core",
+ "pds2-specializer-bytes",
+]
+
+[[package]]
+name = "pds2-specializer-protodef"
+version = "0.3.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c647221cbe3d5fe5e5f522fc5d5c8ea02d63b0953b432b688d002725956f1d1"
+dependencies = [
+ "Inflector",
+ "anyhow",
+ "genco",
+ "pds2-core",
+ "pds2-specializer-bytes",
+ "peg",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "peg"
+version = "0.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0aad070be5b63aa72103f2fcdd70a83adbd5e90112ce5b574171ff1c65501773"
+dependencies = [
+ "peg-macros",
+ "peg-runtime",
+]
+
+[[package]]
+name = "peg-macros"
+version = "0.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddd8ef6825cae95355031ae26a99b616a2a21f22ba2de0197c43dfb05acbe7ee"
+dependencies = [
+ "peg-runtime",
+ "proc-macro2",
+ "quote",
+]
+
+[[package]]
+name = "peg-runtime"
+version = "0.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7011d97b484a5ebdc4b1fdb3b12d5e4bbbea56e9d22b688f2e79e04b65a7d8a6"
 
 [[package]]
 name = "pem-rfc7468"
@@ -3527,6 +3745,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "regex-automata"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3542,6 +3772,15 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "relative-path"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "efd67dfe9799ae99114bb9b722150079d2b907a178d66492f4402df6b84f4d68"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "remowt-agent"
@@ -3674,6 +3913,7 @@ name = "remowt-ssh"
 version = "0.1.9"
 dependencies = [
  "anyhow",
+ "camino",
  "clap",
  "nix",
  "remowt-client",

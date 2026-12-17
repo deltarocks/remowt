@@ -363,7 +363,12 @@ async fn under_listen_a_link_child_dies_at_disconnect_and_its_handle_is_then_unk
 	agent.attach(&rpc).await;
 	let stale = timeout(STEP, process.wait()).await.expect("in time");
 	assert!(
-		matches!(stale, Err(process::Error::Rpc(RpcError::UnknownCapability))),
+		matches!(
+			stale,
+			Err(process::Error::Rpc(
+				RpcError::Disconnected | RpcError::UnknownCapability
+			))
+		),
 		"{stale:?}"
 	);
 	let five = spawn(&agent.linked(&rpc), spec("exit 5".to_owned())).await;

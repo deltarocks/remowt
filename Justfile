@@ -1,4 +1,4 @@
-pds2 := env("PDS2", "nix run .#pds2 --")
+pds2 := env("PDS2", "nix run .#bifrostlink-pds2 --")
 schema := "crates/remowt-link-shared/schema/remowt.pds"
 out := "crates/remowt-link-shared/src/generated"
 ts_out := "ts/remowt/generated"

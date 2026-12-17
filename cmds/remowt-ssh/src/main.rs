@@ -6,12 +6,13 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
+use camino::Utf8PathBuf;
 use clap::Parser;
 use nix::libc;
 use nix::sys::termios::{self, SetArg, Termios};
 use remowt_client::editor::SshEditor;
-use remowt_client::{AgentBundle, Remowt};
+use remowt_client::{AgentBundle, Network, Remowt, SshOptions};
 use remowt_link_shared::editor::serve_editor;
 use remowt_ui_prompt::auto::AutoPrompter;
 use remowt_ui_prompt::bifrost::serve_prompts;
@@ -19,7 +20,7 @@ use remowt_ui_prompt::{PrependSourcePrompter, Source};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::signal::unix::{SignalKind, signal};
-use tracing::debug;
+use tracing::{debug, info};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
@@ -36,6 +37,129 @@ enum Opts {
 		#[arg(long)]
 		escalate: bool,
 	},
+	/// Copy a file or directory between local paths and/or remote hosts
+	/// (`[host:|local:]/path`). Host-to-host copies transfer directly between
+	/// agents over a unidirectional pipe bypassing this invoker.
+	Rsync { src: String, dst: String },
+}
+
+#[derive(Debug, Clone)]
+enum AgentTarget {
+	Local,
+	Ssh(String),
+}
+
+#[derive(Debug, Clone)]
+enum EndpointSpec {
+	LocalFs(Utf8PathBuf),
+	Agent {
+		target: AgentTarget,
+		path: Utf8PathBuf,
+	},
+}
+
+fn parse_endpoint(raw: &str) -> anyhow::Result<EndpointSpec> {
+	if let Some((host, path)) = raw.split_once(':')
+		&& !host.is_empty()
+		&& !host.contains('/')
+	{
+		let path = Utf8PathBuf::from(path);
+		if !path.is_absolute() {
+			bail!("remote path {path:?} must be absolute");
+		}
+		let target = if host == "local" {
+			AgentTarget::Local
+		} else {
+			AgentTarget::Ssh(host.to_owned())
+		};
+		return Ok(EndpointSpec::Agent { target, path });
+	}
+	let path = PathBuf::from(raw);
+	let abs = if path.is_absolute() {
+		path
+	} else {
+		std::env::current_dir()?.join(path)
+	};
+	let utf8 = Utf8PathBuf::try_from(abs).map_err(|p| anyhow!("non-utf8 path: {p:?}"))?;
+	Ok(EndpointSpec::LocalFs(utf8))
+}
+
+async fn connect_agent(
+	net: &Network,
+	target: &AgentTarget,
+	bundle: &AgentBundle,
+) -> anyhow::Result<Remowt> {
+	match target {
+		AgentTarget::Local => Remowt::connect_local_in(net, bundle, "remowt-ssh".to_owned()).await,
+		AgentTarget::Ssh(host) => {
+			Remowt::connect_in(
+				net,
+				host,
+				bundle,
+				"remowt-ssh".to_owned(),
+				SshOptions::default(),
+			)
+			.await
+		}
+	}
+}
+
+async fn run_rsync(bundle: &AgentBundle, src: &str, dst: &str) -> anyhow::Result<()> {
+	let src_spec = parse_endpoint(src)?;
+	let dst_spec = parse_endpoint(dst)?;
+	let net = Network::new();
+
+	match (src_spec, dst_spec) {
+		(
+			EndpointSpec::Agent {
+				target: src_target,
+				path: src_path,
+			},
+			EndpointSpec::Agent {
+				target: dst_target,
+				path: dst_path,
+			},
+		) => {
+			let src_conn = connect_agent(&net, &src_target, bundle).await?;
+			let dst_conn = connect_agent(&net, &dst_target, bundle).await?;
+			let stats = src_conn.sync_to(&src_path, &dst_conn, &dst_path).await?;
+			info!(
+				"synced {} file(s), {} bytes (host-to-host direct pipe)",
+				stats.files, stats.bytes
+			);
+			if let Ok(report) = src_conn.peer_report(&dst_conn).await
+				&& !report.is_empty()
+			{
+				eprintln!("peer link: {report}");
+			}
+		}
+		(
+			EndpointSpec::LocalFs(local_src),
+			EndpointSpec::Agent {
+				target: dst_target,
+				path: dst_path,
+			},
+		) => {
+			let dst_conn = connect_agent(&net, &dst_target, bundle).await?;
+			let stats = dst_conn.sync_from_local(&local_src, &dst_path).await?;
+			eprintln!("uploaded {} file(s), {} bytes", stats.files, stats.bytes);
+		}
+		(
+			EndpointSpec::Agent {
+				target: src_target,
+				path: src_path,
+			},
+			EndpointSpec::LocalFs(local_dst),
+		) => {
+			let src_conn = connect_agent(&net, &src_target, bundle).await?;
+			let stats = src_conn.sync_to_local(&src_path, &local_dst).await?;
+			eprintln!("downloaded {} file(s), {} bytes", stats.files, stats.bytes);
+		}
+		(EndpointSpec::LocalFs(_), EndpointSpec::LocalFs(_)) => {
+			bail!("both source and destination are local paths; prefix with `host:` or `local:`");
+		}
+	}
+	Ok(())
 }
 
 fn agents_dir() -> anyhow::Result<PathBuf> {
@@ -60,6 +184,9 @@ async fn main() -> anyhow::Result<()> {
 	let opts = Opts::parse();
 
 	let bundle = AgentBundle::from_dir(agents_dir()?)?;
+	if let Opts::Rsync { src, dst } = &opts {
+		return run_rsync(&bundle, src, dst).await;
+	}
 	let (conn, escalate) = match &opts {
 		Opts::Ssh { host, escalate } => (
 			Remowt::connect(host, &bundle, "remowt-ssh".to_owned()).await?,
@@ -69,6 +196,7 @@ async fn main() -> anyhow::Result<()> {
 			Remowt::connect_local(&bundle, "remowt-ssh".to_owned()).await?,
 			*escalate,
 		),
+		Opts::Rsync { .. } => unreachable!(),
 	};
 	let rpc = conn.rpc();
 
@@ -79,6 +207,7 @@ async fn main() -> anyhow::Result<()> {
 			source: match opts {
 				Opts::Ssh { host, .. } => vec![Source(Cow::Owned(format!("ssh host: {}", host)))],
 				Opts::Local { .. } => vec![],
+				Opts::Rsync { .. } => unreachable!(),
 			},
 			description: "".to_owned(),
 		},

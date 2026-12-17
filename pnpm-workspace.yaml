@@ -2,7 +2,7 @@ packages:
   - ts/remowt
 
 catalog:
-  '@deltarocks/bifrostlink': ^0.3.5
+  '@deltarocks/bifrostlink': ^0.3.7
   '@std/assert': jsr:^1.0.19
 
 catalogMode: strict
@@ -12,3 +12,5 @@ enableGlobalVirtualStore: true
 
 minimumReleaseAgeExclude:
   - '@deltarocks/*'
+overrides:
+  '@deltarocks/bifrostlink': link:../../../build/bifrostlink/ts/bifrostlink

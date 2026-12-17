@@ -1,5 +1,6 @@
 import type { AddressCodec, RpcOptions } from '@deltarocks/bifrostlink';
-import { type Input, type Output, PdsError } from './pds.ts';
+import { errors, type Input, type Output } from './pds.ts';
+import * as InvalidAddress from './generated/InvalidAddress.ts';
 
 export type ConnId = string;
 
@@ -17,7 +18,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export function uuidBytes(uuid: string): Uint8Array {
 	const lower = uuid.toLowerCase();
 	if (!UUID.test(lower)) {
-		throw new PdsError('InvalidValue', `${uuid} is not a uuid`);
+		throw new InvalidAddress.Error();
 	}
 	const hex = lower.replaceAll('-', '');
 	const out = new Uint8Array(16);
@@ -66,7 +67,7 @@ export const addressCodec: AddressCodec<Address> = {
 				if (
 					!Number.isInteger(address.id) || address.id < 0 || address.id > 0xffff
 				) {
-					throw new PdsError('InvalidValue', `plugin id ${address.id}`);
+					throw new InvalidAddress.Error();
 				}
 				output.write_byte(3);
 				output.write(uuidBytes(address.conn));
@@ -105,7 +106,7 @@ export const addressCodec: AddressCodec<Address> = {
 				return { kind: 'ephemeral', conn: owner, id: conn() };
 			}
 			default:
-				throw new PdsError('InvalidValue', `address tag ${tag}`);
+				throw new errors.NoArmMatched.Error();
 		}
 	},
 };

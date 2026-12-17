@@ -1,10 +1,18 @@
-import("specializer:bytes", u8, u16, u32, i32, bool, void, varu64);
+import("specializer:bytes", u8, u16be, u32be, i32be, bool, void, varu64);
 import("specializer:protodef", container, union, array, option, pstring, buffer);
 import("specializer:bifrostlink", pipe, resource);
 
 def_native(path);
 
-def_native(endpoint_id);
+@display("invalid address")
+error(InvalidAddress) {};
+
+@display("invalid endpoint id")
+error(InvalidEndpointId) {};
+
+def_native(endpoint_id) {
+	throws(InvalidEndpointId);
+};
 
 def_native(address);
 
@@ -56,7 +64,7 @@ namespace(remowt) {
 			export;
 		} => container {
 			field(server) => text;
-			field(port) => option => u16;
+			field(port) => option => u16be;
 			field(share) => text;
 			field(user) => text;
 		};
@@ -90,14 +98,44 @@ namespace(remowt) {
 			field(message) => text;
 		};
 
-		throws(NotFound, InvalidUtf8, Unknown, WriteFailed);
+		@display("reading the file failed: {message}")
+		error(ReadFailed) {
+			field(message) => text;
+		};
+
+		throws(NotFound, InvalidUtf8, Unknown, WriteFailed, ReadFailed);
 
 		def(WriteSpec) {
 			export;
 		} => container {
 			field(path) => path;
-			field(mode) => option => u32;
-			field(parents) => option => u32;
+			field(mode) => option => u32be;
+			field(parents) => option => u32be;
+		};
+
+		def(FileRead) {
+			export;
+		} => container {
+			field(len) => varu64;
+			field(mode) => option => u32be;
+		};
+
+		def(EntryKind) {
+			export;
+		} => union(Tag: u8) {
+			variant(file, match: 0) => varu64;
+
+			variant(dir, match: 1);
+
+			variant(other, match: 2);
+		};
+
+		def(DirEntry) {
+			export;
+		} => container {
+			field(name) => path;
+			field(kind) => EntryKind;
+			field(mode) => option => u32be;
 		};
 
 		interface(FileWrite) {
@@ -127,8 +165,21 @@ namespace(remowt) {
 
 			request(write_file, id: 6) {
 				field(spec) => WriteSpec;
-				field(data) => pipe;
+				field(data) => pipe(read);
 			} => FileWrite;
+
+			request(read_file, id: 7) {
+				field(path) => path;
+				field(data) => pipe(write);
+			} => FileRead;
+
+			request(stat, id: 8) {
+				field(path) => path;
+			} => DirEntry;
+
+			request(list_dir, id: 9) {
+				field(path) => path;
+			} => array(Count: varu64) => DirEntry;
 		};
 	};
 
@@ -153,7 +204,7 @@ namespace(remowt) {
 				field(description) => text;
 				field(variants) => texts;
 				field(source) => Sources;
-			} => u32;
+			} => u32be;
 
 			request(prompt_text, id: 2, cancel: true) {
 				field(echo) => bool;
@@ -260,14 +311,14 @@ namespace(remowt) {
 			field(env) => array(Count: varu64) => subprocess::EnvVar;
 			field(cwd) => option => path;
 			field(term) => text;
-			field(cols) => u16;
-			field(rows) => u16;
+			field(cols) => u16be;
+			field(rows) => u16be;
 		};
 
 		interface(Shell) {
 			request(resize, id: 1) {
-				field(cols) => u16;
-				field(rows) => u16;
+				field(cols) => u16be;
+				field(rows) => u16be;
 			};
 
 			request(wait, id: 2) {} => subprocess::ExitStatus;
@@ -277,8 +328,8 @@ namespace(remowt) {
 			request(open_shell, id: 1) {
 				field(tunnel) => pipe;
 				field(term) => text;
-				field(cols) => u16;
-				field(rows) => u16;
+				field(cols) => u16be;
+				field(rows) => u16be;
 			} => Shell;
 
 			request(open_shell_with, id: 2) {
@@ -303,11 +354,11 @@ namespace(remowt) {
 
 			request(expose_tcp, id: 2) {
 				field(addr) => text;
-			} => resource => u16;
+			} => resource => u16be;
 
 			request(expose_udp, id: 3) {
 				field(addr) => text;
-			} => resource => u16;
+			} => resource => u16be;
 		};
 	};
 
@@ -330,12 +381,12 @@ namespace(remowt) {
 
 		service(Service) {
 			request(load_plugin, id: 1) {
-				field(id) => u16;
+				field(id) => u16be;
 				field(name) => text;
 			} => resource => void;
 
 			request(load_plugin_path, id: 2) {
-				field(id) => u16;
+				field(id) => u16be;
 				field(path) => text;
 			} => resource => void;
 		};
@@ -364,7 +415,7 @@ namespace(remowt) {
 
 		@display("invalid signal: {signal}")
 		error(BadSignal) {
-			field(signal) => i32;
+			field(signal) => i32be;
 		};
 
 		@display("kill failed: {message}")
@@ -440,9 +491,9 @@ namespace(remowt) {
 		def(ExitStatus) {
 			export;
 		} => union(Tag: u8) {
-			variant(code, match: 0) => i32;
+			variant(code, match: 0) => i32be;
 
-			variant(signal, match: 1) => i32;
+			variant(signal, match: 1) => i32be;
 
 			variant(unknown, match: 2);
 		};
@@ -453,7 +504,7 @@ namespace(remowt) {
 			field(id) => ProcId;
 			field(program) => text;
 			field(args) => texts;
-			field(pid) => u32;
+			field(pid) => u32be;
 			field(status) => option => ExitStatus;
 		};
 
@@ -465,7 +516,7 @@ namespace(remowt) {
 			request(wait, id: 1) {} => ExitStatus;
 
 			request(kill, id: 2) {
-				field(signal) => i32;
+				field(signal) => i32be;
 			};
 		};
 
@@ -490,7 +541,7 @@ namespace(remowt) {
 
 			request(kill, id: 4) {
 				field(id) => ProcId;
-				field(signal) => i32;
+				field(signal) => i32be;
 			};
 
 			request(list, id: 5) {} => DetachedProcesses;

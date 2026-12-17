@@ -9,7 +9,7 @@ use bifrostlink::{Rpc, Rtt};
 use camino::Utf8PathBuf;
 use remowt_endpoints::fs::{FileWrite, FsClient, WriteSpec};
 use remowt_link_shared::generated::remowt::fs::file_write;
-use remowt_link_shared::pipe::PipeStream;
+use remowt_link_shared::pipe::PipeWriteStream;
 use remowt_link_shared::port::child_port;
 use remowt_link_shared::session_cookie::SessionCookie;
 use remowt_link_shared::{Address, BifConfig, ConnId};
@@ -87,9 +87,13 @@ fn spec(path: &Path, mode: u32, parents: Option<u32>) -> WriteSpec {
 	}
 }
 
-async fn open(rpc: &Rpc<BifConfig>, agent: &Address, spec: WriteSpec) -> (FileWrite, PipeStream) {
+async fn open(
+	rpc: &Rpc<BifConfig>,
+	agent: &Address,
+	spec: WriteSpec,
+) -> (FileWrite, PipeWriteStream) {
 	let remote = rpc.remote(agent.clone());
-	let (pipe, accept) = timeout(STEP, remote.pipe("write"))
+	let (pipe, accept) = timeout(STEP, remote.read_pipe("write"))
 		.await
 		.expect("in time")
 		.expect("offered");
@@ -271,7 +275,7 @@ async fn a_large_stream_is_written() {
 async fn a_relative_path_is_refused() {
 	let (_agent, rpc, agent) = over_stdio();
 	let remote = rpc.remote(agent);
-	let (pipe, _accept) = remote.pipe("write").await.expect("offered");
+	let (pipe, _accept) = remote.read_pipe("write").await.expect("offered");
 	let refused = timeout(
 		STEP,
 		FsClient::<BifConfig>::new(remote).write_file(

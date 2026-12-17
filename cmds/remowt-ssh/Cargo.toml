@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+camino.workspace = true
 clap = { workspace = true, features = ["derive"] }
 nix = { workspace = true, features = ["term"] }
 remowt-client.workspace = true

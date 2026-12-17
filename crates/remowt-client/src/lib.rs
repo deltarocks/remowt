@@ -13,7 +13,10 @@ use remowt_link_shared::iroh_tunnel::{
 	DatagramHub, DatagramRouter, IrohEndpointAddr, TunnelDialer,
 };
 use remowt_link_shared::pipe;
-pub use remowt_link_shared::pipe::{Pipe, PipeAccept, PipeStream};
+pub use remowt_link_shared::pipe::{
+	Pipe, PipeAccept, PipeReadAccept, PipeReadStream, PipeReader, PipeStream, PipeWriteAccept,
+	PipeWriteStream, PipeWriter,
+};
 use remowt_link_shared::plugin::PluginEndpointsClient;
 use remowt_link_shared::port::{child_port, watched_port};
 use remowt_link_shared::session_cookie::SessionCookie;
@@ -40,6 +43,7 @@ use uuid::Uuid;
 
 pub mod editor;
 mod forwarded;
+mod rsync;
 mod shell;
 mod ssh_exec;
 mod subprocess;
@@ -52,6 +56,7 @@ pub use self::subprocess::{
 	DetachedOptions, RemowtChild, RemowtDetached, SpawnOptions, StderrMode, StdioMode,
 };
 pub use forwarded::{RemowtListener, RemowtStream};
+pub use rsync::SyncStats;
 pub use shell::{RemowtShell, RemowtShellResizer, RemowtShellWaiter};
 pub use write::WriteOptions;
 
@@ -981,6 +986,36 @@ impl Remowt {
 			self.agent()
 		};
 		Ok(self.0.rpc.remote(to).pipe(hint).await?)
+	}
+
+	/// Offer a unidirectional pipe where the remote agent reads (`PipeReader`)
+	/// and this side writes (`PipeWriteAccept` -> `PipeWriteStream`).
+	pub async fn read_pipe(
+		&self,
+		escalated: bool,
+		hint: &str,
+	) -> Result<(PipeReader, PipeWriteAccept)> {
+		let to = if escalated {
+			self.privileged_agent()
+		} else {
+			self.agent()
+		};
+		Ok(self.0.rpc.remote(to).read_pipe(hint).await?)
+	}
+
+	/// Offer a unidirectional pipe where the remote agent writes (`PipeWriter`)
+	/// and this side reads (`PipeReadAccept` -> `PipeReadStream`).
+	pub async fn write_pipe(
+		&self,
+		escalated: bool,
+		hint: &str,
+	) -> Result<(PipeWriter, PipeReadAccept)> {
+		let to = if escalated {
+			self.privileged_agent()
+		} else {
+			self.agent()
+		};
+		Ok(self.0.rpc.remote(to).write_pipe(hint).await?)
 	}
 
 	async fn setup_iroh(&self) {

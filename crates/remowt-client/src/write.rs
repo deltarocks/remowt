@@ -24,7 +24,7 @@ impl Remowt {
 			parents,
 		} = opts;
 		let fs: FsClient<BifConfig> = self.endpoints();
-		let (pipe, accept) = self.pipe(false, "write").await?;
+		let (pipe, accept) = self.read_pipe(false, "write").await?;
 		let write = fs
 			.write_file(
 				WriteSpec {
@@ -37,7 +37,13 @@ impl Remowt {
 			.await
 			.map_err(|e| anyhow!("agent refused to write {path}: {e}"))?;
 		let mut stream = accept.accept().await?;
-		let len = tokio::io::copy(&mut data, &mut stream).await?;
+		let len = match tokio::io::copy(&mut data, &mut stream).await {
+			Ok(len) => len,
+			Err(e) => {
+				stream.abort(format!("source read failed: {e}"));
+				return Err(e.into());
+			}
+		};
 		stream.shutdown().await?;
 		write
 			.finish(len)

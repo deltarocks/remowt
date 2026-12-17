@@ -1,5 +1,12 @@
 {
 	"nodeModulesDir": "manual",
+	"imports": {
+		"@deltarocks/bifrostlink": "../../../build/bifrostlink/ts/bifrostlink/mod.ts",
+		"@deltarocks/bifrostlink/k8": "../../../build/bifrostlink/ts/bifrostlink/k8.ts",
+		"@deltarocks/bifrostlink/pds": "../../../build/bifrostlink/ts/bifrostlink/runtime.ts",
+		"@deltarocks/bifrostlink/pds_native": "../../../build/bifrostlink/ts/bifrostlink/pds_native.ts",
+		"@deltarocks/bifrostlink/ports": "../../../build/bifrostlink/ts/bifrostlink/ports.ts"
+	},
 	"unstable": [
 		"vsock"
 	],

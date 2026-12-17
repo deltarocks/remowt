@@ -2,7 +2,10 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex, Weak};
 
-pub use bifrostlink::{Pipe, PipeAccept, PipeStream};
+pub use bifrostlink::{
+	Pipe, PipeAccept, PipeReadAccept, PipeReadStream, PipeReader, PipeStream, PipeWriteAccept,
+	PipeWriteStream, PipeWriter,
+};
 use bifrostlink::{PipeCarrier, Rpc};
 use futures::future::BoxFuture;
 use iroh::endpoint::Connection;

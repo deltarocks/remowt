@@ -70,8 +70,8 @@ impl Address {
 		}
 	}
 }
-impl AddressT for Address {
-	fn encode(&self, output: &mut pds::Output) -> pds::Result<()> {
+impl Address {
+	pub(crate) fn write<S>(&self, output: &mut pds::Output<S>) {
 		match self {
 			Address::User => output.write(&[0]),
 			Address::Agent(conn) => {
@@ -97,10 +97,21 @@ impl AddressT for Address {
 				output.write(id.as_bytes());
 			}
 		}
-		Ok(())
 	}
-	fn decode(input: &mut pds::Input<'_>) -> pds::Result<Self> {
-		fn conn(input: &mut pds::Input<'_>) -> pds::Result<ConnId> {
+
+	pub(crate) fn size(&self) -> usize {
+		match self {
+			Address::User => 1,
+			Address::Agent(_) | Address::AgentPrivileged(_) | Address::Ephemeral(None, _) => 17,
+			Address::Plugin(..) => 19,
+			Address::Ephemeral(Some(_), _) => 33,
+		}
+	}
+
+	pub(crate) fn read<'i, B: pds::Backing<'i>>(
+		input: &mut pds::Input<'i, B>,
+	) -> pds::Result<Self> {
+		fn conn<'i, B: pds::Backing<'i>>(input: &mut pds::Input<'i, B>) -> pds::Result<ConnId> {
 			Ok(ConnId(uuid::Uuid::from_bytes(input.exact()?)))
 		}
 		Ok(match input.read()? {
@@ -116,8 +127,18 @@ impl AddressT for Address {
 				let conn = conn(input)?;
 				Address::Ephemeral(Some(conn), uuid::Uuid::from_bytes(input.exact()?))
 			}
-			_ => return Err(pds::Error::InvalidValue),
+			_ => return Err(pds::Error::from(pds::NoArmMatched {})),
 		})
+	}
+}
+
+impl AddressT for Address {
+	fn encode(&self, output: &mut pds::Output) -> pds::Result<()> {
+		self.write(output);
+		Ok(())
+	}
+	fn decode(input: &mut pds::Input<'_>) -> pds::Result<Self> {
+		Address::read(input)
 	}
 }
 

@@ -1,7 +1,8 @@
+import * as InvalidEndpointId from './generated/InvalidEndpointId.ts';
 import {
+	errors,
 	type Input,
 	type Output,
-	PdsError,
 	protobuf,
 	utf8_decode,
 	utf8_encode,
@@ -10,13 +11,13 @@ import { type Address, addressCodec } from './address.ts';
 
 export {
 	pds_bool,
-	pds_u16,
-	pds_u32,
+	pds_u16be,
+	pds_u32be,
 	pds_u8,
 	pds_varu64,
 	pds_void,
 } from '@deltarocks/bifrostlink/pds_native';
-export { pds_i32 } from './pds.ts';
+export { pds_i32be } from './pds.ts';
 
 const pds_str = {
 	serialize(value: string, output: Output): void {
@@ -27,7 +28,7 @@ const pds_str = {
 	deserialize(input: Input): string {
 		const len = protobuf.readVarint(input);
 		if (len > BigInt(input.remaining())) {
-			throw new PdsError('NotEnoughData');
+			throw new errors.NotEnoughData.Error();
 		}
 		return utf8_decode(input.read_bytes(Number(len)));
 	},
@@ -43,7 +44,7 @@ export const pds_source = pds_str;
 export const pds_endpoint_id = {
 	serialize(value: Uint8Array, output: Output): void {
 		if (value.length !== 32) {
-			throw new PdsError('InvalidValue', 'an endpoint id has 32 bytes');
+			throw new InvalidEndpointId.Error();
 		}
 		output.write(value);
 	},

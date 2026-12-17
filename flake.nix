@@ -18,9 +18,15 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     sbx-gvisor.url = "git+file:///home/lach/Projects/deltarocks/sbx-gvisor?ref=HEAD";
-    pds2 = {
-      url = "github:deltarocks/pds2/d94182e1947cb8ff4ce8c209402251cbc236dc6e";
-      flake = false;
+    bifrostlink = {
+      url = "github:CertainLach/BifrostLink";
+      inputs = {
+        nixpkgs.follows = "nixpkgs";
+        flake-parts.follows = "flake-parts";
+        rust-overlay.follows = "rust-overlay";
+        crane.follows = "crane";
+        shelly.follows = "shelly";
+      };
     };
   };
   outputs =
@@ -57,9 +63,10 @@
             };
             packages =
               pkgs.callPackages ./nix {
-                inherit craneLib inputs;
+                inherit craneLib;
               }
               // {
+                inherit (inputs'.bifrostlink.packages) bifrostlink-pds2;
                 inherit (inputs'.sbx-gvisor.packages) sbx-share;
               };
             checks.formatting = treefmt.check inputs.self;

@@ -231,10 +231,10 @@ async function openWrite(
 	spec: remowt.fs.WriteSpec.Ty,
 ) {
 	const fs = new remowt.fs.Service.Client(remote);
-	const [pipe, accept] = await remote.pipe('write');
+	const [pipe, accept] = await remote.readPipe('write');
 	const write = await fs.write_file({ spec, data: pipe });
-	const stream = await accept.accept();
-	return { write, writer: stream.writable.getWriter() };
+	const writable = await accept.accept();
+	return { write, writer: writable.getWriter() };
 }
 
 async function temps(dir: string): Promise<string[]> {
