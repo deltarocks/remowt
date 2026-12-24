@@ -64,6 +64,7 @@
             packages =
               pkgs.callPackages ./nix {
                 inherit craneLib;
+                inherit (inputs'.bifrostlink.packages) bifrostlink-pds2;
               }
               // {
                 inherit (inputs'.bifrostlink.packages) bifrostlink-pds2;
@@ -76,6 +77,7 @@
                 rust
                 pkg-config
                 just
+                self'.packages.bifrostlink-pds2
               ];
               environment.REMOWT_AGENTS_DIR = "${self'.packages.remowt-agents-bundle}";
             };

@@ -1,6 +1,7 @@
 {
   craneLib,
   pkgsCross,
+  src,
 }:
 let
   target = "x86_64-pc-windows-gnu";
@@ -8,7 +9,7 @@ let
   pthreads = pkgsCross.mingwW64.windows.pthreads;
   ccBin = "${cc}/bin/${cc.targetPrefix}";
   common = {
-    src = craneLib.cleanCargoSource ../.;
+    inherit src;
     CARGO_BUILD_TARGET = target;
     CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -L ${pthreads}/lib";
     CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "${ccBin}cc";

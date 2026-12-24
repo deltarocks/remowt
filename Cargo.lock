@@ -452,7 +452,7 @@ dependencies = [
  "pds-bits-runtime",
  "pds-bytes-runtime",
  "pds2-build",
- "pds2-specializer-bifrostlink",
+ "pds2-specializer-bifrostlink 0.3.5",
  "pds2-specializer-bits",
  "pds2-specializer-bytes",
  "pds2-specializer-csn1",
@@ -3233,6 +3233,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pds2-specializer-bifrostlink"
+version = "0.3.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a9c28eeb982ff315a9ffaf7d4c98e5b482260ba132d33f9fbd7e565dde7ee61"
+dependencies = [
+ "anyhow",
+ "genco",
+ "pds2-core",
+ "pds2-specializer-bytes",
+ "pds2-specializer-protodef",
+ "sha3",
+]
+
+[[package]]
 name = "pds2-specializer-bits"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3877,6 +3891,10 @@ dependencies = [
  "futures",
  "hex",
  "iroh",
+ "pds2-build",
+ "pds2-specializer-bifrostlink 0.3.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "pds2-specializer-bytes",
+ "pds2-specializer-protodef",
  "rand 0.10.4",
  "serde",
  "serde_json",

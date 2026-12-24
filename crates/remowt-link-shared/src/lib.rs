@@ -30,7 +30,9 @@ pub mod pds_native;
 	unused_variables,
 	clippy::all
 )]
-pub mod generated;
+pub mod generated {
+	include!(concat!(env!("OUT_DIR"), "/remowt/mod.rs"));
+}
 
 #[derive(Clone, Copy, Serialize, Hash, Eq, Debug, PartialEq, Deserialize)]
 pub struct ConnId(pub uuid::Uuid);

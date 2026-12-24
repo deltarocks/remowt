@@ -2,13 +2,13 @@
   craneLib,
   remowt-agents-bundle,
   rofi,
+  src,
 }:
 let
   pname = "remowt-ssh";
 in
 craneLib.buildPackage {
-  inherit pname;
-  src = craneLib.cleanCargoSource ../.;
+  inherit pname src;
 
   cargoExtraArgs = "--locked -p ${pname}";
 

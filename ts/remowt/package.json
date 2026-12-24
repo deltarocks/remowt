@@ -12,7 +12,8 @@
 		".": "./mod.ts"
 	},
 	"scripts": {
-		"prepack": "raphus"
+		"generate": "rm -rf generated && ${PDS2:-bifrostlink-pds2} compile ../../crates/remowt-link-shared/schema/remowt.pds typescript --to generated",
+		"prepack": "pnpm run generate && raphus"
 	},
 	"dependencies": {
 		"@deltarocks/bifrostlink": "catalog:"

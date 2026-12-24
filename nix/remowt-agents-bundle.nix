@@ -3,6 +3,7 @@
   lib,
   pkgs,
   runCommandLocal,
+  src,
 }:
 let
   crateName = "remowt-agent";
@@ -20,7 +21,7 @@ let
     in
     craneLib.buildPackage (
       {
-        src = craneLib.cleanCargoSource ../.;
+        inherit src;
         pname = "${crateName}-${target}";
 
         cargoExtraArgs = "--locked -p ${crateName}";

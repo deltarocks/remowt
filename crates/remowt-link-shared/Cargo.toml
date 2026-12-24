@@ -22,3 +22,9 @@ uuid = { workspace = true, features = ["serde", "v4"] }
 
 futures.workspace = true
 iroh.workspace = true
+
+[build-dependencies]
+pds2-build.workspace = true
+pds2-specializer-bifrostlink.workspace = true
+pds2-specializer-bytes.workspace = true
+pds2-specializer-protodef.workspace = true
