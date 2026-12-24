@@ -1,0 +1,30 @@
+= Schemas
+:order: 1
+:description: The pds2 schema of the agent's services, generating Rust and TypeScript from it, and updating pds2
+
+`crates/remowt-link-shared/schema/remowt.pds` describes the services of the
+agent and the types they send. The code generated from it is not in the
+repository.
+
+Rust:: `crates/remowt-link-shared/build.rs` generates the codecs during the
+build.
+TypeScript:: `just generate` writes them to `ts/remowt/generated`. It runs the
+workspace's own pds2 compiler, `cmds/remowt-pds2`, with `cargo run`.
+`just test` and `pnpm pack` do this first.
+
+The generated code imports the pds2 runtime from the `pds` and `pds_native`
+modules next to it, which take it from bifrostlink.
+
+The flake package `remowt-ts` is `ts/remowt` with the generated code in place,
+for flakes that use the client from source.
+
+== Updating pds2
+
+A new pds2 version can change the schema language or the generated API:
+
+. Raise `pds2-build`, `pds2-cli`, `pds2-core` and the `pds2-specializer-*`
+  crates in `Cargo.toml` together, to the versions that the bifrostlink in use
+  has.
+. Adjust the schema to the new syntax.
+. Compare the bytes that the old and the new codecs write. Agents and clients
+  update at different times, so every message has to stay the same.

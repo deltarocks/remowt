@@ -1,0 +1,171 @@
+= Remote Windows
+:order: 4
+:description: Showing the windows of remote applications on the local desktop with remowt-ssh, what the viewer and the compositor tell each other, and what a remote application can and can't do
+
+[source,sh]
+----
+remowt-ssh ssh host
+----
+
+Applications started in this shell show their windows on the local desktop.
+The host needs nothing installed: `remowt-ssh` starts the
+xref:compositor.adoc[compositor] of the agent there. The compositor and its
+applications end with the shell.
+
+When that fails, or takes more than 10 seconds, the shell opens without it and
+the reason is in the journal of `remowt-ssh`. `--no-wayland` turns it off, and
+`--escalate` does too. `remowt-ssh local` only does it with `--wayland`.
+
+Without `remowt-ssh`, for example over a socket forwarded in another way:
+
+[source,sh]
+----
+remowt-agent compositor --windows /tmp/windows.sock -- kwrite
+remowt-viewer /tmp/windows.sock --host builder
+----
+
+Started this way, applications outlive the viewer. When a viewer connects again
+it gets all windows, and a new viewer replaces the current one.
+
+== On The Desktop
+
+* Titles start with the host, as `[builder] Untitled`. The desktop draws the
+  title bar, also around applications that draw their own, so that the host is
+  always visible. A desktop that draws no title bars, as GNOME, doesn't show it.
+* Menus are popups of the local desktop, which also decides where they fit.
+* Windows are drawn at the scale of the local desktop, including fractional
+  ones.
+* The keyboard layout is the local one, and follows when it is switched.
+* Moving, resizing, maximizing and closing work from the desktop and from the
+  application.
+
+== Video
+
+Windows are sent exactly as the application drew them. A part of a window is
+sent as video instead while it moves all the time, as a film, a game or fast
+scrolling, and
+
+* the link doesn't keep up with it, or
+* it would need more than 100 Mbit/s.
+
+So nothing is sent as video over a link that is fast enough. Changes that are
+smaller than 32 KiB per frame, as typing, are always exact, and so is
+everything outside of the moving part.
+
+When the part hasn't changed for 300 ms, it is sent again exactly. This happens
+in bands, so that a large picture doesn't hold up anything else.
+
+The codec is VP9, encoded and decoded on the processor by libvpx, with at most 4
+threads each. The rate follows the link: it falls when frames begin to
+wait, and rises again when they don't. Fine coloured details are blurred, since
+the video has a quarter of the colours. Windows that aren't opaque are never
+sent as video.
+
+== Clipboard
+
+Copying and pasting works in both directions, for text and everything else. The
+content is sent when an application pastes it, up to 64 MiB.
+
+[cols="1,3"]
+|===
+|Key |In a remote window
+
+|`Ctrl+Shift+V` |Lets the host read the local clipboard, until its content changes or another application was used
+|`Ctrl+Shift+C` |Puts what was copied in the remote window into the local clipboard
+|===
+
+The application gets these keys too. A terminal therefore copies and pastes at
+once. In other applications, copy as usual and then press `Ctrl+Shift+C`, or
+press `Ctrl+Shift+V` and then paste as usual. Applications that use the keys for
+something else, as the developer tools of browsers, do that as well.
+
+Without these keys, copying or pasting opens a xref:prompts.adoc[prompt]. Reading
+and replacing the local clipboard are asked about separately:
+
+[cols="1,3"]
+|===
+|Answer |Means
+
+|No |Not this time. For 5 seconds there is no further question
+|Yes |For 10 seconds
+|Yes for 5 minutes |
+|Yes until disconnect |
+|Only with Ctrl+Shift+V, or C |No, and no more questions. Only the keys work
+|===
+
+Some applications, among them those made with Qt, don't wait for the answer. In
+these, paste again after answering.
+
+A window that doesn't have the keyboard is refused without a question. The host
+learns the types of the clipboard's content, as `text/plain` or `image/png`,
+whenever one of its windows gets the keyboard.
+
+The primary selection, pasted with the middle button, isn't forwarded.
+
+== Protocol
+
+The messages are `remowt::window::Event`, from the compositor, and
+`remowt::window::Command`, from the viewer, in the
+xref:../development/schemas.adoc[schema]. Each is preceded by its length as a
+big-endian u32. Both sides start with `hello` and the oldest and newest version
+that they speak, and use the newest that both do. Without one they end the
+connection.
+
+For older peers to keep working, a message never changes after a release. A changed
+one gets a new tag, comes with a new version, and is only sent when that version is
+used.
+
+Windows:: The compositor announces a `toplevel` when the application asks for
+it, and again when its title or limits change. The application doesn't draw
+until the viewer answered with `configure`, so its first frame has the right
+size.
+Popups:: `popup` carries the rules by which the application wants it placed.
+The viewer lets its desktop place it and answers with `popup_placed`.
+Frames:: A `frame` holds the changed rectangles, each as zlib-compressed
+premultiplied BGRA. The viewer answers `frame_shown` once its desktop showed
+it. At most three frames of a window are unanswered; meanwhile the application
+isn't asked to draw, which also stops hidden windows. When a large frame took longer than
+half a second, it is only one.
+Video:: The viewer names the codecs it decodes in `codecs`, after its `hello`. A
+`frame` can then have a `video`: a rectangle with even sides, and the next
+picture for it. `start` begins a new video, which ends the one before. There are at
+most 8 at once. When the viewer can't decode one, it sends `codecs` without any,
+and gets exact frames from then on.
+Clipboard:: Each side tells the other the types of its `clipboard`. A paste sends
+`clipboard_wanted` with a number and a type, and the other side answers with
+`clipboard_content` of the same number, the last one empty.
+Sizes:: `size` is in logical pixels and `pixels` in those of the screen.
+Positions are fixed-point with 8 fractional bits, scales are in 120ths.
+
+== Trust
+
+A remote application can open windows and draw anything in them. It can't:
+
+* read the keyboard or the pointer outside its windows,
+* read or replace the clipboard without the user's consent,
+* see other windows or the screen,
+* hide its title: when it asks for fullscreen nothing happens, since that would
+  let it imitate the desktop, including a remowt prompt.
+
+The viewer unpacks what the host sends, in the process of `remowt-ssh`. Of this,
+zlib is written in Rust. Video is decoded by libvpx, which is C and has had
+security holes, as others of its kind. It therefore runs in a process of its own,
+which `remowt-ssh` starts from itself when the first video arrives. Before it reads
+anything of the host, that process gives up all files, its environment and, with
+seccomp, all system calls that aren't needed for computing. It gets data over the one
+socket it has, and writes pictures to memory that it shares with the viewer and
+can't resize. A host that takes it over can still draw wrong pictures and use the
+processor. An error, or no answer for 5 seconds, ends it, and windows are sent
+exactly from then on.
+
+The user can still make a window fullscreen with the shortcut or the window menu
+of the desktop. Such a window doesn't show its host.
+
+== Not Built Yet
+
+* Drag and drop, the primary selection, input methods.
+* Encoding and decoding video on the GPU.
+* X11 applications.
+* Bringing the windows back after `remowt-ssh` lost its link for longer than
+  xref:../agent/transports.adoc#_losing_the_link[a minute], or was closed.
+* Windows as the local desktop.

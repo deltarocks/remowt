@@ -1,0 +1,61 @@
+= Subprocesses
+:order: 2
+:description: Linked processes that die with their handle or link, detached processes that outlive it, and how both report their end
+
+`remowt::subprocess` has two services that start processes on the agent's
+machine. They differ in how long the process lives:
+
+[cols="1,2,2"]
+|===
+| |`Linked` |`Detached`
+
+|Lives until |Its handle is released or the link ends |It exits
+|`spawn` answers |A `Process` handle with `wait` and `kill` |An id for `status`, `wait`, `kill` and `list`
+|Stdin |A pipe or nothing |Nothing
+|Stdout and stderr |A pipe or nothing; stderr can be merged into stdout |Appended to a file, written to a FIFO, or nothing
+|===
+
+Both take the program, its arguments, the working directory and environment
+variables. The variables are added to the agent's environment, or replace it
+with `env_clear`.
+
+== Linked Processes
+
+A linked process is killed when the client releases its `Process` handle: when
+the handle is dropped in Rust, or disposed (`using`, `dispose()`) in
+TypeScript. The end of the link releases every handle. The link ends when stdio
+closes, when the `--path` client disconnects, or when a
+xref:transports.adoc[session] ends or is replaced. After the client of
+`--listen` disconnected, its handles are kept for
+xref:transports.adoc#_losing_the_link[some time], and work again when it is
+back.
+
+On Unix the process leads its own process group, and the whole group gets
+`SIGKILL`. Descendants die too, unless they left the group. On Linux the
+process also dies when the agent itself is killed (`PR_SET_PDEATHSIG`), but
+its descendants survive that.
+
+On Windows the process joins a job object, which kills everything in it when
+the handle is released or the agent ends. A child started before the process
+has joined the job escapes it.
+
+== Detached Processes
+
+A detached process outlives the link and the agent. After a reconnect to the
+same agent, a client finds it again by its id or through `list`. The agent
+forgets a process an hour after it exited, and all of them when it restarts;
+an unknown id is refused with `NoSuchProcess`.
+
+== Exit Status
+
+`wait` answers once the process has exited, with one of:
+
+* `code`: the exit code;
+* `signal`: the signal that ended it, on Unix;
+* `unknown`: the agent couldn't tell.
+
+`Detached.status` answers the same at once, or nothing while the process runs.
+
+`kill` sends a signal to the process alone, not to its group. On Windows any
+signal but 0 terminates the process. After the process has exited, `kill` does
+nothing.

@@ -1,0 +1,78 @@
+= Prompts
+:order: 2
+:description: What remowt asks the user, the remowt::prompt service, where a prompt is drawn, and what keeps a remote machine from forging one
+
+Remowt asks the user for sudo, ssh and polkit passwords, for confirmations such
+as the use of a gpg key, and shows messages.
+
+== Requests
+
+`remowt::prompt::Service` is served by the user's side:
+
+* `prompt_enum(prompt, variants)` answers the index of the chosen variant.
+* `prompt_text(prompt, echo)` answers the entered text. Without `echo` the text
+  is hidden.
+* `display_text(prompt, error)` answers when the user closes the message.
+
+They fail with `Cancelled` when the user cancels and with `InputFailed` when the
+prompt can't be shown. Cancelling the request closes the prompt.
+
+`prompt` is the same in all three:
+
+[cols="1,3"]
+|===
+|Field |What
+
+|`title` |What is asked for, as `Password`
+|`message` |Plain text, may have several lines
+|`details` |Labelled values, as `Fingerprint` and the fingerprint
+|`source` |Who asks, from the machine to the program
+|===
+
+All of it is plain text. There is no markup, and a value stays next to its
+label: line breaks in it are drawn as spaces.
+
+== Where A Prompt Is Drawn
+
+`remowt-ssh` hands a prompt to the local prompt daemon, `remowt-agent local-agent`,
+when that runs, and otherwise draws it itself. The daemon also answers polkit on
+the local machine.
+
+Prompts are drawn one at a time by each process. The next one waits until the
+current one is closed.
+
+A program that shows prompts in its own way, as a web page does, implements the
+`Prompter` trait or serves `remowt::prompt::Service`.
+
+== Keys
+
+[cols="1,3"]
+|===
+|Key |Does
+
+|Up, Down, Tab, Shift+Tab |Select a variant
+|Enter |Accept
+|Escape |Cancel, or close a message
+|Ctrl+V, Shift+Insert |Paste the first line of the clipboard
+|Ctrl+U |Clear the text
+|===
+
+Variants can also be clicked. Dead keys, compose sequences and input methods
+don't work.
+
+== Trust
+
+A remote machine controls the title, the message, the details and its own part
+of the source. It doesn't control:
+
+* *The start of the source.* `remowt-ssh` puts the name of the host in front of
+  what the agent sent.
+* *Everything outside the dialog.* The rest of the screen is dimmed and the
+  keyboard belongs to the prompt. A window of a remote application can do
+  neither. Without layer-shell the prompt is a normal window and this doesn't
+  hold.
+* *Characters that change the text around them.* Control characters and
+  characters that change the text direction are drawn as a replacement
+  character.
+
+The first variant is preselected, so a confirmation puts the refusal first.

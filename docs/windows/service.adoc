@@ -1,0 +1,77 @@
+= Windows Service
+:order: 2
+:description: Installing the agent as a Windows service, giving it a fixed share layout, and the layout maintenance commands
+
+[source,sh]
+----
+remowt-agent.exe service install --serial org.remowt.agent --log C:\Windows\Temp\remowt-service.log
+remowt-agent.exe service uninstall
+----
+
+`service install`, run as an administrator, installs this executable as the
+service `remowt-agent` and starts it. The service runs as LocalSystem and
+starts with Windows. It serves a privileged agent with a random id.
+
+It takes `--serial <name>` or `--pipe <name>`, and optionally `--log <file>`
+and the layout flags below. The flags are kept in the service's command line,
+`remowt-agent.exe service run ...`, which only the service control manager can
+run.
+
+When the service fails, Windows starts it again 5 seconds later. Stopping it
+ends the agent with its xref:../agent/subprocess.adoc[linked processes] and
+shells. `service uninstall` stops and removes the service.
+
+== Share Layout
+
+The service can show a host directory, shared over SMB, as a local directory
+of the guest. This is called a layout:
+
+* the _root_ is the guest directory;
+* the _backing_ is the SMB share, which the root shows through a bind link;
+* _owned_ directories are paths below the root that stay on the VM's disk.
+
+The layout comes from the host, or from flags at install time:
+
+* Without layout flags, the host sends it, see
+  xref:layout.adoc[Share Layout From The Host].
+* `--layout-root <dir> --layout-backing <dir>`, with one `--layout-owned
+  <name>` per owned directory, fix the layout.
+* `--share-server <host> --share-name <share> --share-user <user>`, with an
+  optional `--share-port <port>`, make the service map that share itself before
+  it links a fixed layout. The host sends only the secret.
+
+== Layout Watch
+
+While it has a layout, the service watches it, in its own process. The watch
+makes the bind links when it starts, and makes an owned directory again when it
+is deleted. When the watch cannot start or ends, the service starts it again 10
+seconds later.
+
+The service logs the events of the watch:
+
+[cols="1,3"]
+|===
+|Event |Meaning
+
+|`applied` |The bind links are in place. `kept` says they were there already.
+|`apply-failed` |The bind links could not be made.
+|`changed` |Something changed in an owned directory. Logged at debug level.
+|`remade` |An owned directory was made again. Changes made meanwhile were not reported, so list the directory again.
+|`share-lost` |The backing answers with an error.
+|`error` |Another failure, such as watching an owned directory.
+|===
+
+A crash in the bind link filter's library or in Windows' network client takes
+the service down with it. Windows then starts the service again.
+
+== Maintenance Commands
+
+These commands do one step of the service's work by hand and print JSON:
+
+* `prepare-volume --drive D` allows the bind link filter on the Dev Drive `D:`.
+  A change needs a restart of Windows.
+* `remove-layout --root <dir> --backing <dir>`, with one `--owned <name>` per
+  owned directory, removes the bind links of a layout. A running service with
+  that layout makes them again.
+* `unmap-share --server <host> --share <share> --user <user>`, with an optional
+  `--port <port>`, cancels the calling session's connection to the share.

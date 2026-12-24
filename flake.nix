@@ -18,16 +18,6 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     sbx-gvisor.url = "git+file:///home/lach/Projects/deltarocks/sbx-gvisor?ref=HEAD";
-    bifrostlink = {
-      url = "github:CertainLach/BifrostLink";
-      inputs = {
-        nixpkgs.follows = "nixpkgs";
-        flake-parts.follows = "flake-parts";
-        rust-overlay.follows = "rust-overlay";
-        crane.follows = "crane";
-        shelly.follows = "shelly";
-      };
-    };
   };
   outputs =
     inputs:
@@ -64,10 +54,8 @@
             packages =
               pkgs.callPackages ./nix {
                 inherit craneLib;
-                inherit (inputs'.bifrostlink.packages) bifrostlink-pds2;
               }
               // {
-                inherit (inputs'.bifrostlink.packages) bifrostlink-pds2;
                 inherit (inputs'.sbx-gvisor.packages) sbx-share;
               };
             checks.formatting = treefmt.check inputs.self;
@@ -77,7 +65,6 @@
                 rust
                 pkg-config
                 just
-                self'.packages.bifrostlink-pds2
               ];
               environment.REMOWT_AGENTS_DIR = "${self'.packages.remowt-agents-bundle}";
             };

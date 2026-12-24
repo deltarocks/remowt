@@ -1,0 +1,71 @@
+= TypeScript Client
+:order: 1
+:description: Linking to an agent from Deno with @deltarocks/remowt, calling its services and keeping a share mapped
+
+The package `@deltarocks/remowt` in `ts/remowt` lets a Deno program act as the
+agent's host. It is built on `@deltarocks/bifrostlink`.
+
+[source,ts]
+----
+import { Rpc } from '@deltarocks/bifrostlink';
+import { connectHost, remowt, rpcOptions, serveKeepalive, USER } from '@deltarocks/remowt';
+
+const rpc = new Rpc(USER, rpcOptions);
+serveKeepalive(rpc);
+const conn = await Deno.connect({ transport: 'unix', path: 'agent.sock' });
+const link = connectHost(rpc, conn);
+const agent = await link.connected();
+const fs = new remowt.fs.Service.Client(rpc.remote(agent));
+----
+
+`rpcOptions` has the address codec and the route policy that the Rust side
+uses. With it the host accepts routes only to its agents' plugins and ephemeral
+addresses, and forwards only within one connection.
+
+The services are `remowt.<namespace>.<Service>.Client` and `Server`, generated
+from the xref:../development/schemas.adoc[schema].
+
+== Connecting
+
+`connectHost(rpc, stream)` runs the host side of the
+xref:../agent/transports.adoc#_session_handshake[session handshake]. The stream
+can be QEMU's socket for a virtio-serial port, as above, or
+`Deno.connect({ transport: 'vsock', cid, port })`, which needs Deno's
+`--unstable-vsock`. `connectHost` owns the stream and closes it when the link
+ends.
+
+It returns a `HostLink`, which says hello again whenever the agent starts over:
+
+* `agent` is the address of the current agent, or `null`;
+* `connected()` waits for an agent, `waitFor(predicate)` for a certain one;
+* `onSession(listener)` calls the listener on every new session;
+* `close()` ends the link, and `closed` settles when it has ended. It rejects
+  with a `SessionVersionError` when the agent speaks another version of the
+  handshake.
+
+`serveKeepalive` answers the agent's
+xref:../agent/transports.adoc#_keepalive[pings], which keeps the log free of
+warnings about them.
+
+An agent over stdio needs no handshake. Add it with the address it was started
+with:
+
+[source,ts]
+----
+rpc.addDirect(agent, lengthPrefixed({ readable: child.stdout, writable: child.stdin }));
+----
+
+== Keeping A Share Mapped
+
+`keepShareMapped(rpc, link, secret, onResult)` sends the secret of a
+xref:../windows/layout.adoc[Windows share layout] to the current agent and
+again on every new session. It reports each answer to `onResult`, and returns a
+function that stops it.
+
+== Building The Package
+
+The repository root is a pnpm workspace. Dependency versions come from the
+catalog in `pnpm-workspace.yaml`, and Deno uses the `node_modules` that pnpm
+installs. `pnpm pack` and `pnpm publish` in `ts/remowt` build `dist` with
+raphus. To run the tests, see
+xref:../development/testing.adoc#_typescript_client[Testing].

@@ -1,0 +1,53 @@
+= Sound
+:order: 3
+:description: Playing the sound of remote applications on the local machine, what a remote host may ask of the local sound server, and which applications it works for
+
+[source,sh]
+----
+remowt-ssh ssh host
+----
+
+Applications started in this shell play on the local machine. `--no-sound` turns
+it off, and `--escalate` does too. Without a local sound server, or when the
+setup fails, the shell opens without it and the reason is in the journal of
+`remowt-ssh`.
+
+The local server is the one of `PULSE_SERVER`, if that is a unix socket, or
+`$XDG_RUNTIME_DIR/pulse/native`. That is PulseAudio, or PipeWire with its
+PulseAudio server.
+
+In the local mixer the applications are called `[host] name`.
+
+== What A Host May Do
+
+The connection of an application goes through a filter in `remowt-ssh`, which
+reads PulseAudio's protocol. A host can play sound, and:
+
+* pause, mute, end and change the volume of its own streams,
+* list the outputs with their names and properties,
+* learn when an output or the defaults change.
+
+Everything else is refused with `Access denied`, in particular:
+
+* recording, from a microphone or of what the outputs play,
+* listing microphones and the streams of other applications,
+* loading modules, and changing devices, their volume and the defaults,
+* choosing an output. The stream goes to the default one, and the user can move
+  it in the mixer.
+
+Of the properties of a stream only its names, icons and role are passed on, since
+others make the server load filters or connect the stream elsewhere. The answers
+don't contain the names of the local user and machine. Shared memory is switched
+off, as it can't cross the link.
+
+== Applications
+
+`PULSE_SERVER` tells applications where to play. `PIPEWIRE_REMOTE` points to
+nothing, so that applications that prefer PipeWire use PulseAudio instead of the
+speakers of the host.
+
+Applications that only know ALSA need its PulseAudio plugin on the host, and
+those that only know PipeWire or JACK are silent.
+
+The sound isn't compressed: stereo at 48 kHz with 16 bits takes 1.5 Mbit/s while
+it plays.

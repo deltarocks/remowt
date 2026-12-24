@@ -1,36 +1,5 @@
 {
   "nodes": {
-    "bifrostlink": {
-      "inputs": {
-        "crane": [
-          "crane"
-        ],
-        "flake-parts": [
-          "flake-parts"
-        ],
-        "nixpkgs": [
-          "nixpkgs"
-        ],
-        "rust-overlay": [
-          "rust-overlay"
-        ],
-        "shelly": [
-          "shelly"
-        ]
-      },
-      "locked": {
-        "lastModified": 1798073706,
-        "owner": "CertainLach",
-        "repo": "BifrostLink",
-        "rev": "a8a558c5749f9b96e5154f73bae4c3e6560f3ebb",
-        "type": "github"
-      },
-      "original": {
-        "owner": "CertainLach",
-        "repo": "BifrostLink",
-        "type": "github"
-      }
-    },
     "crane": {
       "locked": {
         "lastModified": 1789760033,
@@ -116,7 +85,6 @@
     },
     "root": {
       "inputs": {
-        "bifrostlink": "bifrostlink",
         "crane": "crane",
         "flake-parts": "flake-parts",
         "nixpkgs": "nixpkgs",

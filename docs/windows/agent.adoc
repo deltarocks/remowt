@@ -1,0 +1,42 @@
+= Agent On Windows
+:order: 1
+:description: Building remowt-agent.exe, the transports and services it has on Windows, and what it does not support
+
+[source,sh]
+----
+nix build .#remowt-agent-windows
+----
+
+This cross-builds a static `remowt-agent.exe` for `x86_64-pc-windows-gnu`,
+which needs only the DLLs that Windows ships.
+
+== Transports
+
+`remowt-agent.exe real-agent` serves the link over:
+
+* stdio, without a flag;
+* `--pipe <name>`: the named pipe `\\.\pipe\<name>`. Only local clients can
+  connect, one at a time: a new connection replaces the current one. The pipe's
+  ACL admits only SYSTEM, the Administrators and the pipe's owner
+  (`D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)`), so other local users can't take
+  the session over;
+* `--serial <name>`: the virtio-serial port `\\.\Global\<name>`, opened again
+  after an error. The Windows driver doesn't report that a host left, so the
+  session ends through the xref:../agent/transports.adoc#_keepalive[keepalive],
+  15 seconds after the last bytes from the host, or when the next host says
+  hello.
+
+`--path`, `--listen` and `--vsock` fail on Windows.
+
+Under Windows' OpenSSH, closing the SSH session ends every process it started,
+including detached ones.
+
+== Differences From Unix
+
+* `pty` runs shells through ConPTY, see
+  xref:../agent/shells.adoc#_windows[Shells].
+* `subprocess` terminates the process on any signal but 0.
+* `systemd` and `nix_daemon` are not served.
+* `forward.connect_unix` fails.
+* There is no polkit agent, and there are no askpass, editor and gateway
+  helpers.

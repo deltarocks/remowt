@@ -1,0 +1,93 @@
+= Compositor
+:order: 3
+:description: Running applications in the agent's compositor and showing them over VNC, how it places windows, what it sends to viewers, and what it doesn't do yet
+
+`remowt-agent compositor` is a Wayland compositor without a screen. Applications run
+in it on their own machine. It shows them on one screen over VNC, described
+here, or each window on its own as a xref:windows.adoc[remote window].
+
+[source,sh]
+----
+remowt-agent compositor --vnc /run/user/1000/apps.sock --size 1280x800 -- foot
+----
+
+`--vnc`:: The unix socket to serve VNC on. A socket left by an earlier run is
+replaced.
+`--windows`:: The unix socket for `remowt-viewer`, instead of `--vnc`.
+`--size`:: The size of the screen, `1280x800` by default. It doesn't change
+while the compositor runs.
+`--gpu`:: What applications draw with: a device as `/dev/dri/renderD129`, `none`, or
+`auto`, the default, for the first AMD card. See <<GPU>>.
+Command:: Runs with `WAYLAND_DISPLAY` set, and the compositor ends when it does.
+Without a command the compositor prints the name of its display and runs until
+it is killed.
+
+It is part of the agent and needs nothing installed on the machine. It uses the
+keyboard layouts of the machine where it finds them, and otherwise a built-in US
+one. On Linux building the agent needs libxkbcommon, pixman and libvpx; the flake
+links them statically.
+
+== Access
+
+Only the owner of the socket can connect. There is no password: whoever
+connects can type and click in the applications.
+
+== Windows
+
+* A window fills the screen. Dialogs and windows with a fixed size are centered.
+* A new window comes to the front. When it closes, the one below gets the
+  keyboard.
+* `Alt+Esc` brings the lowest window to the front.
+* Applications are asked not to draw title bars, but GTK draws them anyway.
+
+== Drawing
+
+The screen is drawn on the CPU, only where windows changed, and only when a
+viewer waits for a frame. A slow viewer therefore gets fewer frames instead of
+old ones, and slows the animations of the applications down. Without viewers
+applications are told to draw once a second.
+
+[[GPU]]
+=== GPU
+
+Applications draw with the GPU of their machine, over OpenGL or Vulkan, when it
+is an AMD card. Otherwise OpenGL falls back to software rendering, and Vulkan
+applications need a software driver as lavapipe.
+
+The compositor uses no library of the driver, so it works from the static
+binary. It asks the kernel to let the card's copy engine (SDMA) copy the changed
+rows of each frame into the system's memory, and draws from there. Applications
+are only offered linear buffers.
+
+[cols="1,3"]
+|===
+|GPU |Works
+
+|AMD, driver `amdgpu` |Yes, chosen by `auto`. Needs SDMA 4 or later, which came with Vega
+|Intel, others |Only when named with `--gpu`, untested. The processor reads the buffer. That is slow when it is in the memory of a card
+|NVIDIA's own driver |No
+|===
+
+An application may draw with another card than the one chosen, as with `DRI_PRIME`.
+`LIBGL_ALWAYS_SOFTWARE=1` makes an OpenGL application draw without the GPU.
+
+== VNC
+
+[cols="1,3"]
+|===
+|Feature |Support
+
+|Encodings |ZRLE, or raw for viewers without it
+|Colours |32 bits per pixel only
+|Keyboard |Scan codes, as QEMU's extended key events. A viewer that only sends key symbols can't type
+|Mouse |Three buttons and the wheel. The viewer draws the cursor
+|===
+
+The keyboard layout is the one of the compositor, not of the viewer. Set it with
+`XKB_DEFAULT_LAYOUT` and the other `XKB_DEFAULT_` variables of libxkbcommon.
+
+== Not Built Yet
+
+* Clipboard between the VNC viewer and the applications.
+* Resizing the screen from the VNC viewer.
+* X11 applications.

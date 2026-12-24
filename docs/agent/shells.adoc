@@ -1,0 +1,82 @@
+= Shells
+:order: 3
+:description: Opening interactive shells with remowt::pty, resizing and waiting for them, and how everything they started ends with them
+
+`remowt::pty` runs a program in a terminal on the agent's machine and connects
+the terminal to a pipe. It is served on Linux and Windows.
+
+* `open_shell(tunnel, term, cols, rows)` opens the default shell in the home
+  directory.
+* `open_shell_with(tunnel, spec)` also sets the program with its arguments,
+  the working directory and environment variables, which are added to the
+  agent's.
+
+What the spec leaves out has a default:
+
+[cols="1,2,2"]
+|===
+| |Linux |Windows
+
+|Program |`$SHELL`, or `/bin/sh` |`%ComSpec%`, or `cmd.exe`
+|Working directory |`$HOME` |`%USERPROFILE%`
+|===
+
+Both requests answer a `Shell` handle:
+
+* `resize(cols, rows)` changes the size of the terminal. It fails with
+  `ShellEnded` once the shell has ended.
+* `wait()` answers how the shell ended, as an
+  xref:subprocess.adoc#_exit_status[exit status]. It waits while the shell runs
+  and can be called again afterwards.
+
+== End Of A Shell
+
+A shell ends when its program exits, when the client closes the pipe or
+releases the handle, and when the link or the agent ends. With `--listen` it
+outlives a xref:transports.adoc#_losing_the_link[lost link] for some time.
+Everything the shell started ends with it, including background jobs.
+
+A shell that ended because its client left reports `SIGKILL` on Linux and exit
+code 1 on Windows.
+
+== Linux
+
+Killing the shell's process group would miss background jobs, `setsid`
+programs and daemons. The agent therefore runs each shell under a guard, which
+is the agent's own executable started as the hidden command
+`remowt-agent pty-guard <tty> -- <program> <args>...`.
+
+The guard is a child subreaper (`PR_SET_CHILD_SUBREAPER`): a process whose
+parent dies anywhere below the shell is adopted by the guard rather than by
+init, so the whole tree stays below it.
+
+The guard ends the tree when:
+
+* the shell exits;
+* its stdin, a pipe from the agent, closes, because the client left or the
+  agent died;
+* it gets `SIGTERM`, `SIGHUP` or `SIGINT`.
+
+To end the tree, it sends `SIGKILL` to its children and reaps one, and repeats
+that until it has none left. The children of a killed process are adopted by
+the guard and killed in the next round. A child can only be reaped by the
+guard, so its pid is not reused in between. The guard then exits as the shell
+did, with the same code or signal, which is what `wait` reports.
+
+Limits:
+
+* Processes started by another service on the shell's behalf, for example with
+  `systemd-run`, are not below the guard and keep running.
+* Without a readable `/proc/self/task/*/children` the guard only kills the
+  shell's process group.
+
+== Windows
+
+The shell runs on a pseudo console (ConPTY), which needs Windows 10 1809 or
+later. This also works from the xref:../windows/service.adoc[service] in
+session 0. The console host sends VT sequences for what the terminal should
+show, not the exact bytes that the shell wrote.
+
+The shell starts suspended, joins a job object of its own and only then runs,
+so nothing it starts can escape the job. Terminating the job ends the whole
+tree.

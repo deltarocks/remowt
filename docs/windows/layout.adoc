@@ -1,0 +1,154 @@
+= Share Layout From The Host
+:order: 3
+:description: Sending a layout and the share secret to the Windows service, what it keeps, and how it maps the share and recovers from errors
+
+A service installed without layout flags has no
+xref:service.adoc#_share_layout[layout] until the host sends one. This suits a
+base image, which doesn't know the project it will run:
+
+[source,sh]
+----
+C:\sbx\remowt-agent.exe service install --serial org.remowt.agent --log C:\Windows\Temp\remowt-service.log
+----
+
+The host talks to `remowt::guest::Service`. Only the host itself may call it;
+anyone else gets `NotHost`. Both requests answer the mapped root once the share
+is mapped and the bind link is in place:
+
+`configure_share { root, backing { server, port, share, user }, owned, secret }`::
+Sets the layout and the secret. `root` is the guest directory, such as
+`D:\ws\project`. The backing is `\\server\share`, on `port` or 445. `owned` are
+paths relative to the root, separated by `/` or `\`.
+`map_share { secret }`::
+Sends the secret for the layout that the service has, from the host or from
+flags. It fails with `NoShare` when there is none.
+
+Both fail with `MapFailed` when the share cannot be mapped, or when the bind
+link is not in place within 90 seconds of the map.
+
+A service with a layout from flags accepts `configure_share` only for that same
+layout. An agent that doesn't run as the service answers `NoShare` to both.
+
+== Checks
+
+The service checks the whole request before it acts, and answers
+`InvalidLayout` with the reason when a check fails:
+
+* `root` is an absolute path at least one level below a drive letter, of at
+  most 240 characters. It has no UNC or `\\?\` prefix, no `.`, `..` or empty
+  components, and no reserved device names or characters that Windows refuses.
+  It is not under `Windows`, `Program Files`, `ProgramData` or another system
+  directory.
+* There are at most 64 owned paths, all relative, none equal to or inside
+  another.
+* `server` is an IPv4 address or a host name, `port` is not 0, and `share` and
+  `user` are valid SMB names.
+* `secret` has 1 to 1024 bytes and no NUL.
+
+== Changing The Layout
+
+What `configure_share` does depends on what the service already has:
+
+* Same layout and same secret: it answers the root at once.
+* Same layout and another secret: it maps the share with the new secret, as
+  `map_share` does.
+* Another layout: it stops the watches, removes the old bind links, unmaps the
+  old share, and then maps and links the new one.
+
+== After A Restart
+
+The service keeps the layout in `%ProgramData%\remowt\share-layout.json`. The
+file and its directory are writable by SYSTEM and Administrators only, and the
+service ignores a file that someone else owns or can write to.
+
+The secret is never written to disk, nor put on a command line or in the
+environment. After a restart the host has to send it again;
+`keepShareMapped` in the xref:../client/typescript.adoc[TypeScript client]
+does so on every new session.
+
+Until then the service protects the root of the kept layout. The layout watch
+starts at once and denies Everyone the right to create files and directories in
+the root, so that writes meant for the share fail rather than land on the VM's
+disk.
+
+== Mapping The Share
+
+An SMB mapping holds only in the logon session that made it, so the service
+maps the share in its own session. The layout watch starts after the first
+successful map, or at once with a kept layout.
+
+A new secret replaces the previous one immediately, even while a map with the
+old one is still running. When a map fails, the OS error code decides what
+happens next:
+
+[cols="1,3"]
+|===
+|Code |Reaction
+
+|1219, the share is connected with another password
+|The service cancels the connection and maps once more. Windows reports this
+without asking the server.
+
+|1326 or 86, wrong password
+|The service tries this password again every 65 seconds. If the host sends it
+again 30 seconds or more after the rejection, it is tried at once; sooner, the
+request fails at once.
+
+|1909, account locked out
+|The service waits 62 seconds, then tries the newest password once.
+
+|Any other, or a timeout
+|The service tries again after 10 seconds.
+|===
+
+The intervals follow from the server and from Windows. More than 60 seconds
+between tries never builds up the server's lockout count, more than 30 seconds
+gets past Windows' cache of the failure, and a lockout ends 60 seconds after
+the last counted failure. Trying a rejected password again covers one that was
+changed back on the server.
+
+=== Maps That Hang
+
+A map or unmap that takes more than 30 seconds counts as failed. Windows can't
+stop such a call, so its thread is left to end on its own, and its outcome is
+logged when it does.
+
+While the call runs, the service doesn't map with that password again and
+answers a request with it with an error at once. Other passwords are not
+affected. A server that accepts connections but never answers thus holds at
+most one thread per password.
+
+== When The Share Is Lost
+
+The layout watch checks the backing every 5 seconds and reports `share-lost`
+when the backing answers with an error that is not transient. A check that
+hangs reports nothing: a share that doesn't answer is waited for. The bind link
+stays in place, and opening files through it fails with the share's error.
+
+The service reacts by the code of the error:
+
+* 1326, 86 and 1909: it cancels the connection, whose reconnects would keep
+  failing to log on, and continues as in the table above.
+* Any other: it maps again with the same password, at most every 10 seconds.
+
+A report is ignored when its check began before the last successful map, or when
+it arrives while a map or cancel is running, since it may describe the state
+before the map.
+
+When the watch cannot apply the layout, it reports `apply-failed` and tries
+again. After a credential error it waits 60 seconds first; a successful map
+ends that wait.
+
+== Seeing Host Edits
+
+Windows caches file metadata, directory listings and missing names of a share
+for up to 10 seconds, so a build started right after an edit on the host could
+miss it. A completed change notification makes Windows drop these entries for
+the watched tree. The service therefore keeps a `ReadDirectoryChangesW` watch
+over the whole backing, only for this effect. The share's server has to report
+changes made on the host.
+
+A watch that fails is opened again after 10 seconds, and every map opens a new
+one. Before a map or a cancel the service closes the watch and waits up to 5
+seconds for that, because an open handle keeps the old connection alive and a
+map with another password would fail with 1219.

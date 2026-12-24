@@ -1,0 +1,116 @@
+= Testing
+:order: 2
+:description: Running the tests, also against agents in Linux and Windows VMs
+
+[source,sh]
+----
+pnpm install
+just test
+----
+
+This runs the Rust tests and the TypeScript client's tests, the latter against
+an agent over stdio. Tests that need a VM are skipped unless the variables
+below are set. Run all commands from the repository root.
+
+== Linux VM
+
+[source,sh]
+----
+export REMOWT_GUEST_RIG=$(nix build --no-link --print-out-paths .#remowt-guest-rig)
+export REMOWT_GUEST_AGENT=$(nix build --no-link --print-out-paths .#remowt-agents-bundle.perArch.x86_64)/bin/remowt-agent
+cargo test -p remowt-agent --test guest_vm
+----
+
+The rig is a kernel and an initramfs with busybox and the virtio modules. The
+test adds the static agent to it, boots it in QEMU, and checks virtio-serial
+and vsock, host reconnects and an agent restart. It needs `qemu-system-x86_64`,
+`/dev/kvm` and `/dev/vhost-vsock`.
+
+== Windows VM
+
+The VM comes from the `sbx-win-vm` recipe of https://github.com/deltarocks/dodonest-gvisor[dodonest-gvisor] and has to be running
+with `run --serial <dir>/run/agent.sock`:
+
+[source,sh]
+----
+export SBX_WIN_VM=<sbx-win-vm>
+export SBX_WIN_VM_DIR=<dir>
+export SBX_WIN_VM_SERIAL=<dir>/run/agent.sock
+export REMOWT_WINDOWS_AGENT=$(nix build --no-link --print-out-paths .#remowt-agent-windows)/bin/remowt-agent.exe
+export REMOWT_WINDOWS_RELAY=$(nix build --no-link --print-out-paths .#remowt-agent-windows.pipeRelay)/bin/pipe_relay.exe
+cargo test -p remowt-agent --test windows_vm -- --test-threads=1
+----
+
+The test copies the agent to `C:\sbx` and the relay to `C:\Windows\Temp`. It
+checks stdio, the named pipe and its ACL, the virtio-serial port, and the
+service: its start, its restart after a crash, its stop and its removal.
+
+`pipe_relay`, an example of remowt-agent, connects the test to the named pipe
+over SSH. PowerShell can't do that: under Windows' OpenSSH the console streams
+of a .NET program carry only the first chunk.
+
+A failed run can leave the service `remowt-agent` installed. The next run
+removes it, as does `sc.exe delete remowt-agent`.
+
+To check that the service starts with Windows, run the test with
+`REMOWT_SERVICE_KEEP=1`, which leaves the service installed, then `stop` and
+`run` the VM, and run the test `the_installed_service_started_with_windows`
+with `REMOWT_SERVICE_AFTER_BOOT=1`.
+
+== TypeScript Client
+
+[source,sh]
+----
+just generate
+cargo build -p remowt-agent
+deno test --allow-run --allow-read --allow-write --allow-env --allow-net ts/remowt/
+----
+
+Without a VM this checks the address codec and the route policy against the
+bytes of the Rust side, the handshake against a scripted agent, and the client
+against the agent over stdio. With the variables of the Linux VM it also runs
+over virtio-serial and vsock, and with those of the Windows VM over
+virtio-serial, the named pipe and ConPTY shells.
+
+== Windows Share
+
+The tests of the xref:../windows/layout.adoc[share layout] are among those of
+the TypeScript client and use the variables of the Windows VM. Run each on a
+freshly booted VM, selected by a filter:
+
+[source,sh]
+----
+deno test --allow-run --allow-read --allow-write --allow-env --allow-net \
+  --filter "/maps its share from/" ts/remowt/windows.test.ts
+----
+
+[cols="1,2"]
+|===
+|Filter |Checks
+
+|`/maps its share from/`
+|A server that never answers, a wrong password, the mapped share, service
+restarts, and an outage of the server with and without a restart.
+
+|`/password changes/`
+|A changed server password, with the new one sent at once and sent 75 seconds
+later.
+
+|`/only once the link is made/`
+|That requests wait for the bind link, that the unlinked root refuses new files
+and directories, and a service restart with the server down.
+
+|`/takes its layout from the host/`
+|`configure_share` with a first and a second layout, a map that hangs, a restart
+with the kept layout and no secret, and `prepare-volume`.
+|===
+
+Each test cleans up the VM at the end, and checks that no process command line
+in the guest and no `sbx-share` command line on the host held a password.
+
+The tests serve a scratch directory with `sbx-share` on host port 8447, built
+from the `dodonest-gvisor` input of the flake.
+
+* `SBX_SHARE` runs another `sbx-share` instead. It has to support `--state-dir`
+  and `--watch-host`.
+* `REMOWT_SHARE_LOG_DIR` is a directory in which to keep the service's log.

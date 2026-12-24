@@ -1,0 +1,76 @@
+= GPG
+:order: 2
+:description: Signing and decrypting in a remote shell with the local GnuPG keys, what is confirmed, what the host gets to know, and what doesn't work
+
+[source,sh]
+----
+remowt-ssh ssh host
+jj sign
+----
+
+`gpg` in this shell uses the keys of the local machine. Git, Jujutsu and
+everything else that runs `gpg` from `PATH` need no configuration. The secret
+keys stay with the local gpg-agent, which does the signing and decrypting and
+asks for the passphrase or the PIN of a smartcard on the local desktop.
+
+`--no-gpg` turns it off, and `--escalate` does too. Without secret keys on the
+local machine, without `gpg` on the host, or when the setup takes more than 10
+seconds, the shell opens without it and the reason is in the journal of
+`remowt-ssh`.
+
+== Confirmation
+
+Every signature and every decryption opens a xref:../display/prompts.adoc[prompt]
+with the host, the key and its fingerprint:
+
+[cols="1,3"]
+|===
+|Answer |Allows
+
+|No |Nothing. `gpg` reports that the operation was cancelled
+|Yes |This one
+|Yes for 5 minutes |This key and operation for 5 minutes
+|Yes until disconnect |This key and operation until the shell ends
+|===
+
+Signing and decrypting are remembered separately, and for each key.
+
+The prompt can't show what is signed: gpg-agent, and therefore `remowt-ssh`,
+only gets a hash of it. A host that is allowed to sign for 5 minutes can sign
+anything in that time.
+
+== In The Shell
+
+The directory with a `gpg` and a `gpgconf` in front of the others in `PATH` is
+temporary. They run the programs of the host with a GnuPG home that is made for
+the shell and removed with it. It has:
+
+* the public keys that belong to the local secret keys, and their owner trust,
+* the public keys and the owner trust of the user on the host. Where both sides
+  have an owner trust for a key, the local one counts.
+
+The user's own GnuPG home on the host and its gpg-agent aren't touched. Trust
+and keys that are changed in the shell are lost with it.
+
+== What A Host May Do
+
+Its `gpg` reaches the restricted socket of the local gpg-agent, through a filter
+in `remowt-ssh` that knows only the requests needed to sign and to decrypt, and
+answers all others with `Forbidden`. A host can't export, delete, create or
+unlock keys, change their passphrase, or manage a smartcard. The text
+in the window of pinentry comes from the local keyring, not from the host.
+
+The host learns the user ids, public keys and owner trust of the local secret
+keys, and can ask for the serial number of an inserted smartcard. It doesn't get
+the other public keys of the local keyring.
+
+== What Doesn't Work
+
+* The secret keys of the user on the host. Run its `gpg` by its full path, or
+  use `--no-gpg`.
+* Programs that run `gpg` by its full path, such as Git with an absolute
+  `gpg.program`, and shells whose startup files set `PATH` anew.
+* Managing a smartcard, for example with `gpg --card-status`.
+* Versions of `gpg` on the host that need other requests. The filter was made
+  from what version 2.4.9 sends.
+* Passing the keys on from the shell to a further host.

@@ -1,0 +1,96 @@
+= Display Architecture
+:order: 1
+:description: How remowt draws prompts and shows the windows of remote applications, and which parts are shared across desktops
+
+Remowt draws on the user's screen for two reasons: to ask the user something
+on behalf of a remote machine, and to show the windows of applications that run
+there. Both need the same few things from the local desktop: a surface, a way to
+draw on it, and its input.
+
+[cols="1,3,1"]
+|===
+|Part |What |Status
+
+|xref:prompts.adoc[Prompts] |Passwords, confirmations and messages, drawn by remowt itself |Built, on Wayland
+|xref:compositor.adoc[Compositor] |A Wayland compositor without a screen, running next to the applications |Built, as a program of its own
+|VNC output |The compositor's screen over VNC |Built, all windows on one display
+|xref:windows.adoc[Window protocol and viewer] |The compositor's windows as windows of the local desktop |Built, on Wayland
+|GPU buffers and video |AMD SDMA buffer copies and CPU VP9 video encoding |Built
+|Windows |Prompts and viewer on Windows |Planned
+|===
+
+== The Whole Picture
+
+[mermaid]
+----
+flowchart LR
+  subgraph remote [Remote machine]
+    app[Application] -->|Wayland| comp[Compositor]
+    agent[Agent]
+  end
+
+  subgraph local [Local machine]
+    viewer[Viewer] --> desktop[Wayland or Windows desktop]
+    prompt[Prompter] --> ui[remowt-ui] --> desktop
+  end
+
+  comp -->|window protocol| viewer
+  comp -->|VNC| vnc[VNC viewer]
+  agent -->|prompts| prompt
+----
+
+== remowt-ui
+
+`crates/remowt-ui` opens a surface, gives a program pixels to draw on, and
+passes it the input. The program implements `App` and knows nothing about the
+desktop it runs on.
+
+Prompts use it. The viewer, `crates/remowt-viewer`, has a Wayland backend of its
+own, since it passes raw keys and pixels on and has nothing to draw or lay out;
+it shares only the buffers.
+
+[cols="1,2,2"]
+|===
+|Surface |Wayland |Windows (planned)
+
+|Prompt |Layer-shell overlay with exclusive keyboard, or a normal window where the desktop has no layer-shell |Topmost window
+|===
+
+It draws on the CPU and is written in Rust without C libraries. The agent shows
+prompts too when it runs as the local prompt daemon, and the agent is a static
+musl binary that can't load libraries of the desktop.
+
+winit is not used on Wayland, because it has no layer-shell.
+
+== Compositor
+
+The compositor runs on the machine of the applications, not on the user's. It
+is built on Smithay, which needs unix sockets and file descriptors shared with
+the applications, so it only has to run on Linux. The viewers receive windows,
+pixels and events, and need no Wayland.
+
+* It is part of the agent's binary, so that it is on every host, but runs as a
+  process of its own: a crash in it or its C libraries leaves the agent running.
+* A static binary can't load the GPU drivers of the machine. Applications use
+  them, and the compositor only copies the result, through the kernel.
+* Applications keep their display while no viewer is connected.
+* Remote applications never talk to the user's own compositor. They reach only
+  the protocols that this one offers.
+* It draws only when a viewer waits for a frame, so a slow link skips frames and
+  doesn't queue them.
+
+Every window shown on the local desktop carries the name of the machine it
+comes from, because a remote application can draw anything in it, including a
+copy of a remowt prompt.
+
+== Why Not waypipe
+
+https://gitlab.freedesktop.org/mstoeckl/waypipe[waypipe] forwards the Wayland
+protocol to a compositor on the user's machine. Windows and VNC viewers have
+none, so each would need a compositor on the client that understands waypipe's
+protocol, as https://github.com/wszqkzqk/waypane[waypane] has. An application
+would also lose its display with the link.
+
+Waypipe has GPU buffers and video encoding finished, and could become an
+optional path between two Wayland desktops. It is GPL-3.0-or-later and remowt
+is MIT, so it would run as a separate program.

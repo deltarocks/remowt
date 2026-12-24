@@ -15,7 +15,7 @@ remowt-plugin = { version = "0.1.9", path = "crates/remowt-plugin" }
 remowt-polkit-shared = { version = "0.1.9", path = "crates/polkit-shared" }
 remowt-ui-prompt = { version = "0.1.9", path = "crates/remowt-ui-prompt" }
 
-bifrostlink = { version = "0.6.8", path = "../../../build/bifrostlink/crates/bifrostlink" }
+bifrostlink = "0.6.8"
 
 iroh = { version = "1.0.0", features = ["unstable-custom-transports"] }
 
@@ -28,6 +28,8 @@ futures = "0.3.31"
 hex = "0.4.3"
 nix = { version = "0.31.2", features = ["fs", "user"] }
 pds2-build = "0.1.1"
+pds2-cli = "0.4.5"
+pds2-core = "0.4.5"
 pds2-specializer-bifrostlink = "0.3.5"
 pds2-specializer-bytes = "0.3.5"
 pds2-specializer-protodef = "0.3.5"
