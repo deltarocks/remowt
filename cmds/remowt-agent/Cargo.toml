@@ -30,6 +30,7 @@ zbus = { workspace = true, features = ["tokio"] }
 zbus_polkit = { workspace = true, features = ["tokio"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+remowt-compositor.workspace = true
 tokio-vsock.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -47,5 +48,12 @@ windows-sys = { workspace = true, features = [
 [dev-dependencies]
 base64.workspace = true
 camino.workspace = true
+flate2.workspace = true
 remowt-guestfs.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+remowt-video.workspace = true
+remowt-viewer.workspace = true
+wayland-client.workspace = true
+wayland-protocols = { workspace = true, features = ["client", "staging"] }

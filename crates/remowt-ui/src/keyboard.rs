@@ -15,7 +15,7 @@ use crate::Input;
 const MAX_KEYMAP: u32 = 4 << 20;
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Pressed {
+pub enum Pressed {
 	Input(Input),
 	Paste,
 }
@@ -25,7 +25,7 @@ struct Repeat {
 	at: Instant,
 }
 
-pub(super) struct Keyboard {
+pub struct Keyboard {
 	table: Option<LookupTable>,
 	components: Components,
 	delay: Duration,
@@ -33,8 +33,14 @@ pub(super) struct Keyboard {
 	repeat: Option<Repeat>,
 }
 
+impl Default for Keyboard {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
 impl Keyboard {
-	pub(super) fn new() -> Self {
+	pub fn new() -> Self {
 		Self {
 			table: None,
 			components: Components::default(),
@@ -44,14 +50,14 @@ impl Keyboard {
 		}
 	}
 
-	pub(super) fn keymap(&mut self, fd: OwnedFd, size: u32) {
+	pub fn keymap(&mut self, fd: OwnedFd, size: u32) {
 		match read_keymap(fd, size) {
 			Ok(keymap) => self.load(&keymap),
 			Err(e) => error!("reading the keymap failed: {e}"),
 		}
 	}
 
-	fn load(&mut self, keymap: &[u8]) {
+	pub fn load(&mut self, keymap: &[u8]) {
 		let mut diagnostics: Vec<Diagnostic> = Vec::new();
 		match Context::default().keymap_from_bytes(&mut diagnostics, None, keymap) {
 			Ok(keymap) => self.table = Some(keymap.to_builder().build_lookup_table()),
@@ -59,7 +65,7 @@ impl Keyboard {
 		}
 	}
 
-	pub(super) fn modifiers(&mut self, pressed: u32, latched: u32, locked: u32, group: u32) {
+	pub fn modifiers(&mut self, pressed: u32, latched: u32, locked: u32, group: u32) {
 		self.components.mods_pressed = ModifierMask(pressed);
 		self.components.mods_latched = ModifierMask(latched);
 		self.components.mods_locked = ModifierMask(locked);
@@ -67,7 +73,7 @@ impl Keyboard {
 		self.components.update_effective();
 	}
 
-	pub(super) fn repeat_info(&mut self, rate: i32, delay: i32) {
+	pub fn repeat_info(&mut self, rate: i32, delay: i32) {
 		self.interval = u32::try_from(rate)
 			.ok()
 			.filter(|rate| *rate > 0)
@@ -75,7 +81,7 @@ impl Keyboard {
 		self.delay = Duration::from_millis(u64::try_from(delay).unwrap_or_default());
 	}
 
-	pub(super) fn press(&mut self, key: u32) -> Vec<Pressed> {
+	pub fn press(&mut self, key: u32) -> Vec<Pressed> {
 		let repeats = self
 			.table
 			.as_ref()
@@ -89,19 +95,19 @@ impl Keyboard {
 		self.look_up(key)
 	}
 
-	pub(super) fn release(&mut self, key: u32) {
+	pub fn release(&mut self, key: u32) {
 		self.repeat.take_if(|repeat| repeat.key == key);
 	}
 
-	pub(super) fn leave(&mut self) {
+	pub fn leave(&mut self) {
 		self.repeat = None;
 	}
 
-	pub(super) fn next_repeat(&self) -> Option<Instant> {
+	pub fn next_repeat(&self) -> Option<Instant> {
 		self.repeat.as_ref().map(|repeat| repeat.at)
 	}
 
-	pub(super) fn repeated(&mut self) -> Vec<Pressed> {
+	pub fn repeated(&mut self) -> Vec<Pressed> {
 		let now = Instant::now();
 		let (Some(repeat), Some(interval)) = (&mut self.repeat, self.interval) else {
 			return Vec::new();
@@ -112,6 +118,26 @@ impl Keyboard {
 		repeat.at = now + interval;
 		let key = repeat.key;
 		self.look_up(key)
+	}
+
+	/// The character of a key pressed together with Control, whatever the layout, and whether Shift
+	/// is held too.
+	pub fn control(&self, key: u32) -> Option<(char, bool)> {
+		let mods = self.components.mods;
+		if !mods.contains(ModifierMask::CONTROL) {
+			return None;
+		}
+		let character = self
+			.table
+			.as_ref()?
+			.lookup(self.components.group, mods, Keycode::from_evdev(key))
+			.with_ctrl_transform(false)
+			.into_iter()
+			.find_map(|props| props.char())?;
+		Some((
+			character.to_ascii_lowercase(),
+			mods.contains(ModifierMask::SHIFT),
+		))
 	}
 
 	fn look_up(&self, key: u32) -> Vec<Pressed> {

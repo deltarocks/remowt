@@ -1,19 +1,18 @@
 use std::fs::File;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nix::fcntl::OFlag;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-use nix::sys::memfd::{MFdFlags, memfd_create};
 use nix::unistd::pipe2;
 use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalList, registry_queue_init};
 use wayland_client::protocol::{
-	wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_data_device_manager::WlDataDeviceManager,
-	wl_data_offer::WlDataOffer, wl_seat::WlSeat, wl_shm, wl_shm::WlShm,
-	wl_subcompositor::WlSubcompositor, wl_subsurface::WlSubsurface, wl_surface::WlSurface,
+	wl_compositor::WlCompositor, wl_data_device_manager::WlDataDeviceManager,
+	wl_data_offer::WlDataOffer, wl_seat::WlSeat, wl_shm::WlShm, wl_subcompositor::WlSubcompositor,
+	wl_subsurface::WlSubsurface, wl_surface::WlSurface,
 };
 use wayland_client::{Connection, QueueHandle};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
@@ -27,12 +26,11 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 	zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity},
 };
 
-use self::keyboard::{Keyboard, Pressed};
+use crate::keyboard::{Keyboard, Pressed};
 use crate::paint::{Canvas, Color, Fonts, Size};
-use crate::{App, Error, Flow, Input};
+use crate::{App, Error, Flow, Input, shm};
 
 mod events;
-mod keyboard;
 
 const NAMESPACE: &str = "remowt-prompt";
 const DIM: Color = Color(0x9900_0000);
@@ -305,12 +303,8 @@ impl State {
 
 		let mut canvas = Canvas::new(size, self.scale);
 		self.app.draw(fonts, &mut canvas);
-		let bytes: Vec<u8> = canvas
-			.pixels()
-			.iter()
-			.flat_map(|pixel| pixel.to_le_bytes())
-			.collect();
-		let buffer = self.buffer(canvas.width(), canvas.height(), &bytes)?;
+		let (width, height) = (canvas.width(), canvas.height());
+		let buffer = shm::buffer(&self.shm, &self.qh, width, height, canvas.pixels())?;
 		match &self.dialog_viewport {
 			Some(viewport) => viewport.set_destination(size.width as i32, size.height as i32),
 			None => self.dialog.set_buffer_scale(self.scale as i32),
@@ -342,38 +336,21 @@ impl State {
 
 	fn draw_backdrop(&mut self, size: Size, color: Color) -> Result<(), Error> {
 		let (width, height) = (size.width as usize, size.height as usize);
-		let pixel = color.premultiplied(255).to_le_bytes();
+		let pixel = color.premultiplied(255);
 		let buffer = match &self.backdrop_viewport {
 			Some(viewport) => {
 				viewport.set_destination(width as i32, height as i32);
-				self.buffer(1, 1, &pixel)?
+				shm::buffer(&self.shm, &self.qh, 1, 1, &[pixel])?
 			}
-			None => self.buffer(width, height, &pixel.repeat(width * height))?,
+			None => {
+				let pixels = vec![pixel; width * height];
+				shm::buffer(&self.shm, &self.qh, width, height, &pixels)?
+			}
 		};
 		self.backdrop.attach(Some(&buffer), 0, 0);
 		self.backdrop.damage_buffer(0, 0, i32::MAX, i32::MAX);
 		self.backdrop_drawn = true;
 		Ok(())
-	}
-
-	fn buffer(&self, width: usize, height: usize, pixels: &[u8]) -> Result<WlBuffer, Error> {
-		let fd = memfd_create(c"remowt-ui", MFdFlags::MFD_CLOEXEC).map_err(io::Error::from)?;
-		let mut file = File::from(fd);
-		file.write_all(pixels)?;
-		let pool = self
-			.shm
-			.create_pool(file.as_fd(), pixels.len() as i32, &self.qh, ());
-		let buffer = pool.create_buffer(
-			0,
-			width as i32,
-			height as i32,
-			width as i32 * 4,
-			wl_shm::Format::Argb8888,
-			&self.qh,
-			(),
-		);
-		pool.destroy();
-		Ok(buffer)
 	}
 
 	fn read_selection(&self, conn: &Connection) -> Result<Option<String>, Error> {

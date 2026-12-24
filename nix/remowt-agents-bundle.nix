@@ -1,6 +1,7 @@
 {
   craneLib,
   lib,
+  pkg-config,
   pkgs,
   runCommandLocal,
   src,
@@ -17,6 +18,11 @@ let
       cc = crossPkgs.stdenv.cc;
       ccBin = "${cc}/bin/${cc.targetPrefix}";
       ut = builtins.replaceStrings [ "-" ] [ "_" ] target;
+      libs = [
+        crossPkgs.pkgsStatic.libvpx
+        crossPkgs.pkgsStatic.libxkbcommon
+        crossPkgs.pkgsStatic.pixman
+      ];
       linkerEnv = "CARGO_TARGET_${lib.toUpper ut}_LINKER";
     in
     craneLib.buildPackage (
@@ -27,7 +33,13 @@ let
         cargoExtraArgs = "--locked -p ${crateName}";
 
         CARGO_BUILD_TARGET = target;
-        CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
+        CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static ${
+          lib.concatMapStringsSep " " (l: "-L native=${lib.getLib l}/lib") libs
+        }";
+
+        PKG_CONFIG_ALLOW_CROSS = 1;
+        PKG_CONFIG_PATH = lib.makeSearchPathOutput "dev" "lib/pkgconfig" libs;
+        nativeBuildInputs = [ pkg-config ];
 
         depsBuildBuild = [ cc ];
         doCheck = false;
@@ -41,7 +53,7 @@ let
     );
   x86_64 = buildFor {
     target = "x86_64-unknown-linux-musl";
-    crossPkgs = pkgs;
+    crossPkgs = pkgs.pkgsCross.musl64;
   };
   aarch64 = buildFor {
     target = "aarch64-unknown-linux-musl";

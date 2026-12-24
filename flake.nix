@@ -65,6 +65,9 @@
                 rust
                 pkg-config
                 just
+                libvpx
+                libxkbcommon
+                pixman
               ];
               environment.REMOWT_AGENTS_DIR = "${self'.packages.remowt-agents-bundle}";
             };

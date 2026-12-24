@@ -245,7 +245,7 @@ mod tests {
 			let middle =
 				canvas.pixels()[canvas.width() * (canvas.height() / 2) + canvas.width() / 2];
 			assert_eq!(middle, 0xff10_2030);
-			assert_eq!(canvas.width(), (10.0 * scale as f32).round() as usize);
+			assert_eq!(canvas.width(), (10.0_f32 * scale).round() as usize);
 		}
 	}
 

@@ -110,6 +110,11 @@ enum Opts {
 	#[cfg(unix)]
 	LocalAgent,
 	#[cfg(target_os = "linux")]
+	#[command(
+		about = "Run applications without a screen, and show their windows to remowt-ssh or over VNC"
+	)]
+	Compositor(remowt_compositor::Opts),
+	#[cfg(target_os = "linux")]
 	#[command(name = remowt_endpoints::pty::GUARD, hide = true)]
 	PtyGuard {
 		tty: i32,
@@ -247,6 +252,8 @@ fn main() -> anyhow::Result<()> {
 		} => runtime.block_on(askpass::ask(&prompt, description)),
 		#[cfg(unix)]
 		Opts::LocalAgent => runtime.block_on(unix::main_real()),
+		#[cfg(target_os = "linux")]
+		Opts::Compositor(opts) => remowt_compositor::run(&opts),
 		#[cfg(target_os = "linux")]
 		Opts::PtyGuard { tty, command } => remowt_endpoints::pty::guard(tty, command),
 		#[cfg(windows)]

@@ -47,10 +47,12 @@ mod forwarded;
 mod gpg;
 mod rsync;
 mod shell;
+mod sound;
 mod ssh_exec;
 mod subprocess;
 #[cfg(all(test, target_os = "linux"))]
 mod testing;
+mod windows;
 mod write;
 
 use self::ssh_exec::SshExecChild;
@@ -62,6 +64,8 @@ pub use forwarded::{RemowtListener, RemowtStream};
 pub use gpg::ForwardedGpg;
 pub use rsync::SyncStats;
 pub use shell::{RemowtShell, RemowtShellResizer, RemowtShellWaiter};
+pub use sound::{ForwardedSound, local_sound};
+pub use windows::RemoteCompositor;
 pub use write::WriteOptions;
 
 type Subs = Arc<Mutex<HashMap<Utf8PathBuf, oneshot::Sender<Channel<Msg>>>>>;
@@ -822,16 +826,8 @@ impl Remowt {
 	}
 
 	async fn start_privileged(&self) -> Result<StartedPrivileged> {
-		let (agent_path, local) = match &self.0.transport {
-			Transport::Ssh { agent_path, .. } => (agent_path.as_str().to_owned(), false),
-			Transport::Local { agent_path, .. } => (
-				agent_path
-					.to_str()
-					.ok_or_else(|| anyhow!("local agent path is not utf-8"))?
-					.to_owned(),
-				true,
-			),
-		};
+		let agent_path = self.agent_path()?;
+		let local = matches!(self.0.transport, Transport::Local { .. });
 		let link = PrivilegedLink {
 			sock: self
 				.runtime_dir()
@@ -917,6 +913,16 @@ impl Remowt {
 					.into_stream(),
 			),
 			Transport::Local { .. } => RemowtStream::Local(UnixStream::connect(sock).await?),
+		})
+	}
+
+	fn agent_path(&self) -> Result<String> {
+		Ok(match &self.0.transport {
+			Transport::Ssh { agent_path, .. } => agent_path.to_string(),
+			Transport::Local { agent_path, .. } => agent_path
+				.to_str()
+				.ok_or_else(|| anyhow!("local agent path is not utf-8"))?
+				.to_owned(),
 		})
 	}
 

@@ -13,13 +13,13 @@ use clap::Parser;
 use nix::libc;
 use nix::sys::termios::{self, SetArg, Termios};
 use remowt_client::editor::SshEditor;
-use remowt_client::{AgentBundle, Network, Remowt, SshOptions};
+use remowt_client::{AgentBundle, Network, Remowt, SshOptions, local_sound};
 use remowt_link_shared::editor::serve_editor;
 use remowt_link_shared::generated::remowt::pty::ShellSpec;
 use remowt_link_shared::generated::remowt::subprocess::EnvVar;
 use remowt_ui_prompt::auto::AutoPrompter;
 use remowt_ui_prompt::bifrost::serve_prompts;
-use remowt_ui_prompt::{PrependSourcePrompter, Source};
+use remowt_ui_prompt::{PrependSourcePrompter, Prompter, Source};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::signal::unix::{SignalKind, signal};
@@ -28,7 +28,7 @@ use tracing::{debug, error, info};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
-const GPG_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Parser)]
 enum Opts {
@@ -42,11 +42,33 @@ enum Opts {
 			help = "Don't let gpg in the remote shell ask to sign and decrypt with the local keys"
 		)]
 		no_gpg: bool,
+		#[arg(
+			long,
+			help = "Don't show the windows of applications started in the shell"
+		)]
+		no_wayland: bool,
+		#[arg(
+			long,
+			help = "Don't play the sound of applications started in the shell"
+		)]
+		no_sound: bool,
 	},
 	/// Connect to local host for testing the connectivity.
 	Local {
 		#[arg(long)]
 		escalate: bool,
+		#[arg(
+			long,
+			conflicts_with = "escalate",
+			help = "Show the windows of applications started in the shell"
+		)]
+		wayland: bool,
+		#[arg(
+			long,
+			conflicts_with = "escalate",
+			help = "Play the sound of applications started in the shell through the filter for remote hosts"
+		)]
+		sound: bool,
 	},
 	/// Copy a file or directory between local paths and/or remote hosts
 	/// (`[host:|local:]/path`). Host-to-host copies transfer directly between
@@ -180,8 +202,13 @@ fn agents_dir() -> anyhow::Result<PathBuf> {
 		.ok_or_else(|| anyhow!("no remowt-agents bundle"))
 }
 
+fn main() -> anyhow::Result<()> {
+	remowt_viewer::decoder::serve_if_asked();
+	run()
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
 	// Log to the journal, not stderr: this is an interactive client that puts
 	// the terminal in raw mode, so anything on stderr corrupts the session
 	// output. If the journal socket is unavailable, drop logs rather than fall
@@ -203,13 +230,34 @@ async fn main() -> anyhow::Result<()> {
 			Remowt::connect(host, &bundle, "remowt-ssh".to_owned()).await?,
 			*escalate,
 		),
-		Opts::Local { escalate } => (
+		Opts::Local { escalate, .. } => (
 			Remowt::connect_local(&bundle, "remowt-ssh".to_owned()).await?,
 			*escalate,
 		),
 		Opts::Rsync { .. } => unreachable!(),
 	};
 	let forward_gpg = !escalate && matches!(opts, Opts::Ssh { no_gpg: false, .. });
+	let host = match &opts {
+		Opts::Ssh { host, .. } => host.clone(),
+		_ => "local".to_owned(),
+	};
+	let wayland = !escalate
+		&& std::env::var_os("WAYLAND_DISPLAY").is_some()
+		&& matches!(
+			opts,
+			Opts::Ssh {
+				no_wayland: false,
+				..
+			} | Opts::Local { wayland: true, .. }
+		);
+	let sound = !escalate
+		&& matches!(
+			opts,
+			Opts::Ssh {
+				no_sound: false,
+				..
+			} | Opts::Local { sound: true, .. }
+		);
 	let rpc = conn.rpc();
 
 	let prompter = PrependSourcePrompter {
@@ -228,29 +276,50 @@ async fn main() -> anyhow::Result<()> {
 	}
 
 	debug!("entering shell");
-	let gpg = if forward_gpg {
-		match timeout(GPG_SETUP_TIMEOUT, conn.forward_gpg(prompter)).await {
-			Ok(Ok(gpg)) => Some(gpg),
-			Ok(Err(e)) => {
-				error!("gpg is not forwarded: {e:#}");
-				None
-			}
-			Err(_) => {
-				error!("gpg is not forwarded: setup took over {GPG_SETUP_TIMEOUT:?}");
-				None
-			}
-		}
-	} else {
-		None
+	let play = async {
+		let server = local_sound()?;
+		conn.forward_sound(&server, &host).await
 	};
-	let env = gpg
+	let (gpg, sound, compositor) = tokio::join!(
+		best_effort(forward_gpg, "gpg", conn.forward_gpg(prompter.clone())),
+		best_effort(sound, "sound", play),
+		best_effort(
+			wayland,
+			"wayland",
+			show_windows(&conn, host.clone(), prompter.clone())
+		),
+	);
+	let mut env: Vec<EnvVar> = gpg
 		.iter()
 		.map(|gpg| EnvVar {
 			key: "PATH".to_owned(),
 			value: gpg.path().to_owned(),
 		})
 		.collect();
+	if let Some((display, _)) = &compositor {
+		for (key, value) in [
+			("WAYLAND_DISPLAY", display.as_str()),
+			("XDG_SESSION_TYPE", "wayland"),
+		] {
+			env.push(EnvVar {
+				key: key.to_owned(),
+				value: value.to_owned(),
+			});
+		}
+	}
+	if let Some(sound) = &sound {
+		for (key, value) in sound.environment() {
+			env.push(EnvVar {
+				key: key.to_owned(),
+				value,
+			});
+		}
+	}
 	let result = run_shell(&conn, escalate, env).await;
+	drop(sound);
+	if let Some((_, relay)) = compositor {
+		relay.abort();
+	}
 	if let Some(gpg) = gpg {
 		gpg.close().await;
 	}
@@ -258,6 +327,47 @@ async fn main() -> anyhow::Result<()> {
 	debug!("shell ended");
 
 	Ok(())
+}
+
+async fn best_effort<T>(
+	wanted: bool,
+	what: &str,
+	setup: impl Future<Output = anyhow::Result<T>>,
+) -> Option<T> {
+	if !wanted {
+		return None;
+	}
+	match timeout(SETUP_TIMEOUT, setup).await {
+		Ok(Ok(forwarded)) => return Some(forwarded),
+		Ok(Err(e)) => error!("{what} is not forwarded: {e:#}"),
+		Err(_) => error!("{what} is not forwarded: setup took over {SETUP_TIMEOUT:?}"),
+	}
+	None
+}
+
+async fn show_windows(
+	conn: &Remowt,
+	host: String,
+	prompter: impl Prompter + 'static,
+) -> anyhow::Result<(String, tokio::task::JoinHandle<()>)> {
+	let compositor = conn.start_compositor().await?;
+	let display = compositor.display.clone();
+	let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+	ours.set_nonblocking(true)?;
+	let mut ours = tokio::net::UnixStream::from_std(ours)?;
+	std::thread::spawn(move || {
+		let decoder = remowt_viewer::decoder::command();
+		if let Err(e) = remowt_viewer::show(theirs, &host, prompter, decoder) {
+			error!("showing the windows of {host} failed: {e:#}");
+		}
+	});
+	let relay = tokio::spawn(async move {
+		let mut compositor = compositor;
+		if let Err(e) = tokio::io::copy_bidirectional(&mut ours, &mut compositor.windows).await {
+			debug!("the windows' connection ended: {e}");
+		}
+	});
+	Ok((display, relay))
 }
 
 async fn run_shell(conn: &Remowt, escalate: bool, env: Vec<EnvVar>) -> anyhow::Result<()> {

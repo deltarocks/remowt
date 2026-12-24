@@ -658,4 +658,278 @@ namespace(remowt) {
 			} => UnixListener;
 		};
 	};
+
+	namespace(window) {
+		def(Size) {
+			export;
+		} => container {
+			field(width) => u32be;
+			field(height) => u32be;
+		};
+
+		def(Rect) {
+			export;
+		} => container {
+			field(x) => i32be;
+			field(y) => i32be;
+			field(width) => u32be;
+			field(height) => u32be;
+		};
+
+		def(Toplevel) {
+			export;
+		} => container {
+			field(id) => u32be;
+			field(parent) => option => u32be;
+			field(title) => text;
+			field(app_id) => text;
+			field(min) => Size;
+			field(max) => Size;
+		};
+
+		def(Popup) {
+			export;
+		} => container {
+			field(id) => u32be;
+			field(parent) => u32be;
+			field(grab) => bool;
+			field(size) => Size;
+			field(anchor_rect) => Rect;
+			field(anchor) => u8;
+			field(gravity) => u8;
+			field(adjustment) => u8;
+			field(offset_x) => i32be;
+			field(offset_y) => i32be;
+		};
+
+		def(Patch) {
+			export;
+		} => container {
+			field(rect) => Rect;
+			field(data) => bytes;
+		};
+
+		def(Video) {
+			export;
+		} => container {
+			field(rect) => Rect;
+			field(codec) => text;
+			field(start) => bool;
+			field(data) => bytes;
+		};
+
+		def(Frame) {
+			export;
+		} => container {
+			field(id) => u32be;
+			field(size) => Size;
+			field(pixels) => Size;
+			field(video) => option => Video;
+			field(patches) => array(Count: varu64) => Patch;
+		};
+
+		def(Cursor) {
+			export;
+		} => container {
+			field(width) => u16be;
+			field(height) => u16be;
+			field(hotspot_x) => u16be;
+			field(hotspot_y) => u16be;
+			field(data) => bytes;
+		};
+
+		def(Resize) {
+			export;
+		} => container {
+			field(id) => u32be;
+			field(edges) => u8;
+		};
+
+		def(Wish) {
+			export;
+		} => union(Tag: u8) {
+			variant(maximize, match: 0);
+
+			variant(unmaximize, match: 1);
+
+			variant(fullscreen, match: 2);
+
+			variant(unfullscreen, match: 3);
+
+			variant(minimize, match: 4);
+		};
+
+		def(WishFor) {
+			export;
+		} => container {
+			field(id) => u32be;
+			field(wish) => Wish;
+		};
+
+		def(ClipboardRequest) {
+			export;
+		} => container {
+			field(transfer) => u32be;
+			field(mime_type) => text;
+		};
+
+		def(ClipboardContent) {
+			export;
+		} => container {
+			field(transfer) => u32be;
+			field(chunk) => bytes;
+		};
+
+		def(Versions) {
+			export;
+		} => container {
+			field(oldest) => u16be;
+			field(newest) => u16be;
+		};
+
+		def(Event) {
+			export;
+		} => union(Tag: u8) {
+			variant(hello, match: 0) => Versions;
+
+			variant(toplevel, match: 1) => Toplevel;
+
+			variant(popup, match: 2) => Popup;
+
+			variant(popup_moved, match: 3) => Popup;
+
+			variant(closed, match: 4) => u32be;
+
+			variant(frame, match: 5) => Frame;
+
+			variant(cursor, match: 6) => Cursor;
+
+			variant(move_window, match: 7) => u32be;
+
+			variant(resize_window, match: 8) => Resize;
+
+			variant(wish, match: 9) => WishFor;
+
+			variant(clipboard, match: 10) => texts;
+
+			variant(clipboard_wanted, match: 11) => ClipboardRequest;
+
+			variant(clipboard_content, match: 12) => ClipboardContent;
+		};
+
+		def(Configure) {
+			export;
+		} => container {
+			field(id) => u32be;
+			field(size) => Size;
+			field(activated) => bool;
+			field(maximized) => bool;
+			field(fullscreen) => bool;
+			field(resizing) => bool;
+		};
+
+		def(Placed) {
+			export;
+		} => container {
+			field(id) => u32be;
+			field(rect) => Rect;
+		};
+
+		def(PointerAt) {
+			export;
+		} => container {
+			field(id) => u32be;
+			field(x) => i32be;
+			field(y) => i32be;
+		};
+
+		def(Button) {
+			export;
+		} => container {
+			field(button) => u32be;
+			field(down) => bool;
+		};
+
+		def(Scroll) {
+			export;
+		} => container {
+			field(horizontal) => bool;
+			field(distance) => i32be;
+			field(steps) => i32be;
+		};
+
+		def(Key) {
+			export;
+		} => container {
+			field(key) => u32be;
+			field(down) => bool;
+		};
+
+		def(Locks) {
+			export;
+		} => container {
+			field(modifiers) => u32be;
+			field(layout) => u32be;
+		};
+
+		def(Command) {
+			export;
+		} => union(Tag: u8) {
+			variant(hello, match: 0) => Versions;
+
+			variant(frame_shown, match: 1) => u32be;
+
+			variant(configure, match: 2) => Configure;
+
+			variant(close, match: 3) => u32be;
+
+			variant(popup_placed, match: 4) => Placed;
+
+			variant(popup_dismissed, match: 5) => u32be;
+
+			variant(pointer, match: 6) => PointerAt;
+
+			variant(pointer_left, match: 7);
+
+			variant(button, match: 8) => Button;
+
+			variant(scroll, match: 9) => Scroll;
+
+			variant(focus, match: 10) => u32be;
+
+			variant(unfocus, match: 11);
+
+			variant(key, match: 12) => Key;
+
+			variant(locks, match: 13) => Locks;
+
+			variant(scale, match: 14) => u32be;
+
+			variant(keymap, match: 15) => text;
+
+			variant(clipboard, match: 16) => texts;
+
+			variant(clipboard_wanted, match: 17) => ClipboardRequest;
+
+			variant(clipboard_content, match: 18) => ClipboardContent;
+
+			variant(codecs, match: 19) => texts;
+		};
+	};
+};
+
+output(windows) {
+	repr(rust::shared) {
+		codec(bytes) {
+			def(remowt::window::Event);
+			def(remowt::window::Command);
+		};
+	};
+
+	repr(ts::default) {
+		codec(bytes) {
+			def(remowt::window::Event);
+			def(remowt::window::Command);
+		};
+	};
 };

@@ -1,6 +1,8 @@
 use std::io;
 
+pub mod keyboard;
 pub mod paint;
+pub mod shm;
 mod wayland;
 
 pub use wayland::show_prompt;

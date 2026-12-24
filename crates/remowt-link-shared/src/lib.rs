@@ -4,6 +4,8 @@ use std::fmt;
 use bifrostlink::AddressT;
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
+pub mod clipboard;
 pub mod editor;
 mod errors;
 mod fs;
@@ -16,6 +18,7 @@ pub mod prompt;
 pub mod session;
 pub mod session_cookie;
 pub mod stream_ledger;
+pub mod window;
 
 pub mod pds {
 	pub use bifrostlink::pds::*;

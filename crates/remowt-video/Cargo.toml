@@ -1,0 +1,13 @@
+[package]
+name = "remowt-video"
+description = "Video encoding and decoding for remote windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+pkg-config.workspace = true
