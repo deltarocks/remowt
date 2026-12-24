@@ -14,7 +14,46 @@
         "type": "github"
       }
     },
+    "dodonest-gvisor": {
+      "inputs": {
+        "flake-parts": "flake-parts",
+        "nixpkgs": "nixpkgs",
+        "shelly": "shelly"
+      },
+      "locked": {
+        "lastModified": 1798148447,
+        "owner": "deltarocks",
+        "repo": "dodonest-gvisor",
+        "rev": "7355e2a0cdfde33a262fac20ba01d1c133d2c1aa",
+        "type": "github"
+      },
+      "original": {
+        "owner": "deltarocks",
+        "repo": "dodonest-gvisor",
+        "type": "github"
+      }
+    },
     "flake-parts": {
+      "inputs": {
+        "nixpkgs-lib": [
+          "dodonest-gvisor",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1790898470,
+        "owner": "hercules-ci",
+        "repo": "flake-parts",
+        "rev": "024633cd702b10285db5cb19b40ad48d2399ba60",
+        "type": "github"
+      },
+      "original": {
+        "owner": "hercules-ci",
+        "repo": "flake-parts",
+        "type": "github"
+      }
+    },
+    "flake-parts_2": {
       "inputs": {
         "nixpkgs-lib": [
           "nixpkgs"
@@ -33,42 +72,7 @@
         "type": "github"
       }
     },
-    "flake-parts_2": {
-      "inputs": {
-        "nixpkgs-lib": [
-          "sbx-gvisor",
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1790898470,
-        "owner": "hercules-ci",
-        "repo": "flake-parts",
-        "rev": "024633cd702b10285db5cb19b40ad48d2399ba60",
-        "type": "github"
-      },
-      "original": {
-        "owner": "hercules-ci",
-        "repo": "flake-parts",
-        "type": "github"
-      }
-    },
     "nixpkgs": {
-      "locked": {
-        "lastModified": 1790192329,
-        "owner": "nixos",
-        "repo": "nixpkgs",
-        "rev": "2aa3d1f60ea4864ff8f3baf63102d434fa3d4e45",
-        "type": "github"
-      },
-      "original": {
-        "owner": "nixos",
-        "ref": "release-26.05",
-        "repo": "nixpkgs",
-        "type": "github"
-      }
-    },
-    "nixpkgs_2": {
       "locked": {
         "lastModified": 1793294725,
         "owner": "nixos",
@@ -83,13 +87,28 @@
         "type": "github"
       }
     },
+    "nixpkgs_2": {
+      "locked": {
+        "lastModified": 1790192329,
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "2aa3d1f60ea4864ff8f3baf63102d434fa3d4e45",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nixos",
+        "ref": "release-26.05",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "crane": "crane",
-        "flake-parts": "flake-parts",
-        "nixpkgs": "nixpkgs",
+        "dodonest-gvisor": "dodonest-gvisor",
+        "flake-parts": "flake-parts_2",
+        "nixpkgs": "nixpkgs_2",
         "rust-overlay": "rust-overlay",
-        "sbx-gvisor": "sbx-gvisor",
         "shelly": "shelly_2",
         "treefmt-nix": "treefmt-nix"
       }
@@ -111,26 +130,6 @@
         "owner": "oxalica",
         "repo": "rust-overlay",
         "type": "github"
-      }
-    },
-    "sbx-gvisor": {
-      "inputs": {
-        "flake-parts": "flake-parts_2",
-        "nixpkgs": "nixpkgs_2",
-        "shelly": "shelly"
-      },
-      "locked": {
-        "lastModified": 1796830843,
-        "ref": "HEAD",
-        "rev": "708e7d41a04d6e9b4194c06ab9d48d21cf9fdcd4",
-        "revCount": 41,
-        "type": "git",
-        "url": "file:///home/lach/Projects/deltarocks/sbx-gvisor"
-      },
-      "original": {
-        "ref": "HEAD",
-        "type": "git",
-        "url": "file:///home/lach/Projects/deltarocks/sbx-gvisor"
       }
     },
     "shelly": {

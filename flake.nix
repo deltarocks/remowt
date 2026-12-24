@@ -17,7 +17,7 @@
       url = "github:numtide/treefmt-nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    sbx-gvisor.url = "git+file:///home/lach/Projects/deltarocks/sbx-gvisor?ref=HEAD";
+    dodonest-gvisor.url = "github:deltarocks/dodonest-gvisor";
   };
   outputs =
     inputs:
@@ -56,7 +56,7 @@
                 inherit craneLib;
               }
               // {
-                inherit (inputs'.sbx-gvisor.packages) sbx-share;
+                inherit (inputs'.dodonest-gvisor.packages) sbx-share;
               };
             checks.formatting = treefmt.check inputs.self;
             shelly.shells.default = {

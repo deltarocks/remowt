@@ -5,7 +5,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::Transport;
-use crate::guestfs::{Guestfs, Library};
 use crate::service::{self, ServiceArgs, keep_layout, keep_share};
 use crate::share::ShareState;
 use crate::share_layout::LayoutStore;
@@ -296,13 +295,11 @@ fn serve_until_stopped(args: ServiceArgs, stop: Arc<Notify>, stopping: impl Fn()
 			.then(|| ShareState::fixed(args.share_layout())),
 		None => Some(ShareState::configurable()),
 	};
-	let guestfs: Arc<dyn Guestfs> = Arc::new(Library);
 	let result = runtime.block_on(async {
 		let layout = async {
 			match fixed {
 				Some(layout) => {
 					keep_layout(
-						guestfs,
 						layout,
 						share.clone().unwrap_or_else(ShareState::new),
 						service::TIMING,
@@ -313,7 +310,6 @@ fn serve_until_stopped(args: ServiceArgs, stop: Arc<Notify>, stopping: impl Fn()
 					let store = LayoutStore::system();
 					let kept = store.load();
 					keep_share(
-						guestfs,
 						kept,
 						share.clone().expect("a configurable share"),
 						Some(store),

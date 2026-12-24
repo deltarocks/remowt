@@ -1,69 +1,24 @@
-use std::path::PathBuf;
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub(crate) use remowt_guestfs::layout::{Event, Layout as GuestLayout};
-pub(crate) use remowt_guestfs::share::ShareSpec;
+pub(crate) use remowt_guestfs::layout::{Event, Layout as GuestLayout, LayoutWatch, remove};
+pub(crate) use remowt_guestfs::share::{ShareSpec, map, unmap};
 use tokio::sync::oneshot;
 use tracing::info;
 
-pub(crate) trait Watching: Send {
-	fn remapped(&self);
-}
-
-pub(crate) trait Guestfs: Send + Sync + 'static {
-	fn map(&self, share: &ShareSpec) -> anyhow::Result<PathBuf>;
-	fn unmap(&self, share: &ShareSpec) -> anyhow::Result<()>;
-	fn remove(&self, layout: &GuestLayout) -> anyhow::Result<bool>;
-	fn watch(
-		&self,
-		layout: GuestLayout,
-		events: Sender<Event>,
-	) -> anyhow::Result<Box<dyn Watching>>;
-}
-
-#[cfg(windows)]
-pub(crate) struct Library;
-
-#[cfg(windows)]
 const WATCH_POLL: Duration = Duration::from_secs(1);
 
-#[cfg(windows)]
-impl Watching for remowt_guestfs::layout::LayoutWatch {
-	fn remapped(&self) {
-		self.mapped().notify();
-	}
-}
-
-#[cfg(windows)]
-impl Guestfs for Library {
-	fn map(&self, share: &ShareSpec) -> anyhow::Result<PathBuf> {
-		remowt_guestfs::share::map(share)
-	}
-
-	fn unmap(&self, share: &ShareSpec) -> anyhow::Result<()> {
-		remowt_guestfs::share::unmap(share)
-	}
-
-	fn remove(&self, layout: &GuestLayout) -> anyhow::Result<bool> {
-		remowt_guestfs::layout::remove(layout)
-	}
-
-	fn watch(
-		&self,
-		layout: GuestLayout,
-		events: Sender<Event>,
-	) -> anyhow::Result<Box<dyn Watching>> {
-		let watch = remowt_guestfs::layout::watch(
-			layout,
-			events,
-			WATCH_POLL,
-			remowt_guestfs::layout::SHARE_CHECK,
-			true,
-		)?;
-		Ok(Box::new(watch))
-	}
+pub(crate) fn watch(layout: GuestLayout, events: Sender<Event>) -> anyhow::Result<LayoutWatch> {
+	remowt_guestfs::layout::watch(
+		layout,
+		events,
+		WATCH_POLL,
+		remowt_guestfs::layout::SHARE_CHECK,
+		true,
+	)
 }
 
 pub(crate) fn os_code(error: &anyhow::Error) -> Option<i64> {
@@ -123,12 +78,12 @@ impl Stops {
 }
 
 pub(crate) struct Held {
-	watch: Option<Box<dyn Watching>>,
+	watch: Option<LayoutWatch>,
 	stops: Stops,
 }
 
 impl Held {
-	pub(crate) fn new(watch: Box<dyn Watching>, stops: Stops) -> Self {
+	pub(crate) fn new(watch: LayoutWatch, stops: Stops) -> Self {
 		Self {
 			watch: Some(watch),
 			stops,
@@ -137,7 +92,7 @@ impl Held {
 
 	pub(crate) fn remapped(&self) {
 		if let Some(watch) = &self.watch {
-			watch.remapped();
+			watch.mapped().notify();
 		}
 	}
 }

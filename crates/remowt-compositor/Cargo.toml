@@ -1,6 +1,6 @@
 [package]
 name = "remowt-compositor"
-description = "Wayland compositor without a screen, showing its windows over VNC"
+description = "Headless Wayland compositor serving remote windows over the window protocol or VNC"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

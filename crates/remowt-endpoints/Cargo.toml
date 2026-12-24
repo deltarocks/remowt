@@ -1,6 +1,6 @@
 [package]
 name = "remowt-endpoints"
-description = "Nix daemon proxy"
+description = "Remote endpoints served by remowt-agent"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
