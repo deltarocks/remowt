@@ -29,10 +29,7 @@ use russh::Channel;
 use russh::client::{ChannelOpenHandle, Config, Handle, Handler, Msg, Session, connect};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
-use russh::keys::{
-	PrivateKeyWithHashAlg, PublicKeyOrCertificate, check_known_hosts, check_known_hosts_path,
-	load_secret_key,
-};
+use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
@@ -49,6 +46,7 @@ pub mod editor;
 mod expose;
 mod forwarded;
 mod gpg;
+mod known_hosts;
 mod outage;
 mod rsync;
 mod shell;
@@ -258,8 +256,8 @@ impl Handler for SshHandler {
 			return Ok(false);
 		};
 		Ok(match &self.known_hosts {
-			Some(path) => check_known_hosts_path(&self.host, self.port, key, path)?,
-			None => check_known_hosts(&self.host, self.port, key)?,
+			Some(path) => known_hosts::check_known_hosts_path(&self.host, self.port, key, path)?,
+			None => known_hosts::check_known_hosts(&self.host, self.port, key)?,
 		})
 	}
 	async fn server_channel_open_forwarded_streamlocal(

@@ -7,10 +7,12 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 bifrostlink.workspace = true
 bytes.workspace = true
 camino.workspace = true
 futures.workspace = true
+hmac.workspace = true
 iroh.workspace = true
 remowt-endpoints.workspace = true
 remowt-link-shared.workspace = true
@@ -19,6 +21,7 @@ russh.workspace = true
 russh-config.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["codec"] }

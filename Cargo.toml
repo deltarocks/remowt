@@ -1,23 +1,23 @@
 [workspace]
 members = ["cmds/*", "crates/*"]
 resolver = "3"
-package.version = "0.1.9"
+package.version = "0.2.0"
 package.edition = "2024"
 package.rust-version = "1.95.0"
 package.license = "MIT"
 
 [workspace.dependencies]
-remowt-client = { version = "0.1.9", path = "crates/remowt-client" }
-remowt-compositor = { version = "0.1.9", path = "crates/remowt-compositor" }
-remowt-endpoints = { version = "0.1.9", path = "crates/remowt-endpoints" }
-remowt-guestfs = { version = "0.1.9", path = "crates/remowt-guestfs" }
-remowt-link-shared = { version = "0.1.9", path = "crates/remowt-link-shared" }
-remowt-plugin = { version = "0.1.9", path = "crates/remowt-plugin" }
-remowt-polkit-shared = { version = "0.1.9", path = "crates/polkit-shared" }
-remowt-ui = { version = "0.1.9", path = "crates/remowt-ui" }
-remowt-video = { version = "0.1.9", path = "crates/remowt-video" }
-remowt-viewer = { version = "0.1.9", path = "crates/remowt-viewer" }
-remowt-ui-prompt = { version = "0.1.9", path = "crates/remowt-ui-prompt" }
+remowt-client = { version = "0.2.0", path = "crates/remowt-client" }
+remowt-compositor = { version = "0.2.0", path = "crates/remowt-compositor" }
+remowt-endpoints = { version = "0.2.0", path = "crates/remowt-endpoints" }
+remowt-guestfs = { version = "0.2.0", path = "crates/remowt-guestfs" }
+remowt-link-shared = { version = "0.2.0", path = "crates/remowt-link-shared" }
+remowt-plugin = { version = "0.2.0", path = "crates/remowt-plugin" }
+remowt-polkit-shared = { version = "0.2.0", path = "crates/polkit-shared" }
+remowt-ui = { version = "0.2.0", path = "crates/remowt-ui" }
+remowt-video = { version = "0.2.0", path = "crates/remowt-video" }
+remowt-viewer = { version = "0.2.0", path = "crates/remowt-viewer" }
+remowt-ui-prompt = { version = "0.2.0", path = "crates/remowt-ui-prompt" }
 
 bifrostlink = "0.6.9"
 bifrostlink-noise = "0.1.0"
@@ -34,6 +34,7 @@ cosmic-text = { version = "0.19.0", default-features = false, features = ["fontc
 flate2 = "1.1"
 futures = "0.3.31"
 hex = "0.4.3"
+hmac = "0.13"
 kbvm = { version = "0.2.0", default-features = false }
 nix = { version = "0.31.2", features = ["fs", "user"] }
 notify = "9"
@@ -45,13 +46,13 @@ pds2-specializer-bytes = "0.3.6"
 pds2-specializer-protodef = "0.3.6"
 pkg-config = "0.3.32"
 rand = "0.10.0"
-# https://github.com/Eugeny/russh/pull/822
-russh = { git = "https://github.com/Eugeny/russh", rev = "450e682a83c1cb6833d401faaa31f948b1325460", default-features = false, features = ["flate2", "ring", "rsa"] }
+russh = { version = "0.65.4", default-features = false, features = ["flate2", "ring", "rsa"] }
 russh-config = "0.58.0"
 rustix = "1.1.6"
 serde = { version = "1.0", features = ["derive"] }
 seccompiler = "0.5.0"
 serde_json = "1.0"
+sha1 = "0.11"
 sha2 = "0.11"
 smithay = { version = "0.7.1", default-features = false, features = ["desktop", "renderer_pixman", "wayland_frontend"] }
 tempfile = "3.20"
