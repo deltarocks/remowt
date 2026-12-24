@@ -198,25 +198,36 @@ namespace(remowt) {
 			export;
 		} => array(Count: varu64) => source;
 
+		def(Detail) {
+			export;
+		} => container {
+			field(label) => text;
+			field(value) => text;
+		};
+
+		def(Prompt) {
+			export;
+		} => container {
+			field(title) => text;
+			field(message) => text;
+			field(details) => array(Count: varu64) => Detail;
+			field(source) => Sources;
+		};
+
 		service(Service) {
-			request(prompt_enum, id: 1, cancel: true) {
-				field(prompt) => text;
-				field(description) => text;
+			request(prompt_enum, id: 4, cancel: true) {
+				field(prompt) => Prompt;
 				field(variants) => texts;
-				field(source) => Sources;
 			} => u32be;
 
-			request(prompt_text, id: 2, cancel: true) {
+			request(prompt_text, id: 5, cancel: true) {
+				field(prompt) => Prompt;
 				field(echo) => bool;
-				field(prompt) => text;
-				field(description) => text;
-				field(source) => Sources;
 			} => text;
 
-			request(display_text, id: 3, cancel: true) {
+			request(display_text, id: 6, cancel: true) {
+				field(prompt) => Prompt;
 				field(error) => bool;
-				field(description) => text;
-				field(source) => Sources;
 			};
 		};
 	};

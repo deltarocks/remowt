@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::io;
 use std::time::Duration;
 
-use remowt_ui_prompt::{Prompter, Source};
+use remowt_ui_prompt::{Prompt, Prompter, Source};
 use tokio::io::{
 	AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite,
 	AsyncWriteExt as _, BufReader,
@@ -83,12 +83,6 @@ fn parse(line: &[u8]) -> Request {
 	}
 }
 
-fn escape_markup(s: &str) -> String {
-	s.replace('&', "&amp;")
-		.replace('<', "&lt;")
-		.replace('>', "&gt;")
-}
-
 fn describe_key(key: &Key) -> String {
 	let text = format!(
 		"Remote gpg asks to use the key\n\"{}\"\n{}",
@@ -133,17 +127,16 @@ impl<P: Prompter> Access<P> {
 			Operation::Sign => ("Sign", "sign"),
 			Operation::Decrypt => ("Decrypt", "decrypt"),
 		};
+		let prompt = Prompt::new(prompt)
+			.message(format!("Allow the remote to {action} with your gpg key?"))
+			.detail("Key", key.uid.clone())
+			.detail("Fingerprint", key.fingerprint.clone())
+			.source(Source(Cow::Borrowed("gpg")));
 		let answer = self
 			.prompter
 			.prompt_enum(
-				prompt,
-				&format!(
-					"Allow the remote to {action} with your gpg key?\n\n<b>Key:</b> {}\n<b>Fingerprint:</b> {}",
-					escape_markup(&key.uid),
-					key.fingerprint
-				),
+				&prompt,
 				&["No", "Yes", "Yes for 5 minutes", "Yes until disconnect"],
-				&[Source(Cow::Borrowed("gpg"))],
 			)
 			.await;
 		let allowed = match answer {

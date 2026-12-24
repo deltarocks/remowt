@@ -1,13 +1,15 @@
 [package]
 name = "remowt-ui-prompt"
-description = "Interactive UI prompt endpoint for remowt (D-Bus)"
+description = "Prompts of remowt, their service and their dialog"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 bifrostlink.workspace = true
 remowt-link-shared.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync"] }
+tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+remowt-ui.workspace = true

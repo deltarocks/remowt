@@ -3,7 +3,7 @@ use std::pin::pin;
 use anyhow::bail;
 use futures::StreamExt as _;
 use futures::stream::Peekable;
-use remowt_ui_prompt::Prompter;
+use remowt_ui_prompt::{Prompt, Prompter};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::select;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -19,16 +19,19 @@ where
 	while let Some(line) = lines.next().await {
 		let line = line?;
 		let res = if let Some(prompt_text) = line.strip_prefix("PAM_PROMPT_ECHO_OFF ") {
-			prompt.prompt_text(false, prompt_text, "", &[]).await?
+			prompt.prompt_text(&Prompt::new(prompt_text), false).await?
 		} else if let Some(prompt_text) = line.strip_prefix("PAM_PROMPT_ECHO_ON ") {
-			prompt.prompt_text(true, prompt_text, "", &[]).await?
+			prompt.prompt_text(&Prompt::new(prompt_text), true).await?
 		} else if let Some(msg_text) = line.strip_prefix("PAM_ERROR_MSG ") {
-			prompt.display_text(true, msg_text, &[]).await?;
+			prompt
+				.display_text(&Prompt::new("Error").message(msg_text), true)
+				.await?;
 			String::new()
 		} else if let Some(msg_text) = line.strip_prefix("PAM_TEXT_INFO ") {
+			let message = Prompt::new("").message(msg_text);
 			select! {
 				_ = Peekable::peek(lines.as_mut()) => {},
-				r = prompt.display_text(false, msg_text, &[]) => {r?}
+				r = prompt.display_text(&message, false) => {r?}
 			}
 			String::new()
 		} else if line == "SUCCESS" {

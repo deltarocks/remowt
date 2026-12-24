@@ -267,7 +267,7 @@ mod tests {
 	use std::sync::{Arc, Mutex};
 	use std::time::Duration;
 
-	use remowt_ui_prompt::{Prompter, Result, Source};
+	use remowt_ui_prompt::{Prompt, Prompter, Result};
 	use tokio::time::{sleep, timeout};
 
 	use super::{ForwardedGpg, local_gpg};
@@ -297,26 +297,21 @@ mod tests {
 	}
 
 	impl Prompter for Scripted {
-		async fn prompt_enum(
-			&self,
-			prompt: &str,
-			description: &str,
-			_variants: &[&str],
-			_source: &[Source],
-		) -> Result<u32> {
+		async fn prompt_enum(&self, prompt: &Prompt, _variants: &[&str]) -> Result<u32> {
+			let details: Vec<&str> = prompt.details.iter().map(|d| d.value.as_str()).collect();
 			self.asked
 				.lock()
 				.expect("lock")
-				.push((prompt.to_owned(), description.to_owned()));
+				.push((prompt.title.clone(), details.join("\n")));
 			let answer = self.answers.lock().expect("lock").pop_front();
 			Ok(answer.expect("a prompt was expected"))
 		}
 
-		async fn prompt_text(&self, _: bool, _: &str, _: &str, _: &[Source]) -> Result<String> {
+		async fn prompt_text(&self, _: &Prompt, _: bool) -> Result<String> {
 			unreachable!()
 		}
 
-		async fn display_text(&self, _: bool, _: &str, _: &[Source]) -> Result<()> {
+		async fn display_text(&self, _: &Prompt, _: bool) -> Result<()> {
 			unreachable!()
 		}
 	}
@@ -393,7 +388,7 @@ mod tests {
 		assert_eq!(asked.len(), 1);
 		assert_eq!(asked[0].0, "Sign");
 		assert!(
-			asked[0].1.contains("Signer &lt;signer@example.com&gt;"),
+			asked[0].1.contains("Signer <signer@example.com>"),
 			"{asked:?}"
 		);
 

@@ -5,38 +5,17 @@ use nix::unistd::{Uid, User};
 use serde::{Deserialize, Serialize};
 use zbus::zvariant::{OwnedValue, Type, Value};
 
-pub fn emphasize(s: impl AsRef<str>) -> String {
-	format!("<span style=\"italic\">&lt;{}&gt;</span>", escape(s),)
-}
-fn command(s: impl AsRef<str>) -> String {
-	format!("<u><tt>{}</tt></u>", s.as_ref())
-}
-fn escape(s: impl AsRef<str>) -> String {
-	s.as_ref()
-		.replace("&", "&quot;")
-		.replace("<", "&lt;")
-		.replace(">", "&gt;")
-}
-
 pub struct PidDisplay(pub u32);
 impl fmt::Display for PidDisplay {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		if self.0 == 1 {
-			emphasize("init").fmt(f)
+			f.write_str("<init>")
 		} else if let Ok(proc) = fs::read_to_string(format!("/proc/{}/cmdline", self.0)) {
-			write!(
-				f,
-				"command: {}",
-				command(
-					proc.replace("\0", " ")
-						.strip_suffix(" ")
-						.expect("cmdline should end with NUL")
-				)
-			)
+			write!(f, "command: {}", proc.replace("\0", " ").trim_end())
 		} else if let Ok(proc) = fs::read_to_string(format!("/proc/{}/comm", self.0)) {
-			write!(f, "process: {}", command(proc.replace("\0", " ")))
+			write!(f, "process: {}", proc.trim_end())
 		} else {
-			emphasize("unknown process").fmt(f)
+			f.write_str("<unknown process>")
 		}
 	}
 }
@@ -73,20 +52,16 @@ impl fmt::Display for Identity {
 						if u.gecos.is_empty() {
 							"".to_owned()
 						} else {
-							format!(": {}", escape(u.gecos.to_string_lossy()))
+							format!(": {}", u.gecos.to_string_lossy())
 						}
 					),
-					Ok(None) => emphasize("not found").fmt(f),
-					Err(e) => {
-						let user = format!("could not get user: {e}");
-						emphasize(&user).fmt(f)?;
-						Ok(())
-					}
+					Ok(None) => f.write_str("<not found>"),
+					Err(e) => write!(f, "<could not get user: {e}>"),
 				},
 
-				_ => emphasize("unknown uid").fmt(f),
+				_ => f.write_str("<unknown uid>"),
 			},
-			_ => emphasize(format!("identity of unknown kind: {}", self.kind)).fmt(f),
+			_ => write!(f, "<identity of unknown kind: {}>", self.kind),
 		}
 	}
 }

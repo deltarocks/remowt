@@ -4,105 +4,65 @@ use std::result;
 #[cfg(unix)]
 pub mod auto;
 pub mod bifrost;
-pub mod rofi;
+#[cfg(unix)]
+pub mod desktop;
+#[cfg(unix)]
+mod dialog;
 
 pub use remowt_link_shared::Source;
 pub use remowt_link_shared::generated::remowt::prompt::service::Error;
+pub use remowt_link_shared::prompt::{Detail, Prompt};
 
 pub type Result<T, E = Error> = result::Result<T, E>;
 
 pub trait Prompter: Send + Sync {
-	fn prompt_radio(
-		&self,
-		prompt: &str,
-		description: &str,
-		source: &[Source],
-	) -> impl Future<Output = Result<bool>> + Send {
-		let fut = self.prompt_enum(prompt, description, &["No", "Yes"], source);
+	fn prompt_radio(&self, prompt: &Prompt) -> impl Future<Output = Result<bool>> + Send {
+		let fut = self.prompt_enum(prompt, &["No", "Yes"]);
 		async { fut.await.map(|v| v == 1) }
 	}
 	fn prompt_enum(
 		&self,
-		prompt: &str,
-		description: &str,
+		prompt: &Prompt,
 		variants: &[&str],
-		source: &[Source],
 	) -> impl Future<Output = Result<u32>> + Send;
 	fn prompt_text(
 		&self,
+		prompt: &Prompt,
 		echo: bool,
-		prompt: &str,
-		description: &str,
-		source: &[Source],
 	) -> impl Future<Output = Result<String>> + Send;
-	fn display_text(
-		&self,
-		error: bool,
-		description: &str,
-		source: &[Source],
-	) -> impl Future<Output = Result<()>> + Send;
-}
-pub trait BlockingPrompter {
-	fn prompt_radio(&self, prompt: &str, description: &str, source: &[Source]) -> Result<bool> {
-		self.prompt_enum(prompt, description, &["No", "Yes"], source)
-			.map(|v| v == 1)
-	}
-	fn prompt_enum(
-		&self,
-		prompt: &str,
-		description: &str,
-		variants: &[&str],
-		source: &[Source],
-	) -> Result<u32>;
-	fn prompt_text(
-		&self,
-		echo: bool,
-		prompt: &str,
-		description: &str,
-		source: &[Source],
-	) -> Result<String>;
-	fn display_text(&self, error: bool, description: &str, source: &[Source]) -> Result<()>;
+	fn display_text(&self, prompt: &Prompt, error: bool)
+	-> impl Future<Output = Result<()>> + Send;
 }
 impl<P> Prompter for &P
 where
 	P: Prompter,
 {
-	fn prompt_radio(
-		&self,
-		prompt: &str,
-		description: &str,
-		source: &[Source],
-	) -> impl Future<Output = Result<bool>> + Send {
-		(*self).prompt_radio(prompt, description, source)
+	fn prompt_radio(&self, prompt: &Prompt) -> impl Future<Output = Result<bool>> + Send {
+		(*self).prompt_radio(prompt)
 	}
 
 	fn prompt_enum(
 		&self,
-		prompt: &str,
-		description: &str,
+		prompt: &Prompt,
 		variants: &[&str],
-		source: &[Source],
 	) -> impl Future<Output = Result<u32>> + Send {
-		(*self).prompt_enum(prompt, description, variants, source)
+		(*self).prompt_enum(prompt, variants)
 	}
 
 	fn prompt_text(
 		&self,
+		prompt: &Prompt,
 		echo: bool,
-		prompt: &str,
-		description: &str,
-		source: &[Source],
 	) -> impl Future<Output = Result<String>> + Send {
-		(*self).prompt_text(echo, prompt, description, source)
+		(*self).prompt_text(prompt, echo)
 	}
 
 	fn display_text(
 		&self,
+		prompt: &Prompt,
 		error: bool,
-		description: &str,
-		source: &[Source],
 	) -> impl Future<Output = Result<()>> + Send {
-		(*self).display_text(error, description, source)
+		(*self).display_text(prompt, error)
 	}
 }
 
@@ -110,76 +70,44 @@ where
 pub struct PrependSourcePrompter<P> {
 	pub prompter: P,
 	pub source: Vec<Source>,
-	pub description: String,
+	pub message: String,
+	pub details: Vec<Detail>,
 }
 impl<P> PrependSourcePrompter<P> {
-	fn source(&self, input: &[Source]) -> Vec<Source> {
-		let mut out = self.source.clone();
-		out.extend(input.iter().cloned());
-		out
-	}
-	fn description(&self, input: &str) -> String {
-		if self.description.is_empty() {
-			input.to_owned()
-		} else if input.is_empty() {
-			self.description.to_owned()
-		} else {
-			format!("{input}\n\n{}", self.description)
+	fn extend(&self, input: &Prompt) -> Prompt {
+		let mut out = input.clone();
+		out.source.splice(0..0, self.source.iter().cloned());
+		if !self.message.is_empty() {
+			if !out.message.is_empty() {
+				out.message.push_str("\n\n");
+			}
+			out.message.push_str(&self.message);
 		}
+		out.details.extend(self.details.iter().cloned());
+		out
 	}
 }
 impl<P> Prompter for PrependSourcePrompter<P>
 where
 	P: Prompter + Sync,
 {
-	async fn prompt_radio(
-		&self,
-		prompt: &str,
-		description: &str,
-		source: &[Source],
-	) -> Result<bool> {
+	async fn prompt_radio(&self, prompt: &Prompt) -> Result<bool> {
+		self.prompter.prompt_radio(&self.extend(prompt)).await
+	}
+
+	async fn prompt_enum(&self, prompt: &Prompt, variants: &[&str]) -> Result<u32> {
 		self.prompter
-			.prompt_radio(prompt, &self.description(description), &self.source(source))
+			.prompt_enum(&self.extend(prompt), variants)
 			.await
 	}
 
-	async fn prompt_enum(
-		&self,
-		prompt: &str,
-		description: &str,
-		variants: &[&str],
-		source: &[Source],
-	) -> Result<u32> {
-		self.prompter
-			.prompt_enum(
-				prompt,
-				&self.description(description),
-				variants,
-				&self.source(source),
-			)
-			.await
+	async fn prompt_text(&self, prompt: &Prompt, echo: bool) -> Result<String> {
+		self.prompter.prompt_text(&self.extend(prompt), echo).await
 	}
 
-	async fn prompt_text(
-		&self,
-		echo: bool,
-		prompt: &str,
-		description: &str,
-		source: &[Source],
-	) -> Result<String> {
+	async fn display_text(&self, prompt: &Prompt, error: bool) -> Result<()> {
 		self.prompter
-			.prompt_text(
-				echo,
-				prompt,
-				&self.description(description),
-				&self.source(source),
-			)
-			.await
-	}
-
-	async fn display_text(&self, error: bool, description: &str, source: &[Source]) -> Result<()> {
-		self.prompter
-			.display_text(error, &self.description(description), &self.source(source))
+			.display_text(&self.extend(prompt), error)
 			.await
 	}
 }

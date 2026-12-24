@@ -1,7 +1,6 @@
 {
   craneLib,
   remowt-agents-bundle,
-  rofi,
   src,
 }:
 let
@@ -13,5 +12,4 @@ craneLib.buildPackage {
   cargoExtraArgs = "--locked -p ${pname}";
 
   REMOWT_AGENTS_DIR = "${remowt-agents-bundle}";
-  ROFI = "${rofi}/bin/rofi";
 }

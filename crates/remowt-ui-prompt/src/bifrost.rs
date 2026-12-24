@@ -6,7 +6,7 @@ use remowt_link_shared::generated::remowt::prompt::service;
 pub use remowt_link_shared::generated::remowt::prompt::service::Client as PromptEndpointsClient;
 use remowt_link_shared::{Address, BifConfig, ConnId};
 
-use crate::{Error, Prompter, Source};
+use crate::{Error, Prompt, Prompter, Source};
 
 pub struct PromptEndpoints<P>(pub P);
 
@@ -19,82 +19,34 @@ where
 	async fn prompt_enum(
 		&self,
 		_from: Address,
-		prompt: String,
-		description: String,
+		prompt: Prompt,
 		variants: Vec<String>,
-		source: Vec<Source>,
 	) -> Answer<u32> {
 		let variants: Vec<&str> = variants.iter().map(|v| v.as_str()).collect();
-		self.0
-			.prompt_enum(&prompt, &description, &variants, &source)
-			.await
+		self.0.prompt_enum(&prompt, &variants).await
 	}
 
-	async fn prompt_text(
-		&self,
-		_from: Address,
-		echo: bool,
-		prompt: String,
-		description: String,
-		source: Vec<Source>,
-	) -> Answer<String> {
-		self.0
-			.prompt_text(echo, &prompt, &description, &source)
-			.await
+	async fn prompt_text(&self, _from: Address, prompt: Prompt, echo: bool) -> Answer<String> {
+		self.0.prompt_text(&prompt, echo).await
 	}
 
-	async fn display_text(
-		&self,
-		_from: Address,
-		error: bool,
-		description: String,
-		source: Vec<Source>,
-	) -> Answer<()> {
-		self.0.display_text(error, &description, &source).await
+	async fn display_text(&self, _from: Address, prompt: Prompt, error: bool) -> Answer<()> {
+		self.0.display_text(&prompt, error).await
 	}
 }
 
 impl<C: Config> Prompter for PromptEndpointsClient<C> {
-	async fn prompt_enum(
-		&self,
-		prompt: &str,
-		description: &str,
-		variants: &[&str],
-		source: &[Source],
-	) -> crate::Result<u32> {
-		self.prompt_enum(
-			prompt.to_owned(),
-			description.to_owned(),
-			variants.iter().map(|v| (*v).to_owned()).collect(),
-			source.to_vec(),
-		)
-		.await
+	async fn prompt_enum(&self, prompt: &Prompt, variants: &[&str]) -> crate::Result<u32> {
+		let variants = variants.iter().map(|v| (*v).to_owned()).collect();
+		self.prompt_enum(prompt.clone(), variants).await
 	}
 
-	async fn prompt_text(
-		&self,
-		echo: bool,
-		prompt: &str,
-		description: &str,
-		source: &[Source],
-	) -> crate::Result<String> {
-		self.prompt_text(
-			echo,
-			prompt.to_owned(),
-			description.to_owned(),
-			source.to_vec(),
-		)
-		.await
+	async fn prompt_text(&self, prompt: &Prompt, echo: bool) -> crate::Result<String> {
+		self.prompt_text(prompt.clone(), echo).await
 	}
 
-	async fn display_text(
-		&self,
-		error: bool,
-		description: &str,
-		source: &[Source],
-	) -> crate::Result<()> {
-		self.display_text(error, description.to_owned(), source.to_vec())
-			.await
+	async fn display_text(&self, prompt: &Prompt, error: bool) -> crate::Result<()> {
+		self.display_text(prompt.clone(), error).await
 	}
 }
 
@@ -113,13 +65,13 @@ impl PromptSources {
 		self.0.lock().expect("lock").insert(conn, source);
 	}
 
-	fn of(&self, from: &Address, input: Vec<Source>) -> Vec<Source> {
-		let mut out = from
+	fn extend(&self, from: &Address, mut prompt: Prompt) -> Prompt {
+		let known = from
 			.conn()
 			.and_then(|conn| self.0.lock().expect("lock").get(&conn).cloned())
 			.unwrap_or_default();
-		out.extend(input);
-		out
+		prompt.source.splice(0..0, known);
+		prompt
 	}
 }
 
@@ -135,43 +87,22 @@ where
 	async fn prompt_enum(
 		&self,
 		from: Address,
-		prompt: String,
-		description: String,
+		prompt: Prompt,
 		variants: Vec<String>,
-		source: Vec<Source>,
 	) -> Answer<u32> {
 		let variants: Vec<&str> = variants.iter().map(|v| v.as_str()).collect();
-		let source = self.sources.of(&from, source);
-		self.prompter
-			.prompt_enum(&prompt, &description, &variants, &source)
-			.await
+		let prompt = self.sources.extend(&from, prompt);
+		self.prompter.prompt_enum(&prompt, &variants).await
 	}
 
-	async fn prompt_text(
-		&self,
-		from: Address,
-		echo: bool,
-		prompt: String,
-		description: String,
-		source: Vec<Source>,
-	) -> Answer<String> {
-		let source = self.sources.of(&from, source);
-		self.prompter
-			.prompt_text(echo, &prompt, &description, &source)
-			.await
+	async fn prompt_text(&self, from: Address, prompt: Prompt, echo: bool) -> Answer<String> {
+		let prompt = self.sources.extend(&from, prompt);
+		self.prompter.prompt_text(&prompt, echo).await
 	}
 
-	async fn display_text(
-		&self,
-		from: Address,
-		error: bool,
-		description: String,
-		source: Vec<Source>,
-	) -> Answer<()> {
-		let source = self.sources.of(&from, source);
-		self.prompter
-			.display_text(error, &description, &source)
-			.await
+	async fn display_text(&self, from: Address, prompt: Prompt, error: bool) -> Answer<()> {
+		let prompt = self.sources.extend(&from, prompt);
+		self.prompter.display_text(&prompt, error).await
 	}
 }
 

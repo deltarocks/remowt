@@ -4,13 +4,13 @@ use remowt_link_shared::{Address, BifConfig, gateway};
 use tracing::debug;
 
 use crate::bifrost::PromptEndpointsClient;
-use crate::rofi::RofiPrompter;
-use crate::{Prompter, Result, Source};
+use crate::desktop::DesktopPrompter;
+use crate::{Prompt, Prompter, Result};
 
 #[derive(Clone)]
 pub struct AutoPrompter {
 	remote: Option<PromptEndpointsClient<BifConfig>>,
-	fallback: RofiPrompter,
+	fallback: DesktopPrompter,
 }
 
 impl AutoPrompter {
@@ -18,13 +18,13 @@ impl AutoPrompter {
 		let remote = match gateway::local_socket() {
 			Ok(path) => Self::try_connect(&path).await,
 			Err(e) => {
-				debug!("no local gateway socket, falling back to rofi: {e}");
+				debug!("no local gateway socket, drawing prompts here: {e}");
 				None
 			}
 		};
 		Self {
 			remote,
-			fallback: RofiPrompter::default(),
+			fallback: DesktopPrompter::default(),
 		}
 	}
 
@@ -32,7 +32,7 @@ impl AutoPrompter {
 		match gateway::connect(path).await {
 			Ok(rpc) => Some(PromptEndpointsClient::new(rpc.remote(Address::User))),
 			Err(e) => {
-				debug!("local prompt agent unavailable, falling back to rofi: {e}");
+				debug!("local prompt agent unavailable, drawing prompts here: {e}");
 				None
 			}
 		}
@@ -40,40 +40,24 @@ impl AutoPrompter {
 }
 
 impl Prompter for AutoPrompter {
-	async fn prompt_enum(
-		&self,
-		prompt: &str,
-		description: &str,
-		variants: &[&str],
-		source: &[Source],
-	) -> Result<u32> {
-		if let Some(remote) = &self.remote {
-			return Prompter::prompt_enum(remote, prompt, description, variants, source).await;
+	async fn prompt_enum(&self, prompt: &Prompt, variants: &[&str]) -> Result<u32> {
+		match &self.remote {
+			Some(remote) => Prompter::prompt_enum(remote, prompt, variants).await,
+			None => self.fallback.prompt_enum(prompt, variants).await,
 		}
-		self.fallback
-			.prompt_enum(prompt, description, variants, source)
-			.await
 	}
 
-	async fn prompt_text(
-		&self,
-		echo: bool,
-		prompt: &str,
-		description: &str,
-		source: &[Source],
-	) -> Result<String> {
-		if let Some(remote) = &self.remote {
-			return Prompter::prompt_text(remote, echo, prompt, description, source).await;
+	async fn prompt_text(&self, prompt: &Prompt, echo: bool) -> Result<String> {
+		match &self.remote {
+			Some(remote) => Prompter::prompt_text(remote, prompt, echo).await,
+			None => self.fallback.prompt_text(prompt, echo).await,
 		}
-		self.fallback
-			.prompt_text(echo, prompt, description, source)
-			.await
 	}
 
-	async fn display_text(&self, error: bool, description: &str, source: &[Source]) -> Result<()> {
-		if let Some(remote) = &self.remote {
-			return Prompter::display_text(remote, error, description, source).await;
+	async fn display_text(&self, prompt: &Prompt, error: bool) -> Result<()> {
+		match &self.remote {
+			Some(remote) => Prompter::display_text(remote, prompt, error).await,
+			None => self.fallback.display_text(prompt, error).await,
 		}
-		self.fallback.display_text(error, description, source).await
 	}
 }

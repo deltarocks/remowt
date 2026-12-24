@@ -13,10 +13,10 @@ use bifrostlink::Rpc;
 use remowt_link_shared::port::watched_port;
 use remowt_link_shared::session_cookie::{self, CookieHash};
 use remowt_link_shared::{Address, BifConfig, gateway};
-use remowt_polkit_shared::{Identity, PidDisplay, emphasize};
+use remowt_polkit_shared::{Identity, PidDisplay};
 use remowt_ui_prompt::bifrost::{PromptEndpointsClient, serve_prompts};
-use remowt_ui_prompt::rofi::RofiPrompter;
-use remowt_ui_prompt::{PrependSourcePrompter, Prompter, Source};
+use remowt_ui_prompt::desktop::DesktopPrompter;
+use remowt_ui_prompt::{Detail, PrependSourcePrompter, Prompt, Prompter, Source};
 use tempfile::TempDir;
 use tokio::fs;
 use tokio::net::UnixListener;
@@ -79,7 +79,6 @@ where
 		cookie: String,
 		identities: Vec<Identity>,
 	) -> zbus::fdo::Result<()> {
-		use std::fmt::Write;
 		debug!("begin auth");
 		let _cancel_guard = Arc::new(OnceLock::new());
 		let task = {
@@ -90,26 +89,23 @@ where
 			tokio::task::spawn(async move {
 				let _cancel_guard = _cancel_guard.clone();
 				trace!("conversation task");
-				let mut description = format!("{message}\n\n<b>Action id:</b> {action_id}",);
-				if let Some(subject) = details.remove("polkit.caller-pid") {
-					let _ = write!(description, "\n<b>Caller:</b> ");
-					if let Ok(pid) = subject.parse::<u32>() {
-						let _ = write!(description, "{}", PidDisplay(pid));
-					} else {
-						let _ = write!(description, "{}", emphasize("invalid pid"));
-					}
-				}
-				if let Some(subject) = details.remove("polkit.subject-pid") {
-					let _ = write!(description, "\n<b>Subject:</b> ");
-					if let Ok(pid) = subject.parse::<u32>() {
-						let _ = write!(description, "{}", PidDisplay(pid));
-					} else {
-						let _ = write!(description, "{}", emphasize("invalid pid"));
+				let mut shown = vec![detail("Action", action_id)];
+				for (label, key) in [
+					("Caller", "polkit.caller-pid"),
+					("Subject", "polkit.subject-pid"),
+				] {
+					if let Some(pid) = details.remove(key) {
+						let process = match pid.parse::<u32>() {
+							Ok(pid) => PidDisplay(pid).to_string(),
+							Err(_) => "<invalid pid>".to_owned(),
+						};
+						shown.push(detail(label, process));
 					}
 				}
 				let mut prompter = PrependSourcePrompter {
 					source: vec![Source(Cow::Borrowed("polkit agent"))],
-					description: description.clone(),
+					message,
+					details: shown,
 					prompter,
 				};
 
@@ -127,22 +123,19 @@ where
 					1 => 0,
 					_ => prompter
 						.prompt_enum(
-							"Identity",
-							"Select identity to use for polkit authorization",
+							&Prompt::new("Identity")
+								.message("Select identity to use for polkit authorization"),
 							&identity_displays,
-							&[],
 						)
 						.await
 						.map_err(prompt_err)?,
 				};
 				debug!("identity chosen");
 
-				let _ = write!(
-					description,
-					"\n<b>Identity:</b> {}",
-					identities[choosen_identity as usize]
-				);
-				prompter.description = description;
+				prompter.details.push(detail(
+					"Identity",
+					identities[choosen_identity as usize].to_string(),
+				));
 
 				prompter.source.push(Source(Cow::Borrowed("polkit daemon")));
 
@@ -187,6 +180,13 @@ where
 	}
 }
 
+fn detail(label: &str, value: String) -> Detail {
+	Detail {
+		label: label.to_owned(),
+		value,
+	}
+}
+
 fn prompt_err(value: remowt_ui_prompt::Error) -> fdo::Error {
 	use remowt_ui_prompt::Error;
 	match value {
@@ -217,11 +217,11 @@ pub(crate) async fn main_real() -> anyhow::Result<()> {
 	let helper = SocketHelper {
 		fallback: SuidHelper,
 	};
-	let rofi = RofiPrompter::default();
-	register_auth_agent(&system_conn, Agent::new(helper, rofi.clone())).await?;
+	let prompter = DesktopPrompter::default();
+	register_auth_agent(&system_conn, Agent::new(helper, prompter.clone())).await?;
 
 	let rpc = Rpc::<BifConfig>::new(Address::User);
-	serve_prompts(&rpc, rofi);
+	serve_prompts(&rpc, prompter);
 
 	gateway::serve(rpc.clone(), &gateway::local_socket()?).await?;
 

@@ -219,7 +219,8 @@ async fn main() -> anyhow::Result<()> {
 			Opts::Local { .. } => vec![],
 			Opts::Rsync { .. } => unreachable!(),
 		},
-		description: "".to_owned(),
+		message: String::new(),
+		details: vec![],
 	};
 	serve_prompts(&rpc, prompter.clone());
 	if conn.ssh().is_some() {

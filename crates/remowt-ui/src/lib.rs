@@ -1,0 +1,58 @@
+use std::io;
+
+pub mod paint;
+mod wayland;
+
+pub use wayland::show_prompt;
+
+use crate::paint::{Canvas, Fonts, Size};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+	#[error("no wayland display: {0}")]
+	Connect(#[from] wayland_client::ConnectError),
+	#[error("listing the compositor's protocols failed: {0}")]
+	Globals(#[from] wayland_client::globals::GlobalError),
+	#[error("the compositor lacks a protocol: {0}")]
+	Protocol(#[from] wayland_client::globals::BindError),
+	#[error("the compositor ended the connection: {0}")]
+	Dispatch(#[from] wayland_client::DispatchError),
+	#[error("the connection to the compositor failed: {0}")]
+	Wayland(#[from] wayland_client::backend::WaylandError),
+	#[error("{0}")]
+	Io(#[from] io::Error),
+	#[error("no fonts are installed")]
+	NoFonts,
+	#[error("the compositor closed the surface")]
+	Closed,
+	#[error("cancelled")]
+	Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+	Text(String),
+	Enter,
+	Escape,
+	Up,
+	Down,
+	Next,
+	Previous,
+	Backspace,
+	Clear,
+	PointerMoved { x: f32, y: f32 },
+	Clicked { x: f32, y: f32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+	Idle,
+	Redraw,
+	Done,
+}
+
+pub trait App: Send {
+	fn layout(&mut self, fonts: &mut Fonts, max: Size) -> Size;
+	fn draw(&self, fonts: &mut Fonts, canvas: &mut Canvas);
+	fn input(&mut self, input: Input) -> Flow;
+}
