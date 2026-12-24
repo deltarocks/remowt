@@ -613,7 +613,19 @@ namespace(remowt) {
 		@display("udp forward requires the iroh fast path, which is not established")
 		error(NoIroh);
 
-		throws(TunnelFailed, ConnectFailed, BadAddr, NoIroh);
+		@display("listening on {path} failed: {message}")
+		error(ListenFailed) {
+			field(path) => text;
+			field(message) => text;
+		};
+
+		throws(TunnelFailed, ConnectFailed, BadAddr, NoIroh, ListenFailed);
+
+		interface(UnixListener) {
+			request(accept, id: 1) {
+				field(tunnel) => pipe;
+			};
+		};
 
 		service(Service) {
 			request(connect_tcp, id: 1) {
@@ -629,6 +641,10 @@ namespace(remowt) {
 				field(tunnel) => pipe;
 				field(path) => text;
 			};
+
+			request(listen_unix, id: 4) {
+				field(path) => text;
+			} => UnixListener;
 		};
 	};
 };

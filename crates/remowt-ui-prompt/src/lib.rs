@@ -106,6 +106,7 @@ where
 	}
 }
 
+#[derive(Clone)]
 pub struct PrependSourcePrompter<P> {
 	pub prompter: P,
 	pub source: Vec<Source>,

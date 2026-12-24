@@ -5,6 +5,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail};
 use camino::Utf8PathBuf;
@@ -14,15 +15,20 @@ use nix::sys::termios::{self, SetArg, Termios};
 use remowt_client::editor::SshEditor;
 use remowt_client::{AgentBundle, Network, Remowt, SshOptions};
 use remowt_link_shared::editor::serve_editor;
+use remowt_link_shared::generated::remowt::pty::ShellSpec;
+use remowt_link_shared::generated::remowt::subprocess::EnvVar;
 use remowt_ui_prompt::auto::AutoPrompter;
 use remowt_ui_prompt::bifrost::serve_prompts;
 use remowt_ui_prompt::{PrependSourcePrompter, Source};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::signal::unix::{SignalKind, signal};
-use tracing::{debug, info};
+use tokio::time::timeout;
+use tracing::{debug, error, info};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
+
+const GPG_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Parser)]
 enum Opts {
@@ -31,6 +37,11 @@ enum Opts {
 		host: String,
 		#[arg(long)]
 		escalate: bool,
+		#[arg(
+			long,
+			help = "Don't let gpg in the remote shell ask to sign and decrypt with the local keys"
+		)]
+		no_gpg: bool,
 	},
 	/// Connect to local host for testing the connectivity.
 	Local {
@@ -188,7 +199,7 @@ async fn main() -> anyhow::Result<()> {
 		return run_rsync(&bundle, src, dst).await;
 	}
 	let (conn, escalate) = match &opts {
-		Opts::Ssh { host, escalate } => (
+		Opts::Ssh { host, escalate, .. } => (
 			Remowt::connect(host, &bundle, "remowt-ssh".to_owned()).await?,
 			*escalate,
 		),
@@ -198,32 +209,57 @@ async fn main() -> anyhow::Result<()> {
 		),
 		Opts::Rsync { .. } => unreachable!(),
 	};
+	let forward_gpg = !escalate && matches!(opts, Opts::Ssh { no_gpg: false, .. });
 	let rpc = conn.rpc();
 
-	serve_prompts(
-		&rpc,
-		PrependSourcePrompter {
-			prompter: AutoPrompter::new().await,
-			source: match opts {
-				Opts::Ssh { host, .. } => vec![Source(Cow::Owned(format!("ssh host: {}", host)))],
-				Opts::Local { .. } => vec![],
-				Opts::Rsync { .. } => unreachable!(),
-			},
-			description: "".to_owned(),
+	let prompter = PrependSourcePrompter {
+		prompter: AutoPrompter::new().await,
+		source: match opts {
+			Opts::Ssh { host, .. } => vec![Source(Cow::Owned(format!("ssh host: {}", host)))],
+			Opts::Local { .. } => vec![],
+			Opts::Rsync { .. } => unreachable!(),
 		},
-	);
+		description: "".to_owned(),
+	};
+	serve_prompts(&rpc, prompter.clone());
 	if conn.ssh().is_some() {
 		serve_editor(&rpc, SshEditor { conn: conn.clone() });
 	}
 
 	debug!("entering shell");
-	run_shell(&conn, escalate).await?;
+	let gpg = if forward_gpg {
+		match timeout(GPG_SETUP_TIMEOUT, conn.forward_gpg(prompter)).await {
+			Ok(Ok(gpg)) => Some(gpg),
+			Ok(Err(e)) => {
+				error!("gpg is not forwarded: {e:#}");
+				None
+			}
+			Err(_) => {
+				error!("gpg is not forwarded: setup took over {GPG_SETUP_TIMEOUT:?}");
+				None
+			}
+		}
+	} else {
+		None
+	};
+	let env = gpg
+		.iter()
+		.map(|gpg| EnvVar {
+			key: "PATH".to_owned(),
+			value: gpg.path().to_owned(),
+		})
+		.collect();
+	let result = run_shell(&conn, escalate, env).await;
+	if let Some(gpg) = gpg {
+		gpg.close().await;
+	}
+	result?;
 	debug!("shell ended");
 
 	Ok(())
 }
 
-async fn run_shell(conn: &Remowt, escalate: bool) -> anyhow::Result<()> {
+async fn run_shell(conn: &Remowt, escalate: bool, env: Vec<EnvVar>) -> anyhow::Result<()> {
 	let term = match std::env::var("TERM") {
 		Ok(v) => v,
 		Err(VarError::NotPresent) => "xterm-256color".to_owned(),
@@ -231,7 +267,16 @@ async fn run_shell(conn: &Remowt, escalate: bool) -> anyhow::Result<()> {
 	};
 	let (cols, rows) = term_size().unwrap_or((80, 24));
 
-	let shell = conn.open_shell(&term, cols, rows, escalate).await?;
+	let spec = ShellSpec {
+		program: None,
+		args: vec![],
+		env,
+		cwd: None,
+		term,
+		cols,
+		rows,
+	};
+	let shell = conn.open_shell_with(spec, escalate).await?;
 	let resizer = shell.resizer();
 	let stream = shell.stream;
 

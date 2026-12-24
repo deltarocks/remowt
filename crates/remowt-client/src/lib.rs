@@ -42,7 +42,9 @@ use tracing::{Instrument as _, debug, info, warn};
 use uuid::Uuid;
 
 pub mod editor;
+mod expose;
 mod forwarded;
+mod gpg;
 mod rsync;
 mod shell;
 mod ssh_exec;
@@ -55,7 +57,9 @@ use self::ssh_exec::SshExecChild;
 pub use self::subprocess::{
 	DetachedOptions, RemowtChild, RemowtDetached, SpawnOptions, StderrMode, StdioMode,
 };
+pub use expose::ExposedUnix;
 pub use forwarded::{RemowtListener, RemowtStream};
+pub use gpg::ForwardedGpg;
 pub use rsync::SyncStats;
 pub use shell::{RemowtShell, RemowtShellResizer, RemowtShellWaiter};
 pub use write::WriteOptions;

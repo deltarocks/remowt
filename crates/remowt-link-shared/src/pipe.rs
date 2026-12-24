@@ -111,8 +111,8 @@ mod tests {
 	use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 	use super::{IROH, IROH_RANK, IrohCarrier, Pipe, serve_iroh};
-	use crate::generated::remowt::forward::NoIroh;
 	use crate::generated::remowt::forward::service::{self, Error};
+	use crate::generated::remowt::forward::{NoIroh, UnixListener};
 	use crate::iroh_tunnel::tests::connected_pair;
 	use crate::iroh_tunnel::{DatagramRouter, TunnelDialer};
 	use crate::port::child_port;
@@ -151,6 +151,9 @@ mod tests {
 			_tunnel: Pipe,
 			_path: String,
 		) -> Result<(), Error> {
+			Err(NoIroh {}.into())
+		}
+		async fn listen_unix(&self, _from: Address, _path: String) -> Result<UnixListener, Error> {
 			Err(NoIroh {}.into())
 		}
 	}
@@ -288,6 +291,9 @@ mod tests {
 			_tunnel: Pipe,
 			_path: String,
 		) -> Result<(), Error> {
+			Err(NoIroh {}.into())
+		}
+		async fn listen_unix(&self, _from: Address, _path: String) -> Result<UnixListener, Error> {
 			Err(NoIroh {}.into())
 		}
 	}

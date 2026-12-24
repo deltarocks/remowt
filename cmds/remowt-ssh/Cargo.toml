@@ -13,7 +13,7 @@ nix = { workspace = true, features = ["term"] }
 remowt-client.workspace = true
 remowt-link-shared.workspace = true
 remowt-ui-prompt.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "signal"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "signal", "time"] }
 tracing.workspace = true
 tracing-journald.workspace = true
 tracing-subscriber.workspace = true

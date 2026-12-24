@@ -7,6 +7,7 @@ use crate::bifrost::PromptEndpointsClient;
 use crate::rofi::RofiPrompter;
 use crate::{Prompter, Result, Source};
 
+#[derive(Clone)]
 pub struct AutoPrompter {
 	remote: Option<PromptEndpointsClient<BifConfig>>,
 	fallback: RofiPrompter,

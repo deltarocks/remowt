@@ -7,7 +7,10 @@ use bifrostlink::Resource;
 use remowt_link_shared::generated::remowt::forward::service;
 pub use remowt_link_shared::generated::remowt::forward::service::Client as ForwardClient;
 pub use remowt_link_shared::generated::remowt::forward::service::Error;
-use remowt_link_shared::generated::remowt::forward::{BadAddr, ConnectFailed, TunnelFailed};
+use remowt_link_shared::generated::remowt::forward::{
+	BadAddr, ConnectFailed, ListenFailed, TunnelFailed,
+};
+pub use remowt_link_shared::generated::remowt::forward::{UnixListener, unix_listener};
 use remowt_link_shared::iroh_tunnel::DatagramRouter;
 use remowt_link_shared::pipe::Pipe;
 use remowt_link_shared::{Address, BifConfig};
@@ -22,6 +25,44 @@ fn connect_failed(addr: String, error: std::io::Error) -> Error {
 		addr,
 		error: error.to_string(),
 	})
+}
+
+fn listen_failed(path: String, error: std::io::Error) -> ListenFailed {
+	ListenFailed {
+		path,
+		message: error.to_string(),
+	}
+}
+
+#[cfg(unix)]
+struct ListenerHandle {
+	listener: tokio::net::UnixListener,
+	path: String,
+}
+
+#[cfg(unix)]
+impl Drop for ListenerHandle {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_file(&self.path);
+	}
+}
+
+#[cfg(unix)]
+impl unix_listener::Server for ListenerHandle {
+	async fn accept(&self, tunnel: Pipe) -> Result<(), unix_listener::Error> {
+		let (mut unix, _) = self
+			.listener
+			.accept()
+			.await
+			.map_err(|e| listen_failed(self.path.clone(), e))?;
+		let mut stream = tunnel.connect().await.map_err(|e| TunnelFailed {
+			message: e.to_string(),
+		})?;
+		tokio::spawn(async move {
+			let _ = tokio::io::copy_bidirectional(&mut stream, &mut unix).await;
+		});
+		Ok(())
+	}
 }
 
 #[derive(Clone)]
@@ -127,6 +168,33 @@ impl Forward {
 		Ok(())
 	}
 
+	#[cfg(unix)]
+	async fn listen_unix(&self, path: String) -> Result<UnixListener, Error> {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let listener =
+			tokio::net::UnixListener::bind(&path).map_err(|e| listen_failed(path.clone(), e))?;
+		let handle = ListenerHandle {
+			listener,
+			path: path.clone(),
+		};
+		std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+			.map_err(|e| listen_failed(path, e))?;
+		Ok(UnixListener::new(handle))
+	}
+
+	#[cfg(not(unix))]
+	async fn listen_unix(&self, path: String) -> Result<UnixListener, Error> {
+		Err(listen_failed(
+			path,
+			std::io::Error::new(
+				std::io::ErrorKind::Unsupported,
+				"unix sockets are not supported here",
+			),
+		)
+		.into())
+	}
+
 	#[cfg(not(unix))]
 	async fn connect_unix(&self, _tunnel: Pipe, path: String) -> Result<(), Error> {
 		Err(connect_failed(
@@ -148,6 +216,9 @@ impl service::Server<BifConfig> for Forward {
 	}
 	async fn connect_unix(&self, _from: Address, tunnel: Pipe, path: String) -> Result<(), Error> {
 		Forward::connect_unix(self, tunnel, path).await
+	}
+	async fn listen_unix(&self, _from: Address, path: String) -> Result<UnixListener, Error> {
+		Forward::listen_unix(self, path).await
 	}
 }
 
