@@ -197,6 +197,27 @@ impl Canvas {
 		}
 	}
 
+	pub fn stroke(&mut self, rect: Rect, radius: f32, width: f32, color: Color) {
+		let s = self.scale;
+		let (x0, y0) = (rect.x * s, rect.y * s);
+		let (half_w, half_h) = (rect.width * s / 2.0, rect.height * s / 2.0);
+		let (cx, cy) = (x0 + half_w, y0 + half_h);
+		let radius = (radius * s).min(half_w).min(half_h);
+		let stroke_w = (width * s).max(1.0);
+		for y in y0.floor() as i32..(y0 + half_h * 2.0).ceil() as i32 {
+			for x in x0.floor() as i32..(x0 + half_w * 2.0).ceil() as i32 {
+				let dx = (x as f32 + 0.5 - cx).abs() - half_w + radius;
+				let dy = (y as f32 + 0.5 - cy).abs() - half_h + radius;
+				let outer = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+				let inner = outer + stroke_w;
+				let coverage = (0.5 - outer).clamp(0.0, 1.0) * (0.5 + inner).clamp(0.0, 1.0);
+				if coverage > 0.0 {
+					self.blend(x, y, color, (coverage * 255.0) as u32);
+				}
+			}
+		}
+	}
+
 	pub fn text(&mut self, fonts: &mut Fonts, text: &Text, x: f32, y: f32) {
 		let scale = self.scale;
 		let [_, r, g, b] = text.color.channels();
@@ -261,5 +282,19 @@ mod tests {
 		canvas.fill(outside, 0.0, Color(0xffff_ffff));
 		assert_eq!(canvas.pixels()[0], 0);
 		assert_eq!(canvas.pixels()[95], 0xffff_ffff);
+	}
+
+	#[test]
+	fn a_stroke_draws_only_the_perimeter() {
+		let mut canvas = Canvas::new(SIZE, 1.0);
+		let all = Rect {
+			x: 0.0,
+			y: 0.0,
+			width: 10.0,
+			height: 10.0,
+		};
+		canvas.stroke(all, 0.0, 1.0, Color(0xffff_0000));
+		assert_eq!(canvas.pixels()[0], 0xffff_0000);
+		assert_eq!(canvas.pixels()[55], 0);
 	}
 }

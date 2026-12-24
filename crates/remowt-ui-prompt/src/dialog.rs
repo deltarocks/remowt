@@ -4,19 +4,39 @@ use tokio::sync::oneshot;
 
 use crate::Prompt;
 
-const BACKGROUND: Color = Color(0xff24_262b);
-const BORDER: Color = Color(0xff4a_4f59);
-const FIELD: Color = Color(0xff17_181b);
-const SELECTED: Color = Color(0xff3b_64c4);
-const TEXT: Color = Color(0xffec_edee);
-const MUTED: Color = Color(0xffa2_a8b2);
-const ERROR: Color = Color(0xfff0_7178);
+// delta-docs dark palette (packages/chrome/colors.css)
+const BG_0: Color = Color(0xff1a_1a1a);
+const BG_1: Color = Color(0xff1f_1f1f);
+const BG_2: Color = Color(0xff2f_2f2f);
+const BG_3: Color = Color(0xff3f_3f3f);
 
-const WIDTH: f32 = 520.0;
-const PADDING: f32 = 20.0;
-const GAP: f32 = 12.0;
-const LABEL_WIDTH: f32 = 110.0;
-const ROW_PADDING: f32 = 7.0;
+const FG_0: Color = Color(0xffe6_e6f4);
+const FG_1: Color = Color(0xffc8_c8d2);
+const FG_2: Color = Color(0xff9a_9aa4);
+const FG_3: Color = Color(0xff6f_6f78);
+const FG_ON_ACCENT: Color = Color(0xff1a_1a1a);
+
+const ACCENT: Color = Color(0xfff7_6707);
+const ACCENT_BRIGHT: Color = Color(0xffff_922b);
+const ACCENT_HOVER: Color = Color(0xffff_c078);
+const ACCENT_RED: Color = Color(0xfffb_4934);
+const ERROR_TINT: Color = Color(0xff35_2321);
+
+const WIDTH: f32 = 480.0;
+const OUTER_RADIUS: f32 = 6.0;
+const PAD_X: f32 = 22.0;
+const PAD_Y: f32 = 18.0;
+const GAP: f32 = 14.0;
+const HEADER_PAD_Y: f32 = 9.0;
+const LABEL_WIDTH: f32 = 104.0;
+const ROW_PAD_X: f32 = 12.0;
+const ROW_PAD_Y: f32 = 8.0;
+const ROW_GAP: f32 = 2.0;
+const DETAIL_PAD_X: f32 = 12.0;
+const DETAIL_PAD_Y: f32 = 7.0;
+const BTN_PAD_X: f32 = 13.0;
+const BTN_PAD_Y: f32 = 6.0;
+const BTN_GAP: f32 = 8.0;
 
 const MAX_DETAILS: usize = 8;
 const MAX_ROWS: usize = 8;
@@ -24,23 +44,64 @@ const MAX_CHARS: usize = 2000;
 const MESSAGE_LINES: [usize; 4] = [12, 6, 3, 1];
 
 const TITLE_STYLE: Style = Style {
-	size: 18.0,
+	size: 17.0,
 	bold: true,
 	monospace: false,
-	color: TEXT,
+	color: FG_0,
 };
 const BODY_STYLE: Style = Style {
 	size: 14.0,
 	bold: false,
 	monospace: false,
-	color: TEXT,
+	color: FG_1,
 };
-const SMALL_STYLE: Style = Style {
-	size: 13.0,
+const CHOICE_STYLE: Style = Style {
+	size: 14.0,
 	bold: false,
 	monospace: false,
-	color: MUTED,
+	color: FG_1,
 };
+const CHOICE_ACTIVE_STYLE: Style = Style {
+	size: 14.0,
+	bold: true,
+	monospace: false,
+	color: FG_0,
+};
+const INPUT_STYLE: Style = Style {
+	size: 14.0,
+	bold: false,
+	monospace: false,
+	color: FG_0,
+};
+const SOURCE_STYLE: Style = Style {
+	size: 12.0,
+	bold: false,
+	monospace: true,
+	color: FG_2,
+};
+const DETAIL_LABEL_STYLE: Style = Style {
+	size: 12.5,
+	bold: false,
+	monospace: false,
+	color: FG_2,
+};
+const DETAIL_VALUE_STYLE: Style = Style {
+	size: 12.5,
+	bold: false,
+	monospace: true,
+	color: FG_0,
+};
+const HINT_STYLE: Style = Style {
+	size: 12.0,
+	bold: false,
+	monospace: false,
+	color: FG_3,
+};
+const KBD_SIZE: f32 = 11.0;
+
+const fn with_alpha(color: Color, alpha: u8) -> Color {
+	Color((color.0 & 0x00ff_ffff) | ((alpha as u32) << 24))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Question {
@@ -56,6 +117,41 @@ pub(crate) enum Answer {
 	Closed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hit {
+	Choice(usize),
+	Accept,
+	Cancel,
+}
+
+#[derive(Clone, Copy)]
+enum ButtonKind {
+	Secondary,
+	Primary,
+	Danger,
+}
+
+struct Button<'a> {
+	label: &'a str,
+	key: &'a str,
+	kind: ButtonKind,
+	hit: Hit,
+}
+
+enum Shape {
+	Fill {
+		rect: Rect,
+		radius: f32,
+		color: Color,
+	},
+	Stroke {
+		rect: Rect,
+		radius: f32,
+		width: f32,
+		color: Color,
+	},
+}
+
 pub(crate) struct Dialog {
 	title: String,
 	source: String,
@@ -63,13 +159,14 @@ pub(crate) struct Dialog {
 	details: Vec<(String, String)>,
 	question: Question,
 	selected: usize,
+	hovered: Option<Hit>,
 	entered: String,
 	answer: Option<oneshot::Sender<Answer>>,
 
 	size: Size,
-	boxes: Vec<(Rect, f32, Color)>,
+	shapes: Vec<Shape>,
 	texts: Vec<(Text, f32, f32)>,
-	rows: Vec<(Rect, usize)>,
+	hits: Vec<(Rect, Hit)>,
 }
 
 fn changes_direction(c: char) -> bool {
@@ -99,7 +196,12 @@ impl Dialog {
 		question: Question,
 		answer: oneshot::Sender<Answer>,
 	) -> Self {
-		let source: Vec<String> = prompt.source.iter().map(|s| clean(&s.0, false)).collect();
+		let source_parts: Vec<String> = prompt
+			.source
+			.iter()
+			.map(|s| clean(&s.0, false))
+			.filter(|s| !s.is_empty())
+			.collect();
 		let mut details: Vec<(String, String)> = prompt
 			.details
 			.iter()
@@ -109,7 +211,7 @@ impl Dialog {
 		if prompt.details.len() > MAX_DETAILS {
 			details.push((
 				String::new(),
-				format!("{} more not shown", prompt.details.len() - MAX_DETAILS),
+				format!("+{} more not shown", prompt.details.len() - MAX_DETAILS),
 			));
 		}
 		let title = clean(&prompt.title, false);
@@ -121,20 +223,21 @@ impl Dialog {
 		};
 		Self {
 			title: title.strip_suffix(':').unwrap_or(&title).to_owned(),
-			source: source.join(" -> "),
+			source: source_parts.join("  \u{203a}  "),
 			message: clean(&prompt.message, true),
 			details,
 			question,
 			selected: 0,
+			hovered: None,
 			entered: String::new(),
 			answer: Some(answer),
 			size: Size {
 				width: 0.0,
 				height: 0.0,
 			},
-			boxes: Vec::new(),
+			shapes: Vec::new(),
 			texts: Vec::new(),
-			rows: Vec::new(),
+			hits: Vec::new(),
 		}
 	}
 
@@ -143,6 +246,10 @@ impl Dialog {
 			Question::Choice(variants) => variants.len(),
 			_ => 0,
 		}
+	}
+
+	fn is_error(&self) -> bool {
+		matches!(self.question, Question::Message { error: true })
 	}
 
 	fn finish(&mut self, answer: Option<Answer>) -> Flow {
@@ -172,84 +279,406 @@ impl Dialog {
 		Flow::Redraw
 	}
 
-	fn row_at(&self, x: f32, y: f32) -> Option<usize> {
-		self.rows
+	fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
+		self.hits
 			.iter()
 			.find(|(rect, _)| rect.contains(x, y))
-			.map(|(_, index)| *index)
+			.map(|(_, hit)| *hit)
+	}
+
+	fn fill(&mut self, rect: Rect, radius: f32, color: Color) {
+		self.shapes.push(Shape::Fill {
+			rect,
+			radius,
+			color,
+		});
+	}
+
+	fn stroke(&mut self, rect: Rect, radius: f32, width: f32, color: Color) {
+		self.shapes.push(Shape::Stroke {
+			rect,
+			radius,
+			width,
+			color,
+		});
+	}
+
+	fn place(&mut self, text: Text, x: f32, y: f32) -> f32 {
+		let height = text.size().height;
+		self.texts.push((text, x, y));
+		height
+	}
+
+	/// Render a `.dd-chord kbd` keycap at `(x, y)` and return its `(width, height)`.
+	fn measure_kbd(fonts: &mut Fonts, label: &str, color: Color) -> (Text, Size) {
+		let style = Style {
+			size: KBD_SIZE,
+			bold: false,
+			monospace: true,
+			color,
+		};
+		let text = fonts.text(label, style, 120.0, Overflow::Wrap { lines: 1 });
+		let ts = text.size();
+		let size = Size {
+			width: (ts.width + 9.0).max(19.0),
+			height: ts.height + 2.0,
+		};
+		(text, size)
+	}
+
+	fn place_kbd(&mut self, text: Text, size: Size, x: f32, y: f32, color: Color) {
+		let ts = text.size();
+		let rect = Rect {
+			x,
+			y,
+			width: size.width,
+			height: size.height,
+		};
+		self.fill(rect, 3.0, with_alpha(color, 0x18));
+		self.stroke(rect, 3.0, 1.0, with_alpha(color, 0x66));
+		// Extra 1px bottom border thickness (`.dd-chord kbd { border-bottom-width: 2px; }`)
+		self.fill(
+			Rect {
+				x: x + 1.5,
+				y: y + size.height - 2.0,
+				width: (size.width - 3.0).max(0.0),
+				height: 1.0,
+			},
+			0.0,
+			with_alpha(color, 0x66),
+		);
+		let tx = x + (size.width - ts.width) / 2.0;
+		let ty = y + (size.height - ts.height) / 2.0 - 0.5;
+		self.place(text, tx, ty);
+	}
+
+	/// Measure and place a sharp `.dd-forms` button with a trailing `.dd-chord` keycap.
+	fn layout_button(
+		&mut self,
+		fonts: &mut Fonts,
+		button: Button<'_>,
+		right_edge: f32,
+		y: f32,
+	) -> (f32, f32) {
+		let hovered = self.hovered == Some(button.hit);
+		let (bg, border, fg, kbd_color, bold) = match button.kind {
+			ButtonKind::Secondary => (
+				BG_2,
+				if hovered { FG_2 } else { BG_3 },
+				if hovered { FG_0 } else { FG_1 },
+				FG_2,
+				false,
+			),
+			ButtonKind::Primary => (
+				ACCENT,
+				if hovered { ACCENT_HOVER } else { ACCENT },
+				FG_ON_ACCENT,
+				FG_ON_ACCENT,
+				true,
+			),
+			ButtonKind::Danger => (
+				ACCENT_RED,
+				if hovered { FG_0 } else { ACCENT_RED },
+				FG_ON_ACCENT,
+				FG_ON_ACCENT,
+				true,
+			),
+		};
+
+		let label_style = Style {
+			size: 13.0,
+			bold,
+			monospace: false,
+			color: fg,
+		};
+		let label_text = fonts.text(
+			button.label,
+			label_style,
+			200.0,
+			Overflow::Wrap { lines: 1 },
+		);
+		let ls = label_text.size();
+		let (kbd_text, kbd_size) = Self::measure_kbd(fonts, button.key, kbd_color);
+		let kbd_gap = 7.0;
+
+		let content_h = ls.height.max(kbd_size.height);
+		let width = BTN_PAD_X * 2.0 + ls.width + kbd_gap + kbd_size.width;
+		let height = BTN_PAD_Y * 2.0 + content_h;
+		let x = right_edge - width;
+		let rect = Rect {
+			x,
+			y,
+			width,
+			height,
+		};
+
+		self.fill(rect, 0.0, bg);
+		self.stroke(rect, 0.0, 1.0, border);
+		self.hits.push((rect, button.hit));
+
+		self.place(label_text, x + BTN_PAD_X, y + (height - ls.height) / 2.0);
+		self.place_kbd(
+			kbd_text,
+			kbd_size,
+			x + BTN_PAD_X + ls.width + kbd_gap,
+			y + (height - kbd_size.height) / 2.0,
+			kbd_color,
+		);
+
+		(x, height)
 	}
 
 	fn arrange(&mut self, fonts: &mut Fonts, width: f32, message_lines: usize) -> f32 {
-		self.boxes.clear();
+		self.shapes.clear();
 		self.texts.clear();
-		self.rows.clear();
-		let inner = width - PADDING * 2.0;
-		let mut y = PADDING;
+		self.hits.clear();
 
-		if !self.source.is_empty() {
+		let inner = width - PAD_X * 2.0;
+
+		// Top provenance strip (recessed BG_0 band like .dd-header)
+		let mut y = if !self.source.is_empty() {
+			let badge_w = 3.0;
+			let badge_gap = 9.0;
 			let text = fonts.text(
 				&self.source,
-				SMALL_STYLE,
-				inner,
-				Overflow::Wrap { lines: 3 },
+				SOURCE_STYLE,
+				inner - badge_w - badge_gap,
+				Overflow::Wrap { lines: 2 },
 			);
-			y += self.place(text, PADDING, y) + 4.0;
-		}
-		let title_style = Style {
-			color: match self.question {
-				Question::Message { error: true } => ERROR,
-				_ => TEXT,
-			},
-			..TITLE_STYLE
+			let th = text.size().height;
+			let strip_h = HEADER_PAD_Y * 2.0 + th;
+
+			// Rounded top band inside outer border, squared off at the bottom
+			self.fill(
+				Rect {
+					x: 1.0,
+					y: 1.0,
+					width: width - 2.0,
+					height: strip_h - 1.0,
+				},
+				OUTER_RADIUS - 1.0,
+				BG_0,
+			);
+			self.fill(
+				Rect {
+					x: 1.0,
+					y: (strip_h - OUTER_RADIUS).max(1.0),
+					width: width - 2.0,
+					height: OUTER_RADIUS.min(strip_h - 1.0),
+				},
+				0.0,
+				BG_0,
+			);
+			// Accent tick on the provenance strip
+			let tick_color = if self.is_error() { ACCENT_RED } else { ACCENT };
+			self.fill(
+				Rect {
+					x: PAD_X,
+					y: HEADER_PAD_Y + 2.0,
+					width: badge_w,
+					height: (th - 4.0).max(6.0),
+				},
+				1.5,
+				tick_color,
+			);
+			self.place(text, PAD_X + badge_w + badge_gap, HEADER_PAD_Y);
+			// Bottom hairline separator
+			self.fill(
+				Rect {
+					x: 1.0,
+					y: strip_h,
+					width: width - 2.0,
+					height: 1.0,
+				},
+				0.0,
+				BG_2,
+			);
+			strip_h + 1.0 + PAD_Y
+		} else {
+			PAD_Y
 		};
+
+		// Heading (.dd-modal .heading)
 		if !self.title.is_empty() {
+			let title_style = Style {
+				color: if self.is_error() { ACCENT_RED } else { FG_0 },
+				..TITLE_STYLE
+			};
 			let text = fonts.text(&self.title, title_style, inner, Overflow::Wrap { lines: 2 });
-			y += self.place(text, PADDING, y) + GAP;
+			let after = if !self.message.is_empty() && !self.is_error() {
+				6.0
+			} else {
+				GAP
+			};
+			y += self.place(text, PAD_X, y) + after;
 		}
+
+		// Message body (with .form-error callout box on error messages)
 		if !self.message.is_empty() {
 			let overflow = Overflow::Wrap {
 				lines: message_lines,
 			};
-			let text = fonts.text(&self.message, BODY_STYLE, inner, overflow);
-			y += self.place(text, PADDING, y) + GAP;
-		}
-		for (label, value) in self.details.clone() {
-			let lines = Overflow::Wrap { lines: 3 };
-			let label = fonts.text(&label, SMALL_STYLE, LABEL_WIDTH - 8.0, lines);
-			let value = fonts.text(&value, BODY_STYLE, inner - LABEL_WIDTH, lines);
-			let height = self.place(label, PADDING, y + 0.5);
-			y += height.max(self.place(value, PADDING + LABEL_WIDTH, y)) + 4.0;
-		}
-		if !self.details.is_empty() {
-			y += GAP - 4.0;
+			if self.is_error() {
+				let style = Style {
+					color: ACCENT_RED,
+					..BODY_STYLE
+				};
+				let callout_pad_x = 14.0;
+				let callout_pad_y = 11.0;
+				let text = fonts.text(&self.message, style, inner - callout_pad_x * 2.0, overflow);
+				let rect = Rect {
+					x: PAD_X,
+					y,
+					width: inner,
+					height: text.size().height + callout_pad_y * 2.0,
+				};
+				self.fill(rect, 0.0, ERROR_TINT);
+				self.stroke(rect, 0.0, 1.0, ACCENT_RED);
+				self.place(text, PAD_X + callout_pad_x, y + callout_pad_y);
+				y += rect.height + GAP;
+			} else {
+				let text = fonts.text(&self.message, BODY_STYLE, inner, overflow);
+				y += self.place(text, PAD_X, y) + GAP;
+			}
 		}
 
+		// Details table (.dd-list-table inside a recessed BG_0 panel)
+		if !self.details.is_empty() {
+			let table_top = y;
+			let table_shape_idx = self.shapes.len();
+			// Placeholder filled once we know total height
+			self.fill(
+				Rect {
+					x: PAD_X,
+					y: table_top,
+					width: inner,
+					height: 0.0,
+				},
+				0.0,
+				BG_0,
+			);
+			let details = self.details.clone();
+			let count = details.len();
+			let value_x = PAD_X + DETAIL_PAD_X + LABEL_WIDTH;
+			let value_w = (inner - DETAIL_PAD_X * 2.0 - LABEL_WIDTH).max(40.0);
+			let label_w = (LABEL_WIDTH - 10.0).max(20.0);
+
+			for (i, (label, value)) in details.into_iter().enumerate() {
+				let lines = Overflow::Wrap { lines: 3 };
+				let row_y = y + DETAIL_PAD_Y;
+				let row_h = if label.is_empty() {
+					let val = fonts.text(&value, HINT_STYLE, inner - DETAIL_PAD_X * 2.0, lines);
+					self.place(val, PAD_X + DETAIL_PAD_X, row_y)
+				} else {
+					let lbl = fonts.text(&label, DETAIL_LABEL_STYLE, label_w, lines);
+					let val = fonts.text(&value, DETAIL_VALUE_STYLE, value_w, lines);
+					let lh = self.place(lbl, PAD_X + DETAIL_PAD_X, row_y);
+					let vh = self.place(val, value_x, row_y);
+					lh.max(vh)
+				};
+				y += DETAIL_PAD_Y * 2.0 + row_h;
+				if i + 1 < count {
+					self.fill(
+						Rect {
+							x: PAD_X + 1.0,
+							y,
+							width: inner - 2.0,
+							height: 1.0,
+						},
+						0.0,
+						BG_2,
+					);
+					y += 1.0;
+				}
+			}
+
+			let table_rect = Rect {
+				x: PAD_X,
+				y: table_top,
+				width: inner,
+				height: y - table_top,
+			};
+			self.shapes[table_shape_idx] = Shape::Fill {
+				rect: table_rect,
+				radius: 0.0,
+				color: BG_0,
+			};
+			self.stroke(table_rect, 0.0, 1.0, BG_2);
+			y += GAP;
+		}
+
+		// Interactive control + footer actions
+		let mut left_hint: Option<(&str, String)> = None;
 		match self.question.clone() {
 			Question::Choice(variants) => {
+				let total = variants.len();
 				let first = self
 					.selected
 					.saturating_sub(MAX_ROWS / 2)
-					.min(variants.len().saturating_sub(MAX_ROWS));
+					.min(total.saturating_sub(MAX_ROWS));
+				let check_w = 18.0;
+				let text_w = (inner - ROW_PAD_X * 2.0 - check_w).max(40.0);
+
 				for (index, variant) in variants.iter().enumerate().skip(first).take(MAX_ROWS) {
-					let text = fonts.text(
-						variant,
-						BODY_STYLE,
-						inner - PADDING,
-						Overflow::Wrap { lines: 2 },
-					);
+					let selected = index == self.selected;
+					let style = if selected {
+						CHOICE_ACTIVE_STYLE
+					} else {
+						CHOICE_STYLE
+					};
+					let text = fonts.text(variant, style, text_w, Overflow::Wrap { lines: 2 });
+					let th = text.size().height;
 					let rect = Rect {
-						x: PADDING,
+						x: PAD_X,
 						y,
 						width: inner,
-						height: text.size().height + ROW_PADDING * 2.0,
+						height: th + ROW_PAD_Y * 2.0,
 					};
-					if index == self.selected {
-						self.boxes.push((rect, 6.0, SELECTED));
+					if selected {
+						self.fill(rect, 0.0, BG_2);
+						self.stroke(rect, 0.0, 1.0, BG_3);
+						// Crisp left orange accent bar
+						self.fill(
+							Rect {
+								x: rect.x,
+								y: rect.y,
+								width: 2.5,
+								height: rect.height,
+							},
+							0.0,
+							ACCENT,
+						);
+						let check = fonts.text(
+							"\u{2713}",
+							Style {
+								size: 13.0,
+								bold: true,
+								monospace: false,
+								color: ACCENT_BRIGHT,
+							},
+							check_w,
+							Overflow::Wrap { lines: 1 },
+						);
+						let cs = check.size();
+						self.place(
+							check,
+							rect.x + rect.width - ROW_PAD_X - cs.width,
+							rect.y + (rect.height - cs.height) / 2.0,
+						);
 					}
-					self.rows.push((rect, index));
-					self.place(text, PADDING * 1.5, y + ROW_PADDING);
-					y += rect.height;
+					self.hits.push((rect, Hit::Choice(index)));
+					self.place(text, PAD_X + ROW_PAD_X, y + ROW_PAD_Y);
+					y += rect.height + ROW_GAP;
 				}
+				if total > 0 {
+					y -= ROW_GAP;
+				}
+				let hint_label = if total > MAX_ROWS {
+					format!("select  \u{00b7}  {}/{total}", self.selected + 1)
+				} else {
+					"select".to_owned()
+				};
+				left_hint = Some(("\u{2191}\u{2193}", hint_label));
 			}
 			Question::Text { echo } => {
 				let shown = if echo {
@@ -258,55 +687,153 @@ impl Dialog {
 					"\u{2022}".repeat(self.entered.chars().count())
 				};
 				let line = if shown.is_empty() { " " } else { &shown };
-				let text = fonts.text(line, BODY_STYLE, inner - PADDING, Overflow::KeepEnd);
+				let style = Style {
+					monospace: !echo,
+					..INPUT_STYLE
+				};
+				let input_inner = (inner - ROW_PAD_X * 2.0 - 4.0).max(20.0);
+				let text = fonts.text(line, style, input_inner, Overflow::KeepEnd);
 				let Size {
 					width: text_width,
 					height,
 				} = text.size();
 				let field = Rect {
-					x: PADDING,
+					x: PAD_X,
 					y,
 					width: inner,
-					height: height + ROW_PADDING * 2.0,
+					height: height + ROW_PAD_Y * 2.0,
 				};
-				self.boxes.push((field, 6.0, FIELD));
-				let end = if shown.is_empty() { 0.0 } else { text_width };
+				self.fill(field, 0.0, BG_0);
+				self.stroke(field, 0.0, 1.0, ACCENT_BRIGHT);
+				let end = if shown.is_empty() {
+					0.0
+				} else {
+					text_width.min(input_inner)
+				};
 				let caret = Rect {
-					x: PADDING * 1.5 + end + 1.0,
-					y: y + ROW_PADDING + 1.0,
-					width: 1.5,
-					height: height - 2.0,
+					x: PAD_X + ROW_PAD_X + end + 1.0,
+					y: y + ROW_PAD_Y + 1.5,
+					width: 2.0,
+					height: (height - 3.0).max(8.0),
 				};
-				self.boxes.push((caret, 0.0, TEXT));
-				self.place(text, PADDING * 1.5, y + ROW_PADDING);
+				self.fill(caret, 0.0, ACCENT_BRIGHT);
+				self.place(text, PAD_X + ROW_PAD_X, y + ROW_PAD_Y);
 				y += field.height;
+				left_hint = Some(("^U", "clear".to_owned()));
 			}
-			Question::Message { .. } => {
-				let text = fonts.text(
-					"Close",
-					BODY_STYLE,
-					inner - PADDING,
-					Overflow::Wrap { lines: 1 },
-				);
-				let rect = Rect {
-					x: PADDING,
-					y,
-					width: text.size().width + PADDING,
-					height: text.size().height + ROW_PADDING * 2.0,
-				};
-				self.boxes.push((rect, 6.0, SELECTED));
-				self.rows.push((rect, 0));
-				self.place(text, PADDING * 1.5, y + ROW_PADDING);
-				y += rect.height;
-			}
+			Question::Message { .. } => {}
 		}
-		y + PADDING
-	}
 
-	fn place(&mut self, text: Text, x: f32, y: f32) -> f32 {
-		let height = text.size().height;
-		self.texts.push((text, x, y));
-		height
+		// Footer action bar (.dd-modal .actions)
+		if !matches!(self.question, Question::Message { .. }) {
+			y += GAP;
+			self.fill(
+				Rect {
+					x: PAD_X,
+					y,
+					width: inner,
+					height: 1.0,
+				},
+				0.0,
+				BG_2,
+			);
+			y += 13.0;
+		} else {
+			y += 2.0;
+		}
+
+		let right_edge = PAD_X + inner;
+		let footer_h = match self.question {
+			Question::Choice(_) => {
+				let (accept_x, h1) = self.layout_button(
+					fonts,
+					Button {
+						label: "Confirm",
+						key: "\u{21b5}",
+						kind: ButtonKind::Primary,
+						hit: Hit::Accept,
+					},
+					right_edge,
+					y,
+				);
+				let (_, h2) = self.layout_button(
+					fonts,
+					Button {
+						label: "Cancel",
+						key: "Esc",
+						kind: ButtonKind::Secondary,
+						hit: Hit::Cancel,
+					},
+					accept_x - BTN_GAP,
+					y,
+				);
+				h1.max(h2)
+			}
+			Question::Text { .. } => {
+				let (accept_x, h1) = self.layout_button(
+					fonts,
+					Button {
+						label: "OK",
+						key: "\u{21b5}",
+						kind: ButtonKind::Primary,
+						hit: Hit::Accept,
+					},
+					right_edge,
+					y,
+				);
+				let (_, h2) = self.layout_button(
+					fonts,
+					Button {
+						label: "Cancel",
+						key: "Esc",
+						kind: ButtonKind::Secondary,
+						hit: Hit::Cancel,
+					},
+					accept_x - BTN_GAP,
+					y,
+				);
+				h1.max(h2)
+			}
+			Question::Message { error } => {
+				let kind = if error {
+					ButtonKind::Danger
+				} else {
+					ButtonKind::Primary
+				};
+				let (_, h) = self.layout_button(
+					fonts,
+					Button {
+						label: "Close",
+						key: "\u{21b5}",
+						kind,
+						hit: Hit::Accept,
+					},
+					right_edge,
+					y,
+				);
+				h
+			}
+		};
+
+		if let Some((key, label)) = left_hint {
+			let (kbd_text, kbd_size) = Self::measure_kbd(fonts, key, FG_2);
+			let label_text = fonts.text(&label, HINT_STYLE, 180.0, Overflow::Wrap { lines: 1 });
+			let ls = label_text.size();
+			self.place_kbd(
+				kbd_text,
+				kbd_size,
+				PAD_X,
+				y + (footer_h - kbd_size.height) / 2.0,
+				FG_2,
+			);
+			self.place(
+				label_text,
+				PAD_X + kbd_size.width + 6.0,
+				y + (footer_h - ls.height) / 2.0,
+			);
+		}
+
+		y + footer_h + PAD_Y
 	}
 }
 
@@ -331,20 +858,27 @@ impl App for Dialog {
 			width: self.size.width,
 			height: self.size.height,
 		};
-		let inner = Rect {
-			x: 1.0,
-			y: 1.0,
-			width: outer.width - 2.0,
-			height: outer.height - 2.0,
-		};
-		canvas.fill(outer, 10.0, BORDER);
-		canvas.fill(inner, 9.0, BACKGROUND);
-		for (rect, radius, color) in &self.boxes {
-			canvas.fill(*rect, *radius, *color);
+		canvas.fill(outer, OUTER_RADIUS, BG_1);
+		for shape in &self.shapes {
+			match *shape {
+				Shape::Fill {
+					rect,
+					radius,
+					color,
+				} => canvas.fill(rect, radius, color),
+				Shape::Stroke {
+					rect,
+					radius,
+					width,
+					color,
+				} => canvas.stroke(rect, radius, width, color),
+			}
 		}
 		for (text, x, y) in &self.texts {
 			canvas.text(fonts, text, *x, *y);
 		}
+		// Outer modal border drawn last so top header strip stays cleanly framed
+		canvas.stroke(outer, OUTER_RADIUS, 1.0, BG_3);
 	}
 
 	fn input(&mut self, input: Input) -> Flow {
@@ -356,20 +890,27 @@ impl App for Dialog {
 			},
 			Input::Up | Input::Previous => self.select(-1),
 			Input::Down | Input::Next => self.select(1),
-			Input::Clicked { x, y } => match self.row_at(x, y) {
-				Some(index) => {
+			Input::Clicked { x, y } => match self.hit_at(x, y) {
+				Some(Hit::Choice(index)) => {
 					self.selected = index;
 					self.accept()
 				}
+				Some(Hit::Accept) => self.accept(),
+				Some(Hit::Cancel) => self.finish(None),
 				None => Flow::Idle,
 			},
-			Input::PointerMoved { x, y } => match self.row_at(x, y) {
-				Some(index) if index != self.selected => {
+			Input::PointerMoved { x, y } => {
+				let hit = self.hit_at(x, y);
+				let mut redraw = hit != self.hovered;
+				self.hovered = hit;
+				if let Some(Hit::Choice(index)) = hit
+					&& index != self.selected
+				{
 					self.selected = index;
-					Flow::Redraw
+					redraw = true;
 				}
-				_ => Flow::Idle,
-			},
+				if redraw { Flow::Redraw } else { Flow::Idle }
+			}
 			Input::Text(text) if matches!(self.question, Question::Text { .. }) => {
 				let line = text.lines().next().unwrap_or_default();
 				self.entered.push_str(line);
@@ -392,11 +933,12 @@ impl App for Dialog {
 mod tests {
 	use std::borrow::Cow;
 
+	use remowt_ui::paint::{Fonts, Size};
 	use remowt_ui::{App as _, Flow, Input};
 	use tokio::sync::oneshot;
 	use tokio::sync::oneshot::error::TryRecvError;
 
-	use super::{Answer, Dialog, Question, clean};
+	use super::{Answer, Dialog, Hit, Question, clean};
 	use crate::{Prompt, Source};
 
 	fn dialog(question: Question) -> (Dialog, oneshot::Receiver<Answer>) {
@@ -415,7 +957,7 @@ mod tests {
 	fn the_first_variant_is_preselected() {
 		let (mut dialog, mut answered) = dialog(choice());
 		assert_eq!(dialog.title, "Password");
-		assert_eq!(dialog.source, "ssh host: a -> sudo");
+		assert_eq!(dialog.source, "ssh host: a  \u{203a}  sudo");
 		assert_eq!(dialog.input(Input::Text("y".to_owned())), Flow::Idle);
 		assert_eq!(dialog.input(Input::Enter), Flow::Done);
 		assert_eq!(answered.try_recv(), Ok(Answer::Chosen(0)));
@@ -455,5 +997,54 @@ mod tests {
 		assert_eq!(clean("host\nKey: x", false), "host Key: x");
 		assert_eq!(clean("one\ntwo", true), "one\ntwo");
 		assert!(clean(&"x".repeat(5000), true).ends_with("x..."));
+	}
+
+	#[test]
+	fn footer_cancel_and_accept_buttons_work() {
+		let Ok(mut fonts) = Fonts::load() else {
+			return;
+		};
+		let max = Size {
+			width: 800.0,
+			height: 600.0,
+		};
+
+		let (mut dlg, mut answered) = dialog(Question::Text { echo: true });
+		dlg.input(Input::Text("secret".to_owned()));
+		dlg.layout(&mut fonts, max);
+		let accept = dlg
+			.hits
+			.iter()
+			.find(|(_, h)| *h == Hit::Accept)
+			.expect("accept button")
+			.0;
+		assert_eq!(
+			dlg.input(Input::Clicked {
+				x: accept.x + 2.0,
+				y: accept.y + 2.0,
+			}),
+			Flow::Done
+		);
+		assert_eq!(
+			answered.try_recv(),
+			Ok(Answer::Entered("secret".to_owned()))
+		);
+
+		let (mut dlg, mut answered) = dialog(Question::Text { echo: false });
+		dlg.layout(&mut fonts, max);
+		let cancel = dlg
+			.hits
+			.iter()
+			.find(|(_, h)| *h == Hit::Cancel)
+			.expect("cancel button")
+			.0;
+		assert_eq!(
+			dlg.input(Input::Clicked {
+				x: cancel.x + 2.0,
+				y: cancel.y + 2.0,
+			}),
+			Flow::Done
+		);
+		assert_eq!(answered.try_recv(), Err(TryRecvError::Closed));
 	}
 }

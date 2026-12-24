@@ -33,7 +33,7 @@ use crate::{App, Error, Flow, Input, shm};
 mod events;
 
 const NAMESPACE: &str = "remowt-prompt";
-const DIM: Color = Color(0x9900_0000);
+const DIM: Color = Color(0x8000_0000);
 const MARGIN: f32 = 32.0;
 const WINDOW: Size = Size {
 	width: 800.0,
