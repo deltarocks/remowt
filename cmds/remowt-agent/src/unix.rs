@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::Permissions;
 use std::future::pending;
 use std::io;
+use std::io::Write as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -10,8 +11,9 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use bifrostlink::Rpc;
+use bifrostlink::hello::Methods;
+use remowt_link_shared::link::{self, KeyPair, PublicKey, Responder, key_to_hex};
 use remowt_link_shared::port::watched_port;
-use remowt_link_shared::session_cookie::{self, CookieHash};
 use remowt_link_shared::{Address, BifConfig, gateway};
 use remowt_polkit_shared::{Identity, PidDisplay};
 use remowt_ui_prompt::bifrost::{PromptEndpointsClient, serve_prompts};
@@ -313,7 +315,7 @@ const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 pub(crate) async fn serve_client_socket(
 	rpc: Rpc<BifConfig>,
 	path: PathBuf,
-	cookie_hash: CookieHash,
+	client_key: PublicKey,
 ) -> anyhow::Result<()> {
 	if let Some(parent) = path.parent() {
 		fs::create_dir_all(parent).await?;
@@ -321,7 +323,10 @@ pub(crate) async fn serve_client_socket(
 	let _ = std::fs::remove_file(&path);
 	let listener = UnixListener::bind(&path)?;
 	adopt_parent_owner(&path).context("handing the client socket to its directory's owner")?;
-	let result = client_accept_loop(&rpc, &listener, &cookie_hash).await;
+	let key = KeyPair::generate();
+	writeln!(io::stdout(), "{}", key_to_hex(&key.public())).context("saying the key")?;
+	let methods = Methods::new().method(Responder::new(key, move |key| *key == client_key));
+	let result = client_accept_loop(&rpc, &listener, &methods).await;
 	let _ = std::fs::remove_file(&path);
 	result
 }
@@ -341,7 +346,7 @@ fn adopt_parent_owner(path: &Path) -> io::Result<()> {
 async fn client_accept_loop(
 	rpc: &Rpc<BifConfig>,
 	listener: &UnixListener,
-	cookie_hash: &CookieHash,
+	methods: &Methods,
 ) -> anyhow::Result<()> {
 	let mut current: Option<tokio::sync::oneshot::Receiver<()>> = None;
 	loop {
@@ -363,7 +368,7 @@ async fn client_accept_loop(
 			current = None;
 			continue;
 		};
-		let (mut stream, _) = match accepted {
+		let (stream, _) = match accepted {
 			Ok(accepted) => accepted,
 			Err(e) if current.is_some() => {
 				warn!("accepting a client connection failed: {e}");
@@ -371,25 +376,21 @@ async fn client_accept_loop(
 			}
 			Err(e) => return Err(e.into()),
 		};
-		match session_cookie::admit(&mut stream, cookie_hash).await {
-			Ok(true) => {}
-			Ok(false) => {
-				warn!("rejected a client connection with a wrong session cookie");
-				continue;
-			}
+		let (reader, writer) = stream.into_split();
+		let (port, closed) = watched_port(reader, writer);
+		let link = match link::accept(port, methods, &rpc.me(), &Address::User).await {
+			Ok(link) => link,
 			Err(e) => {
-				warn!("client connection handshake failed: {e}");
+				warn!("no link to a client: {e}");
 				continue;
 			}
-		}
+		};
 		if current.is_some() {
 			debug!("client reconnected, replacing the previous link");
 		} else {
 			debug!("client connected");
 		}
-		let (reader, writer) = stream.into_split();
-		let (port, closed) = watched_port(reader, writer);
-		rpc.replace_direct(Address::User, port, bifrostlink::Rtt(0));
+		rpc.replace_link(link, bifrostlink::Rtt(0))?;
 		current = Some(closed);
 	}
 }

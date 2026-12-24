@@ -12,11 +12,11 @@ mod fs;
 #[cfg(unix)]
 pub mod gateway;
 pub mod iroh_tunnel;
+pub mod link;
 pub mod pipe;
 pub mod port;
 pub mod prompt;
 pub mod session;
-pub mod session_cookie;
 pub mod stream_ledger;
 pub mod window;
 

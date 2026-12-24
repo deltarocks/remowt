@@ -319,10 +319,12 @@ async fn run() -> anyhow::Result<()> {
 	drop(sound);
 	if let Some((_, relay)) = compositor {
 		relay.abort();
+		let _ = relay.await;
 	}
 	if let Some(gpg) = gpg {
 		gpg.close().await;
 	}
+	conn.settle().await;
 	result?;
 	debug!("shell ended");
 

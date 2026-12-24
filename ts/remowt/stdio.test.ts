@@ -1,6 +1,7 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
 import { lengthPrefixed, Rpc } from '@deltarocks/bifrostlink';
-import { type Address, rpcOptions, USER } from './address.ts';
+import { connect, TRUSTED } from '@deltarocks/bifrostlink/hello';
+import { type Address, addressCodec, rpcOptions, USER } from './address.ts';
 import { remowt } from './generated/mod.ts';
 import { detachedSh, sh, sleep } from './testing.ts';
 
@@ -17,7 +18,10 @@ async function running(
 		);
 		return !stat.split(')').pop()!.trim().startsWith('Z');
 	} catch (e) {
-		if (e instanceof remowt.fs.NotFound.Error) {
+		if (
+			e instanceof remowt.fs.NotFound.Error ||
+			e instanceof remowt.fs.Unknown.Error
+		) {
 			return false;
 		}
 		throw e;
@@ -48,7 +52,7 @@ async function pidIn(path: string): Promise<number> {
 	throw new Error(`no pid in ${path}`);
 }
 
-function overStdio(binary = AGENT) {
+async function overStdio(binary = AGENT) {
 	const conn = crypto.randomUUID();
 	const child = new Deno.Command(binary, {
 		args: ['real-agent', '--local', '--id', conn],
@@ -58,9 +62,11 @@ function overStdio(binary = AGENT) {
 	}).spawn();
 	const rpc = new Rpc<Address>(USER, rpcOptions);
 	const agent: Address = { kind: 'agent', conn };
-	rpc.addDirect(
-		agent,
-		lengthPrefixed({ readable: child.stdout, writable: child.stdin }),
+	rpc.addLink(
+		await connect(
+			lengthPrefixed({ readable: child.stdout, writable: child.stdin }),
+			{ codec: addressCodec, methods: [TRUSTED], me: USER },
+		),
 	);
 	return {
 		rpc,
@@ -73,7 +79,7 @@ function overStdio(binary = AGENT) {
 }
 
 Deno.test('a file is read over stdio', async () => {
-	await using link = overStdio();
+	await using link = await overStdio();
 	const path = await Deno.makeTempFile();
 	try {
 		await Deno.writeTextFile(path, 'remowt from deno');
@@ -86,7 +92,7 @@ Deno.test('a file is read over stdio', async () => {
 });
 
 Deno.test('an exit code and a signal are reported', async () => {
-	await using link = overStdio();
+	await using link = await overStdio();
 	const linked = new remowt.subprocess.Linked.Client(
 		link.rpc.remote(link.agent),
 	);
@@ -108,7 +114,7 @@ Deno.test('an exit code and a signal are reported', async () => {
 });
 
 Deno.test('a released linked process is killed and a detached one is not', async () => {
-	await using link = overStdio();
+	await using link = await overStdio();
 	const dir = await Deno.makeTempDir();
 	try {
 		const remote = link.rpc.remote(link.agent);
@@ -139,7 +145,7 @@ Deno.test('a released linked process is killed and a detached one is not', async
 });
 
 Deno.test('stdout comes through a pipe', async () => {
-	await using link = overStdio();
+	await using link = await overStdio();
 	const linked = new remowt.subprocess.Linked.Client(
 		link.rpc.remote(link.agent),
 	);
@@ -155,7 +161,7 @@ Deno.test('stdout comes through a pipe', async () => {
 });
 
 Deno.test('an agent without a share answers map_share with no_share', async () => {
-	await using link = overStdio();
+	await using link = await overStdio();
 	const guest = new remowt.guest.Service.Client(link.rpc.remote(link.agent));
 	await assertRejects(
 		() => guest.map_share({ secret: 'hunter2' }),
@@ -164,7 +170,7 @@ Deno.test('an agent without a share answers map_share with no_share', async () =
 });
 
 Deno.test('a shell runs its program in its directory with its environment', async () => {
-	await using link = overStdio();
+	await using link = await overStdio();
 	const dir = await Deno.makeTempDir();
 	try {
 		const remote = link.rpc.remote(link.agent);
@@ -204,7 +210,7 @@ Deno.test('a shell runs its program in its directory with its environment', asyn
 });
 
 Deno.test('a shell reports how it exited', async () => {
-	await using link = overStdio();
+	await using link = await overStdio();
 	const remote = link.rpc.remote(link.agent);
 	const pty = new remowt.pty.Service.Client(remote);
 	const [pipe, accept] = await remote.pipe('shell');
@@ -248,7 +254,7 @@ async function temps(dir: string): Promise<string[]> {
 }
 
 Deno.test('a file is written whole with its mode', async () => {
-	await using link = overStdio();
+	await using link = await overStdio();
 	const dir = await Deno.makeTempDir();
 	try {
 		const path = `${dir}/secrets/one.json`;
@@ -272,7 +278,7 @@ Deno.test('a file is written whole with its mode', async () => {
 });
 
 Deno.test('a released or short write leaves the target as it was', async () => {
-	await using link = overStdio();
+	await using link = await overStdio();
 	const dir = await Deno.makeTempDir();
 	try {
 		const path = `${dir}/secret`;

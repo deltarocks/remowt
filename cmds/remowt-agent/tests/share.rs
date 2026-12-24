@@ -4,9 +4,10 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use bifrostlink::{Rpc, Rtt};
+use bifrostlink::Rpc;
 use remowt_link_shared::generated::remowt::guest::service::Client as GuestClient;
 use remowt_link_shared::generated::remowt::guest::service::Error as GuestError;
+use remowt_link_shared::link;
 use remowt_link_shared::port::child_port;
 use remowt_link_shared::{Address, BifConfig, ConnId};
 use tokio::process::{Child, Command};
@@ -14,7 +15,7 @@ use tokio::time::timeout;
 
 const STEP: Duration = Duration::from_secs(20);
 
-fn over_stdio(binary: PathBuf) -> (Child, Rpc<BifConfig>, GuestClient<BifConfig>) {
+async fn over_stdio(binary: PathBuf) -> (Child, Rpc<BifConfig>, GuestClient<BifConfig>) {
 	let id = ConnId::generate();
 	let mut agent = Command::new(binary)
 		.args(["real-agent", "--local", "--id", &id.to_string()])
@@ -25,22 +26,24 @@ fn over_stdio(binary: PathBuf) -> (Child, Rpc<BifConfig>, GuestClient<BifConfig>
 		.spawn()
 		.expect("the agent starts");
 	let rpc = Rpc::<BifConfig>::new(Address::User);
-	rpc.add_direct(
-		Address::Agent(id),
+	link::reach(
+		&rpc,
 		child_port(
 			agent.stdout.take().expect("piped"),
 			agent.stdin.take().expect("piped"),
 		),
-		Rtt(0),
+		&Address::Agent(id),
 	)
-	.expect("fresh link");
+	.await
+	.expect("linked");
 	let client = GuestClient::new(rpc.remote(Address::Agent(id)));
 	(agent, rpc, client)
 }
 
 #[tokio::test]
 async fn an_agent_without_a_share_answers_no_share() {
-	let (_agent, _rpc, client) = over_stdio(PathBuf::from(env!("CARGO_BIN_EXE_remowt-agent")));
+	let (_agent, _rpc, client) =
+		over_stdio(PathBuf::from(env!("CARGO_BIN_EXE_remowt-agent"))).await;
 	let answer = timeout(STEP, client.map_share("hunter2".to_owned()))
 		.await
 		.expect("in time");
@@ -58,7 +61,8 @@ fn backing() -> remowt_link_shared::generated::remowt::guest::ShareBacking {
 
 #[tokio::test]
 async fn an_agent_without_a_share_answers_configure_share_with_no_share() {
-	let (_agent, _rpc, client) = over_stdio(PathBuf::from(env!("CARGO_BIN_EXE_remowt-agent")));
+	let (_agent, _rpc, client) =
+		over_stdio(PathBuf::from(env!("CARGO_BIN_EXE_remowt-agent"))).await;
 	let answer = timeout(
 		STEP,
 		client.configure_share(

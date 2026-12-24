@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::{fmt, io};
 
+use bifrostlink::hello::{self, HelloError, Link};
 use bifrostlink::{Port, Rpc, Rtt};
 use bytes::{Buf as _, BufMut as _, Bytes, BytesMut};
 use rand::Rng as _;
@@ -16,13 +17,14 @@ use tracing::{debug, warn};
 use crate::generated::remowt::session::service::{
 	Client as SessionClient, Server as SessionServer,
 };
-use crate::{Address, BifConfig, ConnId};
+use crate::link::{self, trusted};
+use crate::{Address, BifConfig};
 
-pub const HOST_HELLO: [u8; 8] = *b"\xffrmwt-h\x02";
-pub const AGENT_HELLO: [u8; 8] = *b"\xfermwt-a\x02";
+pub const HOST_HELLO: [u8; 8] = *b"\xffrmwt-h\x03";
+pub const AGENT_HELLO: [u8; 8] = *b"\xfermwt-a\x03";
 pub const SESSION_VERSION: u8 = HOST_HELLO[7];
 pub const HOST_HELLO_LEN: usize = 16;
-pub const AGENT_HELLO_LEN: usize = 33;
+pub const AGENT_HELLO_LEN: usize = 16;
 pub const MAX_FRAME: usize = 64 << 20;
 
 const SERIAL_POLL: Duration = Duration::from_millis(200);
@@ -31,15 +33,17 @@ const PORT_QUEUE: usize = 16;
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 pub const HOST_SILENCE: Duration = Duration::from_secs(15);
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 enum Event {
 	Frame(Bytes),
 	HostHello(u64),
-	AgentHello { echo: u64, agent: Address },
+	AgentHello(u64),
 	Mismatch(VersionMismatch),
 	Garbage,
 	Eof,
 	PortClosed,
+	Linked(Address),
+	NotLinked(HelloError),
 	HostGone,
 }
 
@@ -89,44 +93,19 @@ fn other_version(bytes: &[u8], hello: &[u8; 8]) -> Option<u8> {
 		.then_some(bytes[7])
 }
 
-pub fn host_hello(nonce: u64) -> Bytes {
+fn hello(magic: &[u8; 8], nonce: u64) -> Bytes {
 	let mut out = BytesMut::with_capacity(HOST_HELLO_LEN);
-	out.put_slice(&HOST_HELLO);
+	out.put_slice(magic);
 	out.put_u64(nonce);
 	out.freeze()
 }
 
-pub fn agent_hello(echo: u64, agent: &Address) -> io::Result<Bytes> {
-	let (kind, conn) = match agent {
-		Address::Agent(conn) => (0u8, conn),
-		Address::AgentPrivileged(conn) => (1u8, conn),
-		other => {
-			return Err(io::Error::new(
-				io::ErrorKind::InvalidInput,
-				format!("{other:?} can't serve a session"),
-			));
-		}
-	};
-	let mut out = BytesMut::with_capacity(AGENT_HELLO_LEN);
-	out.put_slice(&AGENT_HELLO);
-	out.put_u64(echo);
-	out.put_u8(kind);
-	out.put_slice(conn.0.as_bytes());
-	Ok(out.freeze())
+pub fn host_hello(nonce: u64) -> Bytes {
+	hello(&HOST_HELLO, nonce)
 }
 
-fn parse_agent_hello(bytes: &[u8]) -> Option<(u64, Address)> {
-	if bytes.len() != AGENT_HELLO_LEN || bytes[..8] != AGENT_HELLO {
-		return None;
-	}
-	let echo = u64::from_be_bytes(bytes[8..16].try_into().ok()?);
-	let conn = ConnId(uuid::Uuid::from_bytes(bytes[17..33].try_into().ok()?));
-	let agent = match bytes[16] {
-		0 => Address::Agent(conn),
-		1 => Address::AgentPrivileged(conn),
-		_ => return None,
-	};
-	Some((echo, agent))
+pub fn agent_hello(echo: u64) -> Bytes {
+	hello(&AGENT_HELLO, echo)
 }
 
 fn frame(msg: &[u8]) -> io::Result<Bytes> {
@@ -236,13 +215,11 @@ impl<R: AsyncRead + Unpin> Reader<R> {
 						theirs,
 					}));
 				}
-				match parse_agent_hello(&self.buf[..AGENT_HELLO_LEN]) {
-					Some((echo, agent)) => {
-						self.buf.advance(AGENT_HELLO_LEN);
-						Ok(Event::AgentHello { echo, agent })
-					}
-					None => Ok(Event::Garbage),
+				if self.buf[..8] != AGENT_HELLO {
+					return Ok(Event::Garbage);
 				}
+				self.buf.advance(8);
+				Ok(Event::AgentHello(self.buf.get_u64()))
 			}
 			_ => {
 				let len = u32::from_be_bytes(self.buf[..4].try_into().expect("4 bytes")) as usize;
@@ -310,6 +287,7 @@ impl Drop for Writer {
 struct Session {
 	incoming: mpsc::Sender<Bytes>,
 	closed: oneshot::Receiver<()>,
+	linking: Option<Linking>,
 	keepalive: Option<JoinHandle<()>>,
 }
 
@@ -318,10 +296,33 @@ impl Drop for Session {
 		if let Some(task) = &self.keepalive {
 			task.abort();
 		}
+		if let Some(task) = &self.linking {
+			task.abort();
+		}
 	}
 }
 
-fn session_port(epoch: u64, out: mpsc::Sender<Outgoing>) -> (Port, Session) {
+type Linking = JoinHandle<Result<Address, HelloError>>;
+
+/// The outcome of the link, once.
+async fn linked(linking: &mut Option<Linking>) -> Event {
+	let Some(task) = linking else {
+		return std::future::pending().await;
+	};
+	let outcome = task.await;
+	*linking = None;
+	match outcome {
+		Ok(Ok(agent)) => Event::Linked(agent),
+		Ok(Err(e)) => Event::NotLinked(e),
+		Err(_) => Event::PortClosed,
+	}
+}
+
+fn session_port(
+	epoch: u64,
+	out: mpsc::Sender<Outgoing>,
+	link: impl FnOnce(Port) -> Linking,
+) -> Session {
 	let (incoming, mut incoming_rx) = mpsc::channel::<Bytes>(PORT_QUEUE);
 	let (closed_tx, closed) = oneshot::channel::<()>();
 	let port = Port::new(move |mut rx, tx| async move {
@@ -352,14 +353,12 @@ fn session_port(epoch: u64, out: mpsc::Sender<Outgoing>) -> (Port, Session) {
 			_ = recv => {},
 		}
 	});
-	(
-		port,
-		Session {
-			incoming,
-			closed,
-			keepalive: None,
-		},
-	)
+	Session {
+		incoming,
+		closed,
+		linking: Some(link(port)),
+		keepalive: None,
+	}
 }
 
 async fn silent_until(deadline: Option<Instant>) {
@@ -374,13 +373,15 @@ async fn next_event<R: AsyncRead + Unpin>(
 	session: &mut Session,
 ) -> io::Result<Event> {
 	loop {
+		let linking = session.linking.is_some();
 		let deadline = session
 			.keepalive
 			.as_ref()
 			.map(|_| reader.heard + HOST_SILENCE);
 		select! {
 			biased;
-			_ = &mut session.closed => return Ok(Event::PortClosed),
+			event = linked(&mut session.linking) => return Ok(event),
+			_ = &mut session.closed, if !linking => return Ok(Event::PortClosed),
 			event = reader.next() => return event,
 			_ = silent_until(deadline) => {
 				if reader.heard + HOST_SILENCE <= Instant::now() {
@@ -413,8 +414,27 @@ pub fn serve_keepalive(rpc: &Rpc<BifConfig>) {
 	Keepalive.register_endpoints(rpc);
 }
 
-pub fn attach(rpc: &Rpc<BifConfig>, to: Address, port: Port) {
-	rpc.replace_direct(to, port, Rtt(0));
+async fn reach_agent(rpc: Rpc<BifConfig>, port: Port) -> Result<Address, HelloError> {
+	let link = hello::connect(port, &trusted(), Some(&rpc.me())).await?;
+	let agent = link.peer().clone();
+	if !matches!(agent, Address::Agent(_) | Address::AgentPrivileged(_)) {
+		return Err(HelloError::Unacceptable(format!(
+			"{agent:?} isn't an agent"
+		)));
+	}
+	replace_link(&rpc, link)?;
+	Ok(agent)
+}
+
+async fn reach_host(rpc: Rpc<BifConfig>, port: Port) -> Result<Address, HelloError> {
+	let link = link::accept(port, &trusted(), &rpc.me(), &Address::User).await?;
+	replace_link(&rpc, link)?;
+	Ok(Address::User)
+}
+
+fn replace_link(rpc: &Rpc<BifConfig>, link: Link<Address>) -> Result<(), HelloError> {
+	rpc.replace_link(link, Rtt(0))
+		.map_err(|e| HelloError::Unacceptable(e.to_string()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -434,8 +454,7 @@ where
 	R: AsyncRead + Unpin,
 	W: AsyncWrite + Unpin + Send + 'static,
 {
-	let me = rpc.me();
-	let announce = agent_hello(0, &me)?;
+	let announce = agent_hello(0);
 	let writer = Writer::spawn(writer);
 	if medium == Medium::Serial {
 		writer.send(0, announce.clone()).await;
@@ -472,18 +491,26 @@ where
 				Event::HostHello(nonce) => {
 					end(&mut session);
 					let epoch = writer.next_epoch();
-					writer.send(epoch, agent_hello(nonce, &me)?).await;
-					let (port, mut next) = session_port(epoch, writer.tx.clone());
-					attach(rpc, Address::User, port);
+					writer.send(epoch, agent_hello(nonce)).await;
+					let mut next = session_port(epoch, writer.tx.clone(), |port| {
+						tokio::spawn(reach_host(rpc.clone(), port))
+					});
 					if medium == Medium::Serial {
 						next.keepalive = Some(keepalive(rpc));
 					}
 					session = Some(next);
 					debug!("session {epoch} started");
 				}
+				Event::Linked(_) => debug!("linked to the host"),
+				Event::NotLinked(e) => {
+					warn!("no link to the host: {e}");
+					end(&mut session);
+					writer.send(writer.next_epoch(), announce.clone()).await;
+				}
 				Event::Frame(msg) => {
 					if let Some(current) = &session
 						&& current.incoming.send(msg).await.is_err()
+						&& current.linking.is_none()
 					{
 						end(&mut session);
 					}
@@ -505,7 +532,7 @@ where
 					}
 					warn!("{refused}");
 				}
-				Event::AgentHello { .. } | Event::Mismatch(_) | Event::Garbage => {
+				Event::AgentHello(_) | Event::Mismatch(_) | Event::Garbage => {
 					warn!("unexpected bytes on the session, waiting for the host to start over");
 					end(&mut session);
 				}
@@ -576,9 +603,17 @@ where
 	let mut reader = Reader::new(reader);
 	let mut nonce = rand::rng().next_u64();
 	writer.send(writer.next_epoch(), host_hello(nonce)).await;
-	let mut session: Option<(Address, Session)> = None;
+	let mut session: Option<Session> = None;
+	let mut linked: Option<Address> = None;
+	let unlink = |linked: &mut Option<Address>| {
+		if let Some(agent) = linked.take() {
+			debug!("{agent:?} is gone");
+			rpc.remove_direct(agent);
+		}
+		agent_tx.send_replace(None);
+	};
 	loop {
-		let event = if let Some((_, current)) = &mut session {
+		let event = if let Some(current) = &mut session {
 			next_event(&mut reader, current).await?
 		} else {
 			match timeout(
@@ -592,10 +627,7 @@ where
 						peer: Side::Agent,
 						theirs,
 					}),
-					None => match parse_agent_hello(&hello) {
-						Some((echo, agent)) => Event::AgentHello { echo, agent },
-						None => Event::Garbage,
-					},
+					None => Event::AgentHello((&hello[8..]).get_u64()),
 				},
 				Ok(Ok(None)) => Event::Eof,
 				Ok(Err(e)) => return Err(e),
@@ -608,56 +640,55 @@ where
 			}
 		};
 		match event {
-			Event::AgentHello { echo, agent } if session.is_none() => {
+			Event::AgentHello(echo) if session.is_none() => {
 				if echo != nonce {
 					continue;
 				}
-				let epoch = writer.next_epoch();
-				let (port, next) = session_port(epoch, writer.tx.clone());
-				attach(&rpc, agent.clone(), port);
-				agent_tx.send_replace(Some(agent.clone()));
+				session = Some(session_port(
+					writer.next_epoch(),
+					writer.tx.clone(),
+					|port| tokio::spawn(reach_agent(rpc.clone(), port)),
+				));
+			}
+			Event::Linked(agent) => {
 				debug!("connected to {agent:?}");
-				session = Some((agent, next));
+				linked = Some(agent.clone());
+				agent_tx.send_replace(Some(agent));
+			}
+			Event::NotLinked(e @ (HelloError::Refused(_) | HelloError::Unacceptable(_))) => {
+				return Err(io::Error::new(io::ErrorKind::InvalidData, e));
 			}
 			Event::Frame(msg) => {
 				let delivered = match &session {
-					Some((_, current)) => current.incoming.send(msg).await.is_ok(),
+					Some(current) => current.incoming.send(msg).await.is_ok(),
 					None => true,
 				};
-				if !delivered {
-					if let Some((agent, _)) = session.take() {
-						rpc.remove_direct(agent);
-					}
-					agent_tx.send_replace(None);
+				if !delivered && session.as_ref().is_some_and(|s| s.linking.is_none()) {
+					session = None;
+					unlink(&mut linked);
 					nonce = rand::rng().next_u64();
 					writer.send(writer.next_epoch(), host_hello(nonce)).await;
 				}
 			}
 			Event::Eof => {
-				if let Some((agent, _)) = session.take() {
-					rpc.remove_direct(agent);
-				}
-				agent_tx.send_replace(None);
+				drop(session);
+				unlink(&mut linked);
 				return Ok(());
 			}
 			Event::Mismatch(refused) if refused.peer == Side::Agent => {
-				if let Some((agent, _)) = session.take() {
-					rpc.remove_direct(agent);
-				}
-				agent_tx.send_replace(None);
+				drop(session);
+				unlink(&mut linked);
 				return Err(io::Error::new(io::ErrorKind::InvalidData, refused));
 			}
-			Event::AgentHello { .. }
+			Event::AgentHello(_)
 			| Event::Mismatch(_)
 			| Event::HostHello(_)
 			| Event::Garbage
 			| Event::PortClosed
+			| Event::NotLinked(_)
 			| Event::HostGone => {
-				if let Some((agent, _)) = session.take() {
-					debug!("{agent:?} started over");
-					rpc.remove_direct(agent);
-					agent_tx.send_replace(None);
-				}
+				session = None;
+				unlink(&mut linked);
 				nonce = rand::rng().next_u64();
 				writer.send(writer.next_epoch(), host_hello(nonce)).await;
 			}
@@ -675,7 +706,7 @@ mod tests {
 	use tokio::time::timeout;
 
 	use super::*;
-	use crate::{BifConfig, TEST_AGENT, TEST_CONN};
+	use crate::{BifConfig, ConnId, TEST_AGENT};
 
 	const WAIT: Duration = Duration::from_secs(10);
 
@@ -692,7 +723,63 @@ mod tests {
 		buf
 	}
 
-	async fn read_agent_hello(s: &mut DuplexStream) -> (u64, Address) {
+	async fn read_frame(s: &mut DuplexStream) -> Bytes {
+		let len = read_exact(s, 4).await;
+		let len = u32::from_be_bytes(len.try_into().expect("4 bytes"));
+		read_exact(s, len as usize).await.into()
+	}
+
+	/// Links by hand, over frames that are read and written in the only possible order.
+	async fn link_by_hand(s: &mut DuplexStream, me: Address, writes_first: bool) {
+		let linked = greet(s, me, writes_first, 2).await;
+		timeout(WAIT, linked)
+			.await
+			.expect("in time")
+			.expect("joined")
+			.expect("linked");
+	}
+
+	async fn greet(
+		s: &mut DuplexStream,
+		me: Address,
+		writes_first: bool,
+		reads: usize,
+	) -> JoinHandle<Result<Link<Address>, HelloError>> {
+		let (feed, mut fed) = mpsc::unbounded_channel::<Bytes>();
+		let (out, mut sent) = mpsc::unbounded_channel::<Bytes>();
+		let port = Port::new(move |mut rx, tx| async move {
+			loop {
+				select! {
+					Some(message) = rx.recv() => drop(out.send(message)),
+					Some(message) = fed.recv() => drop(tx.send(message).await),
+					else => break,
+				}
+			}
+		});
+		let linked = tokio::spawn(async move {
+			if writes_first {
+				hello::connect(port, &trusted(), Some(&me)).await
+			} else {
+				link::accept(port, &trusted(), &me, &Address::User).await
+			}
+		});
+		let writes = if writes_first { [1, 1] } else { [0, 2] };
+		for (round, count) in writes.into_iter().enumerate() {
+			for _ in 0..count {
+				let message = sent.recv().await.expect("a message");
+				s.write_all(&frame(&message).expect("short"))
+					.await
+					.expect("write");
+			}
+			if round < reads {
+				let message = read_frame(s).await;
+				feed.send(message).expect("still linking");
+			}
+		}
+		linked
+	}
+
+	async fn read_agent_hello(s: &mut DuplexStream) -> u64 {
 		let mut window = Vec::new();
 		loop {
 			let mut byte = [0u8];
@@ -702,10 +789,8 @@ mod tests {
 				.expect("read");
 			window.push(byte[0]);
 			if window.ends_with(&AGENT_HELLO) {
-				let rest = read_exact(s, AGENT_HELLO_LEN - 8).await;
-				let mut hello = AGENT_HELLO.to_vec();
-				hello.extend(rest);
-				return parse_agent_hello(&hello).expect("well formed");
+				let echo = read_exact(s, 8).await;
+				return u64::from_be_bytes(echo.try_into().expect("8 bytes"));
 			}
 		}
 	}
@@ -755,7 +840,7 @@ mod tests {
 		let mut stale_for_agent = vec![0u8, 0, 0, 3, 1, 2, 3, 0xff, b'r', b'm'];
 		stale_for_agent.extend_from_slice(&host_hello(5)[..7]);
 		host_end.write_all(&stale_for_agent).await.expect("write");
-		let mut stale_for_host = agent_hello(42, &other_agent()).expect("hello").to_vec();
+		let mut stale_for_host = agent_hello(42).to_vec();
 		stale_for_host.extend_from_slice(&[0, 0, 0, 1, 9, 0xfe, b'x']);
 		agent_end.write_all(&stale_for_host).await.expect("write");
 
@@ -783,7 +868,7 @@ mod tests {
 			host_end.write_all(&[*byte]).await.expect("write");
 			tokio::task::yield_now().await;
 		}
-		assert_eq!(read_agent_hello(&mut host_end).await, (77, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 77);
 	}
 
 	#[tokio::test]
@@ -792,13 +877,13 @@ mod tests {
 		let agent = Rpc::<BifConfig>::new(TEST_AGENT);
 		let _agent_task = spawn_agent(agent, agent_end, Medium::Connection);
 		host_end.write_all(&host_hello(1)).await.expect("write");
-		assert_eq!(read_agent_hello(&mut host_end).await, (1, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 1);
 		host_end
 			.write_all(&[0x7f, 0xff, 0xff, 0xff, 1, 2, 3])
 			.await
 			.expect("write");
 		host_end.write_all(&host_hello(2)).await.expect("write");
-		assert_eq!(read_agent_hello(&mut host_end).await, (2, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 2);
 	}
 
 	#[tokio::test]
@@ -807,9 +892,9 @@ mod tests {
 		let agent = Rpc::<BifConfig>::new(TEST_AGENT);
 		let _agent_task = spawn_agent(agent, agent_end, Medium::Connection);
 		host_end.write_all(&host_hello(10)).await.expect("write");
-		assert_eq!(read_agent_hello(&mut host_end).await, (10, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 10);
 		host_end.write_all(&host_hello(11)).await.expect("write");
-		assert_eq!(read_agent_hello(&mut host_end).await, (11, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 11);
 	}
 
 	#[tokio::test]
@@ -817,7 +902,7 @@ mod tests {
 		let (mut host_end, agent_end) = duplex(1 << 16);
 		let agent = Rpc::<BifConfig>::new(TEST_AGENT);
 		let _agent_task = spawn_agent(agent, agent_end, Medium::Serial);
-		assert_eq!(read_agent_hello(&mut host_end).await, (0, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 0);
 	}
 
 	#[tokio::test]
@@ -828,23 +913,22 @@ mod tests {
 		let mut link = connect_host(host, r, w);
 		let first = read_host_hello(&mut agent_end).await;
 		agent_end
-			.write_all(&agent_hello(first, &TEST_AGENT).expect("hello"))
+			.write_all(&agent_hello(first))
 			.await
 			.expect("write");
+		link_by_hand(&mut agent_end, TEST_AGENT, false).await;
 		assert_eq!(
 			timeout(WAIT, link.connected()).await.expect("in time"),
 			Some(TEST_AGENT)
 		);
-		agent_end
-			.write_all(&agent_hello(0, &other_agent()).expect("hello"))
-			.await
-			.expect("write");
+		agent_end.write_all(&agent_hello(0)).await.expect("write");
 		let second = read_host_hello(&mut agent_end).await;
 		assert_ne!(first, second);
 		agent_end
-			.write_all(&agent_hello(second, &other_agent()).expect("hello"))
+			.write_all(&agent_hello(second))
 			.await
 			.expect("write");
+		link_by_hand(&mut agent_end, other_agent(), false).await;
 		let agent = timeout(
 			WAIT,
 			link.agent.wait_for(|a| a.as_ref() == Some(&other_agent())),
@@ -866,13 +950,14 @@ mod tests {
 		let second = read_host_hello(&mut agent_end).await;
 		assert_ne!(first, second);
 		agent_end
-			.write_all(&agent_hello(first, &TEST_AGENT).expect("hello"))
+			.write_all(&agent_hello(first))
 			.await
 			.expect("write");
 		agent_end
-			.write_all(&agent_hello(second, &TEST_AGENT).expect("hello"))
+			.write_all(&agent_hello(second))
 			.await
 			.expect("write");
+		link_by_hand(&mut agent_end, TEST_AGENT, false).await;
 		assert_eq!(
 			timeout(WAIT, link.connected()).await.expect("in time"),
 			Some(TEST_AGENT)
@@ -898,11 +983,16 @@ mod tests {
 		let agent = Rpc::<BifConfig>::new(TEST_AGENT);
 		let _agent_task = spawn_agent(agent.clone(), agent_end, Medium::Connection);
 		host_end.write_all(&host_hello(3)).await.expect("write");
-		assert_eq!(read_agent_hello(&mut host_end).await, (3, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 3);
+		link_by_hand(&mut host_end, Address::User, true).await;
+		timeout(WAIT, agent.wait_for_connection_to(Address::User))
+			.await
+			.expect("in time")
+			.unwrap_or_else(|_| panic!("no route"));
 		agent.remove_direct(Address::User);
-		assert_eq!(read_agent_hello(&mut host_end).await, (0, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 0);
 		host_end.write_all(&host_hello(4)).await.expect("write");
-		assert_eq!(read_agent_hello(&mut host_end).await, (4, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 4);
 	}
 
 	#[tokio::test]
@@ -913,9 +1003,10 @@ mod tests {
 		let mut link = connect_host(host.clone(), r, w);
 		let first = read_host_hello(&mut agent_end).await;
 		agent_end
-			.write_all(&agent_hello(first, &TEST_AGENT).expect("hello"))
+			.write_all(&agent_hello(first))
 			.await
 			.expect("write");
+		link_by_hand(&mut agent_end, TEST_AGENT, false).await;
 		assert_eq!(
 			timeout(WAIT, link.connected()).await.expect("in time"),
 			Some(TEST_AGENT)
@@ -942,10 +1033,10 @@ mod tests {
 			serve_agent(&agent, r, w, Medium::Connection, &on_end).await
 		});
 		host_end.write_all(&host_hello(1)).await.expect("write");
-		assert_eq!(read_agent_hello(&mut host_end).await, (1, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 1);
 		assert_eq!(ended.load(Ordering::SeqCst), 0);
 		host_end.write_all(&host_hello(2)).await.expect("write");
-		assert_eq!(read_agent_hello(&mut host_end).await, (2, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 2);
 		assert_eq!(ended.load(Ordering::SeqCst), 1);
 		drop(host_end);
 		timeout(WAIT, task)
@@ -987,13 +1078,14 @@ mod tests {
 	async fn a_silent_host_ends_a_serial_session_and_the_agent_announces_itself() {
 		let (mut host_end, agent_end) = duplex(1 << 16);
 		let (ended, _task) = counting_agent(agent_end, Medium::Serial);
-		assert_eq!(read_agent_hello(&mut host_end).await, (0, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 0);
 		host_end.write_all(&host_hello(1)).await.expect("write");
-		assert_eq!(read_agent_hello(&mut host_end).await, (1, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 1);
+		link_by_hand(&mut host_end, Address::User, true).await;
 		sleep(HOST_SILENCE - Duration::from_secs(1)).await;
 		assert_eq!(ended.load(Ordering::SeqCst), 0);
 		assert!(ends_within(&ended, Duration::from_secs(2)).await);
-		assert_eq!(read_agent_hello(&mut host_end).await, (0, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 0);
 		assert_eq!(ended.load(Ordering::SeqCst), 1);
 	}
 
@@ -1001,9 +1093,10 @@ mod tests {
 	async fn a_frame_trickling_in_keeps_a_serial_session() {
 		let (mut host_end, agent_end) = duplex(1 << 16);
 		let (ended, _task) = counting_agent(agent_end, Medium::Serial);
-		assert_eq!(read_agent_hello(&mut host_end).await, (0, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 0);
 		host_end.write_all(&host_hello(1)).await.expect("write");
-		assert_eq!(read_agent_hello(&mut host_end).await, (1, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 1);
+		link_by_hand(&mut host_end, Address::User, true).await;
 		host_end.write_all(&[0, 0, 0, 100]).await.expect("write");
 		for _ in 0..12 {
 			sleep(HOST_SILENCE / 2).await;
@@ -1046,7 +1139,8 @@ mod tests {
 		let (mut host_end, agent_end) = duplex(1 << 16);
 		let (ended, _task) = counting_agent(agent_end, Medium::Connection);
 		host_end.write_all(&host_hello(1)).await.expect("write");
-		assert_eq!(read_agent_hello(&mut host_end).await, (1, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 1);
+		link_by_hand(&mut host_end, Address::User, true).await;
 		sleep(HOST_SILENCE * 4).await;
 		assert_eq!(ended.load(Ordering::SeqCst), 0);
 	}
@@ -1073,7 +1167,7 @@ mod tests {
 			.expect_err("refused");
 		assert_eq!(
 			refused.to_string(),
-			"remowt session version mismatch: the host speaks version 1, this agent speaks version 2"
+			"remowt session version mismatch: the host speaks version 1, this agent speaks version 3"
 		);
 		assert_eq!(
 			refused
@@ -1091,13 +1185,13 @@ mod tests {
 		let (mut host_end, agent_end) = duplex(1 << 16);
 		let agent = Rpc::<BifConfig>::new(TEST_AGENT);
 		let task = spawn_agent(agent, agent_end, Medium::Serial);
-		assert_eq!(read_agent_hello(&mut host_end).await, (0, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 0);
 		host_end
 			.write_all(&version_1(host_hello(1)))
 			.await
 			.expect("write");
 		host_end.write_all(&host_hello(2)).await.expect("write");
-		assert_eq!(read_agent_hello(&mut host_end).await, (2, TEST_AGENT));
+		assert_eq!(read_agent_hello(&mut host_end).await, 2);
 		assert!(!task.is_finished());
 	}
 
@@ -1109,7 +1203,7 @@ mod tests {
 		let mut link = connect_host(host, r, w);
 		let nonce = read_host_hello(&mut agent_end).await;
 		agent_end
-			.write_all(&version_1(agent_hello(nonce, &TEST_AGENT).expect("hello")))
+			.write_all(&version_1(agent_hello(nonce)))
 			.await
 			.expect("write");
 		let refused = timeout(WAIT, link.closed())
@@ -1118,7 +1212,7 @@ mod tests {
 			.expect_err("refused");
 		assert_eq!(
 			refused.to_string(),
-			"remowt session version mismatch: the agent speaks version 1, this host speaks version 2"
+			"remowt session version mismatch: the agent speaks version 1, this host speaks version 3"
 		);
 		assert_eq!(
 			timeout(WAIT, link.connected()).await.expect("in time"),
@@ -1134,15 +1228,16 @@ mod tests {
 		let mut link = connect_host(host, r, w);
 		let nonce = read_host_hello(&mut agent_end).await;
 		agent_end
-			.write_all(&agent_hello(nonce, &TEST_AGENT).expect("hello"))
+			.write_all(&agent_hello(nonce))
 			.await
 			.expect("write");
+		link_by_hand(&mut agent_end, TEST_AGENT, false).await;
 		assert_eq!(
 			timeout(WAIT, link.connected()).await.expect("in time"),
 			Some(TEST_AGENT)
 		);
 		agent_end
-			.write_all(&version_1(agent_hello(0, &TEST_AGENT).expect("hello")))
+			.write_all(&version_1(agent_hello(0)))
 			.await
 			.expect("write");
 		let refused = timeout(WAIT, link.closed())
@@ -1161,13 +1256,57 @@ mod tests {
 		assert_eq!(*link.agent.borrow(), None);
 	}
 
+	#[tokio::test]
+	async fn a_peer_that_is_no_agent_ends_the_link_of_the_host() {
+		let (host_end, mut agent_end) = duplex(1 << 16);
+		let host = Rpc::<BifConfig>::new(Address::User);
+		let (r, w) = tokio::io::split(host_end);
+		let mut link = connect_host(host, r, w);
+		let nonce = read_host_hello(&mut agent_end).await;
+		agent_end
+			.write_all(&agent_hello(nonce))
+			.await
+			.expect("write");
+		let nobody = Address::Ephemeral(None, uuid::Uuid::from_u128(1));
+		let _linking = greet(&mut agent_end, nobody, false, 1).await;
+		let refused = timeout(WAIT, link.closed())
+			.await
+			.expect("in time")
+			.expect_err("refused");
+		assert!(refused.to_string().contains("isn't an agent"), "{refused}");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn an_agent_that_does_not_link_is_greeted_again() {
+		let (host_end, mut agent_end) = duplex(1 << 16);
+		let host = Rpc::<BifConfig>::new(Address::User);
+		let (r, w) = tokio::io::split(host_end);
+		let mut link = connect_host(host, r, w);
+		let first = read_host_hello(&mut agent_end).await;
+		agent_end
+			.write_all(&agent_hello(first))
+			.await
+			.expect("write");
+		let _unanswered = read_frame(&mut agent_end).await;
+		sleep(Duration::from_secs(10)).await;
+		let _refused = read_frame(&mut agent_end).await;
+		let second = read_host_hello(&mut agent_end).await;
+		agent_end
+			.write_all(&agent_hello(second))
+			.await
+			.expect("write");
+		link_by_hand(&mut agent_end, TEST_AGENT, false).await;
+		assert_eq!(
+			timeout(WAIT, link.connected()).await.expect("in time"),
+			Some(TEST_AGENT)
+		);
+	}
+
 	#[test]
 	fn hellos_cannot_be_frame_lengths() {
 		assert!(u32::from_be_bytes(HOST_HELLO[..4].try_into().unwrap()) as usize > MAX_FRAME);
 		assert!(u32::from_be_bytes(AGENT_HELLO[..4].try_into().unwrap()) as usize > MAX_FRAME);
 		assert_eq!(host_hello(1).len(), HOST_HELLO_LEN);
-		assert_eq!(agent_hello(1, &TEST_AGENT).unwrap().len(), AGENT_HELLO_LEN);
-		assert!(agent_hello(1, &Address::User).is_err());
-		let _ = TEST_CONN;
+		assert_eq!(agent_hello(1).len(), AGENT_HELLO_LEN);
 	}
 }

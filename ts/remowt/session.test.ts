@@ -5,7 +5,8 @@ import {
 	assertRejects,
 } from '@std/assert';
 import { type Duplex, duplexPair, Rpc } from '@deltarocks/bifrostlink';
-import { type Address, rpcOptions, USER } from './address.ts';
+import { accept, TRUSTED } from '@deltarocks/bifrostlink/hello';
+import { type Address, addressCodec, rpcOptions, USER } from './address.ts';
 import { remowt } from './generated/mod.ts';
 import {
 	AGENT_HELLO,
@@ -16,7 +17,6 @@ import {
 	type HostLink,
 	keepShareMapped,
 	MAX_FRAME,
-	parseAgentHello,
 	SessionVersionError,
 } from './session.ts';
 import { sleep, within } from './testing.ts';
@@ -60,6 +60,33 @@ class FakeAgent {
 		await this.#writer.write(new Uint8Array(bytes));
 	}
 
+	/** Makes the link inside the session, as an agent does. */
+	async link(me: Address): Promise<void> {
+		const readable = new ReadableStream<Uint8Array>({
+			pull: async (controller) => {
+				const header = await this.read(4);
+				const len = new DataView(header.buffer).getUint32(0);
+				controller.enqueue(await this.read(len));
+			},
+		}, { highWaterMark: 0 });
+		const writable = new WritableStream<Uint8Array>({
+			write: async (message) => {
+				const header = new Uint8Array(4);
+				new DataView(header.buffer).setUint32(0, message.length);
+				await this.write(header);
+				await this.write(message);
+			},
+		});
+		await within(
+			accept({ readable, writable }, {
+				codec: addressCodec,
+				methods: [TRUSTED],
+				me,
+				admit: (_, asked) => asked!,
+			}),
+		);
+	}
+
 	async close(): Promise<void> {
 		await this.#writer.close().catch(() => {});
 		await this.#reader.cancel().catch(() => {});
@@ -86,20 +113,16 @@ function setUp() {
 
 async function linked(link: HostLink, fake: FakeAgent, agent = AGENT) {
 	const nonce = await fake.hostHello();
-	await fake.write(agentHello(nonce, agent));
+	await fake.write(agentHello(nonce));
+	await fake.link(agent);
 	assertEquals(await within(link.connected()), agent);
 	return nonce;
 }
 
 Deno.test('hellos have the bytes of the Rust session', () => {
-	const hello = agentHello(0x0102030405060708n, OTHER);
+	const hello = agentHello(0x0102030405060708n);
 	assertEquals(hello.subarray(0, 8), AGENT_HELLO);
-	assertEquals([...hello.subarray(8, 17)], [1, 2, 3, 4, 5, 6, 7, 8, 1]);
-	assertEquals(hello[32], 7);
-	assertEquals(parseAgentHello(hello), {
-		echo: 0x0102030405060708n,
-		agent: OTHER,
-	});
+	assertEquals([...hello.subarray(8)], [1, 2, 3, 4, 5, 6, 7, 8]);
 	assert(
 		new DataView(HOST_HELLO.buffer).getUint32(0) > MAX_FRAME &&
 			new DataView(AGENT_HELLO.buffer).getUint32(0) > MAX_FRAME,
@@ -110,12 +133,13 @@ Deno.test('the host links to the agent that echoes its nonce', async () => {
 	await using t = setUp();
 	const nonce = await t.fake.hostHello();
 	await t.fake.write([0, 0, 0, 3, 1, 2, 3, 0xfe, 0x72]);
-	await t.fake.write(agentHello(nonce + 1n, OTHER));
+	await t.fake.write(agentHello(nonce + 1n));
 	assertEquals(t.link.agent, null);
-	const hello = agentHello(nonce, AGENT);
+	const hello = agentHello(nonce);
 	for (const byte of hello) {
 		await t.fake.write([byte]);
 	}
+	await t.fake.link(AGENT);
 	assertEquals(await within(t.link.connected()), AGENT);
 });
 
@@ -128,20 +152,20 @@ function version1(hello: Uint8Array): Uint8Array {
 Deno.test('an agent hello of another version is refused', async () => {
 	await using t = setUp();
 	const nonce = await t.fake.hostHello();
-	await t.fake.write(version1(agentHello(nonce, AGENT)));
+	await t.fake.write(version1(agentHello(nonce)));
 	const refused = await assertRejects(
 		() => within(t.link.connected()),
 		SessionVersionError,
-		'remowt session version mismatch: the agent speaks version 1, this host speaks version 2',
+		'remowt session version mismatch: the agent speaks version 1, this host speaks version 3',
 	);
-	assertEquals([refused.agentVersion, refused.hostVersion], [1, 2]);
+	assertEquals([refused.agentVersion, refused.hostVersion], [1, 3]);
 	await assertRejects(() => within(t.link.closed), SessionVersionError);
 });
 
 Deno.test('an agent of another version that takes over a session is refused', async () => {
 	await using t = setUp();
 	await linked(t.link, t.fake);
-	await t.fake.write(version1(agentHello(0n, AGENT)));
+	await t.fake.write(version1(agentHello(0n)));
 	await assertRejects(() => within(t.link.closed), SessionVersionError);
 	assertEquals(t.link.agent, null);
 });
@@ -150,7 +174,8 @@ Deno.test('a hello cut short before its version is skipped', async () => {
 	await using t = setUp();
 	const nonce = await t.fake.hostHello();
 	await t.fake.write(AGENT_HELLO.subarray(0, 7));
-	await t.fake.write(agentHello(nonce, AGENT));
+	await t.fake.write(agentHello(nonce));
+	await t.fake.link(AGENT);
 	assertEquals(await within(t.link.connected()), AGENT);
 });
 
@@ -159,19 +184,21 @@ Deno.test('the host says hello again until answered', async () => {
 	const first = await t.fake.hostHello();
 	const second = await t.fake.hostHello();
 	assertNotEquals(first, second);
-	await t.fake.write(agentHello(first, AGENT));
-	await t.fake.write(agentHello(second, AGENT));
+	await t.fake.write(agentHello(first));
+	await t.fake.write(agentHello(second));
+	await t.fake.link(AGENT);
 	assertEquals(await within(t.link.connected()), AGENT);
 });
 
 Deno.test('an agent that starts over is linked again', async () => {
 	await using t = setUp();
 	const first = await linked(t.link, t.fake);
-	await t.fake.write(agentHello(0n, OTHER));
+	await t.fake.write(agentHello(0n));
 	const second = await t.fake.hostHello();
 	assertNotEquals(first, second);
 	assertEquals(t.link.agent, null);
-	await t.fake.write(agentHello(second, OTHER));
+	await t.fake.write(agentHello(second));
+	await t.fake.link(OTHER);
 	assertEquals(
 		await within(t.link.waitFor((a) => a?.kind === 'agentPrivileged')),
 		OTHER,
@@ -261,9 +288,10 @@ Deno.test('the share secret goes to every new session', async () => {
 	);
 	await linked(t.link, t.fake);
 	await within(frameWith(t.fake, 'hunter2'));
-	await t.fake.write(agentHello(0n, OTHER));
+	await t.fake.write(agentHello(0n));
 	const second = await t.fake.hostHello();
-	await t.fake.write(agentHello(second, OTHER));
+	await t.fake.write(agentHello(second));
+	await t.fake.link(OTHER);
 	assertEquals(
 		await within(t.link.waitFor((a) => a?.kind === 'agentPrivileged')),
 		OTHER,
@@ -278,4 +306,18 @@ Deno.test('the share secret goes at once to a session that is already up', async
 	const stop = keepShareMapped(t.rpc, t.link, 'hunter2');
 	await within(frameWith(t.fake, 'hunter2'));
 	stop();
+});
+
+Deno.test('a peer that is no agent ends the link', async () => {
+	await using t = setUp();
+	const nonce = await t.fake.hostHello();
+	await t.fake.write(agentHello(nonce));
+	const linking = t.fake.link({ kind: 'plugin', conn: AGENT.conn, id: 1 });
+	await assertRejects(
+		() => within(t.link.closed),
+		Error,
+		"plugin isn't an agent",
+	);
+	await linking.catch(() => {});
+	assertEquals(t.link.agent, null);
 });

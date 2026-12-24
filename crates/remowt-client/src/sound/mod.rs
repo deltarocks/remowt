@@ -1,15 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context as _, Result, anyhow, bail};
-use bifrostlink::Resource;
+use anyhow::{Context as _, Result, bail};
 use camino::Utf8PathBuf;
-use remowt_endpoints::fs::FsClient;
-use remowt_link_shared::BifConfig;
 use tokio::net::UnixStream;
 use tracing::{debug, error};
 
-use crate::{ExposedUnix, Remowt};
+use crate::{ExposedUnix, RemoteDir, Remowt};
 
 mod filter;
 mod tagstruct;
@@ -17,7 +14,7 @@ mod tagstruct;
 pub struct ForwardedSound {
 	socket: Utf8PathBuf,
 	_exposed: ExposedUnix,
-	_dir: Resource<Utf8PathBuf>,
+	_dir: RemoteDir,
 }
 
 impl ForwardedSound {
@@ -57,11 +54,7 @@ impl Remowt {
 		UnixStream::connect(local)
 			.await
 			.with_context(|| format!("connecting to the sound server at {}", local.display()))?;
-		let fs: FsClient<BifConfig> = self.endpoints();
-		let dir = fs
-			.mktemp_dir()
-			.await
-			.map_err(|e| anyhow!("agent failed to create a directory: {e}"))?;
+		let dir = self.temp_dir().await?;
 		let socket = dir.join("native");
 		let local: Arc<Path> = local.into();
 		let host: Arc<str> = host.into();

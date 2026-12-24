@@ -5,10 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
-use bifrostlink::Resource;
 use camino::{Utf8Path, Utf8PathBuf};
-use remowt_endpoints::fs::FsClient;
-use remowt_link_shared::BifConfig;
 use remowt_ui_prompt::Prompter;
 use tokio::net::UnixStream;
 use tokio::process::Command;
@@ -17,7 +14,7 @@ use tracing::{debug, error, warn};
 
 use self::filter::Access;
 use self::keys::parse_secret_keys;
-use crate::{ExposedUnix, Remowt, WriteOptions, sh_quote};
+use crate::{ExposedUnix, RemoteDir, Remowt, WriteOptions, sh_quote};
 
 mod filter;
 mod keys;
@@ -37,7 +34,7 @@ pub struct ForwardedGpg {
 	home: Utf8PathBuf,
 	path: String,
 	agent: ExposedUnix,
-	dir: Resource<Utf8PathBuf>,
+	dir: RemoteDir,
 }
 
 impl ForwardedGpg {
@@ -113,11 +110,7 @@ impl Remowt {
 			return Err(anyhow!("unexpected answer to the gpg lookup: {probed:?}"));
 		};
 
-		let fs: FsClient<BifConfig> = self.endpoints();
-		let dir = fs
-			.mktemp_dir()
-			.await
-			.map_err(|e| anyhow!("agent failed to create a directory: {e}"))?;
+		let dir = self.temp_dir().await?;
 		let home = dir.join("gnupg");
 		let bin = dir.join("bin");
 		let keyring = dir.join("keys.gpg");
@@ -339,7 +332,7 @@ mod tests {
 		let mut cmd = remowt.cmd("sh");
 		cmd.args(["-c", &format!("set -e; cd \"$DIR\"; {script}")])
 			.env("PATH", gpg.path())
-			.env("DIR", &*gpg.dir);
+			.env("DIR", gpg.dir.as_str());
 		timeout(STEP, cmd.run_string()).await.expect("in time")
 	}
 
@@ -372,7 +365,7 @@ mod tests {
 		.await
 		.expect("in time")
 		.expect("forwarded");
-		let remote_dir = gpg.dir.clone();
+		let remote_dir = gpg.dir.path.clone();
 		let secrets = std::fs::read_dir(gpg.home.join("private-keys-v1.d"))
 			.map(|dir| dir.count())
 			.unwrap_or(0);

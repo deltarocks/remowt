@@ -2,6 +2,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
+use bifrostlink::RpcError;
 use camino::Utf8Path;
 use remowt_endpoints::forward::{ForwardClient, UnixListener, unix_listener};
 use remowt_link_shared::BifConfig;
@@ -10,6 +11,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, error};
 
 use crate::Remowt;
+use crate::outage::Outage;
 
 pub struct ExposedUnix(JoinHandle<()>);
 
@@ -45,17 +47,22 @@ where
 {
 	let connected = Arc::new(connected);
 	let mut connections = JoinSet::new();
+	let mut outage = Outage::default();
 	loop {
 		while connections.try_join_next().is_some() {}
 		let (tunnel, forwarded) = match remowt.pipe(false, "expose").await {
 			Ok(pipe) => pipe,
 			Err(e) => {
+				if outage.passes(&RpcError::Disconnected).await {
+					continue;
+				}
 				error!("expose: bind tunnel failed: {e}");
 				return;
 			}
 		};
 		match listener.accept(tunnel).await {
-			Ok(()) => {}
+			Ok(()) => outage.over(),
+			Err(unix_listener::Error::Rpc(e)) if outage.passes(&e).await => continue,
 			Err(unix_listener::Error::TunnelFailed(e)) => {
 				error!("expose: {e}");
 				continue;

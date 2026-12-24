@@ -17,7 +17,6 @@ export {
 	HostLink,
 	keepShareMapped,
 	MAX_FRAME,
-	parseAgentHello,
 	serveKeepalive,
 	SESSION_VERSION,
 	SessionVersionError,

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use bifrostlink::{Rpc, Rtt};
+use bifrostlink::Rpc;
 use remowt_endpoints::fs::FsClient;
 use remowt_endpoints::pty::{Error as PtyError, PtyClient, Shell, ShellSpec};
 use remowt_endpoints::subprocess::{
@@ -12,6 +12,7 @@ use remowt_endpoints::subprocess::{
 };
 use remowt_link_shared::generated::remowt::pty::SpawnFailed;
 use remowt_link_shared::generated::remowt::pty::shell;
+use remowt_link_shared::link;
 use remowt_link_shared::pipe::PipeStream;
 use remowt_link_shared::port::child_port;
 use remowt_link_shared::{Address, BifConfig, ConnId};
@@ -40,7 +41,7 @@ struct Stat {
 }
 
 impl StdioAgent {
-	fn start(env: &[(&str, &Path)]) -> Self {
+	async fn start(env: &[(&str, &Path)]) -> Self {
 		let id = ConnId::generate();
 		let mut command = Command::new(agent_binary());
 		command
@@ -56,8 +57,9 @@ impl StdioAgent {
 		let stdin = agent.stdin.take().expect("piped");
 		let stdout = agent.stdout.take().expect("piped");
 		let rpc = Rpc::<BifConfig>::new(Address::User);
-		rpc.add_direct(Address::Agent(id), child_port(stdout, stdin), Rtt(0))
-			.expect("fresh link");
+		link::reach(&rpc, child_port(stdout, stdin), &Address::Agent(id))
+			.await
+			.expect("linked");
 		Self {
 			_agent: agent,
 			rpc,
@@ -167,9 +169,9 @@ impl StdioAgent {
 			.expect("in time")
 			.expect("accepted");
 		let address = Address::Agent(id);
-		self.rpc
-			.add_direct(address.clone(), child_port(stdout, stdin), Rtt(0))
-			.expect("fresh link");
+		link::reach(&self.rpc, child_port(stdout, stdin), &address)
+			.await
+			.expect("linked");
 		(address, proc)
 	}
 }
@@ -221,7 +223,7 @@ async fn waited(shell: &Shell) -> Result<ExitStatus, shell::Error> {
 
 #[tokio::test]
 async fn a_shell_runs_its_program_in_its_directory_with_its_environment() {
-	let agent = StdioAgent::start(&[]);
+	let agent = StdioAgent::start(&[]).await;
 	let dir = tempfile::tempdir().expect("tempdir");
 	let mut spec = sh(r#"pwd -P; echo "greeting=$GREETING"; echo "term=$TERM"; tty"#);
 	spec.cwd = Some(dir.path().to_str().expect("utf-8").into());
@@ -244,7 +246,7 @@ async fn a_shell_runs_its_program_in_its_directory_with_its_environment() {
 async fn open_shell_runs_the_agents_shell_in_its_home() {
 	let home = tempfile::tempdir().expect("tempdir");
 	let shell = PathBuf::from("/bin/sh");
-	let agent = StdioAgent::start(&[("HOME", home.path()), ("SHELL", &shell)]);
+	let agent = StdioAgent::start(&[("HOME", home.path()), ("SHELL", &shell)]).await;
 	let (tunnel, accept) = agent
 		.rpc
 		.remote(agent.address())
@@ -276,7 +278,7 @@ async fn open_shell_runs_the_agents_shell_in_its_home() {
 
 #[tokio::test]
 async fn a_resize_reaches_the_shell() {
-	let agent = StdioAgent::start(&[]);
+	let agent = StdioAgent::start(&[]).await;
 	let (shell, mut stream) = agent.open_with(sh("read line; stty size")).await;
 	timeout(STEP, shell.resize(132, 50))
 		.await
@@ -289,7 +291,7 @@ async fn a_resize_reaches_the_shell() {
 
 #[tokio::test]
 async fn a_shell_that_cannot_start_is_reported() {
-	let agent = StdioAgent::start(&[]);
+	let agent = StdioAgent::start(&[]).await;
 	let (tunnel, _accept) = agent
 		.rpc
 		.remote(agent.address())
@@ -311,7 +313,7 @@ async fn a_shell_that_cannot_start_is_reported() {
 
 #[tokio::test]
 async fn a_quiet_shell_and_its_group_end_when_the_client_goes() {
-	let agent = StdioAgent::start(&[]);
+	let agent = StdioAgent::start(&[]).await;
 	let dir = agent.scratch().await;
 	let script = format!("echo $$ > {dir}/shell; sleep 600 & echo $! > {dir}/child; wait");
 	let (_shell, stream) = agent.open_with(sh(&script)).await;
@@ -328,7 +330,7 @@ async fn a_quiet_shell_and_its_group_end_when_the_client_goes() {
 
 #[tokio::test]
 async fn a_bash_background_job_ends_with_its_client() {
-	let agent = StdioAgent::start(&[]);
+	let agent = StdioAgent::start(&[]).await;
 	let dir = agent.scratch().await;
 	let mut spec = sh("");
 	spec.program = Some("bash".to_owned());
@@ -356,7 +358,7 @@ async fn a_bash_background_job_ends_with_its_client() {
 
 #[tokio::test]
 async fn a_setsid_program_ends_with_its_client() {
-	let agent = StdioAgent::start(&[]);
+	let agent = StdioAgent::start(&[]).await;
 	let dir = agent.scratch().await;
 	let script = format!(
 		"setsid sh -c 'echo $$ > {dir}/daemon; exec sleep 600' & echo $$ > {dir}/shell; wait"
@@ -382,7 +384,7 @@ async fn a_setsid_program_ends_with_its_client() {
 
 #[tokio::test]
 async fn a_double_forked_orphan_is_adopted_by_the_guard_and_ends_with_its_client() {
-	let agent = StdioAgent::start(&[]);
+	let agent = StdioAgent::start(&[]).await;
 	let dir = agent.scratch().await;
 	let script = format!(
 		"(sh -c 'echo $$ > {dir}/orphan; exec sleep 600' &); echo $$ > {dir}/shell; exec sleep 600"
@@ -412,7 +414,7 @@ async fn a_double_forked_orphan_is_adopted_by_the_guard_and_ends_with_its_client
 
 #[tokio::test]
 async fn the_shells_tree_ends_when_its_agent_is_killed() {
-	let agent = StdioAgent::start(&[]);
+	let agent = StdioAgent::start(&[]).await;
 	let dir = agent.scratch().await;
 	let (inner, proc) = agent.inner_agent().await;
 	let script = format!(
@@ -443,7 +445,7 @@ async fn the_shells_tree_ends_when_its_agent_is_killed() {
 
 #[tokio::test]
 async fn the_exit_code_is_reported_after_the_shell_ended() {
-	let agent = StdioAgent::start(&[]);
+	let agent = StdioAgent::start(&[]).await;
 	let (shell, mut stream) = agent.open_with(sh("echo bye; exit 3")).await;
 	let out = output(&mut stream).await;
 	assert_eq!(out, "bye\n");
@@ -455,7 +457,7 @@ async fn the_exit_code_is_reported_after_the_shell_ended() {
 
 #[tokio::test]
 async fn a_shell_that_exits_keeps_its_code_and_takes_its_leftovers_along() {
-	let agent = StdioAgent::start(&[]);
+	let agent = StdioAgent::start(&[]).await;
 	let dir = agent.scratch().await;
 	let script =
 		format!("setsid sh -c 'echo $$ > {dir}/daemon; exec sleep 600' & read line; exit 7");
@@ -472,7 +474,7 @@ async fn a_shell_that_exits_keeps_its_code_and_takes_its_leftovers_along() {
 
 #[tokio::test]
 async fn a_shell_ended_by_a_signal_reports_it() {
-	let agent = StdioAgent::start(&[]);
+	let agent = StdioAgent::start(&[]).await;
 	let (shell, mut stream) = agent.open_with(sh("kill -TERM $$")).await;
 	let _ = output(&mut stream).await;
 	assert_eq!(
@@ -483,7 +485,7 @@ async fn a_shell_ended_by_a_signal_reports_it() {
 
 #[tokio::test]
 async fn a_wait_made_while_the_shell_runs_answers_when_it_exits() {
-	let agent = StdioAgent::start(&[]);
+	let agent = StdioAgent::start(&[]).await;
 	let (shell, mut stream) = agent.open_with(sh("read line; exit 4")).await;
 	let waiting = {
 		let shell = shell.clone();
@@ -502,7 +504,7 @@ async fn a_wait_made_while_the_shell_runs_answers_when_it_exits() {
 
 #[tokio::test]
 async fn a_shell_ended_by_its_leaving_client_reports_sigkill() {
-	let agent = StdioAgent::start(&[]);
+	let agent = StdioAgent::start(&[]).await;
 	let (shell, stream) = agent.open_with(sh("exec sleep 600")).await;
 	drop(stream);
 	assert_eq!(waited(&shell).await.expect("waited"), ExitStatus::Signal(9));
@@ -510,7 +512,7 @@ async fn a_shell_ended_by_its_leaving_client_reports_sigkill() {
 
 #[tokio::test]
 async fn a_released_shell_ends_while_its_stream_stays() {
-	let agent = StdioAgent::start(&[]);
+	let agent = StdioAgent::start(&[]).await;
 	let dir = agent.scratch().await;
 	let (shell, mut stream) = agent
 		.open_with(sh(&format!("echo $$ > {dir}/shell; exec sleep 600")))

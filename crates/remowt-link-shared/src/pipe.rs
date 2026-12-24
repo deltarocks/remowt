@@ -107,7 +107,7 @@ mod tests {
 	use std::sync::Arc;
 	use std::time::Duration;
 
-	use bifrostlink::{Rpc, Rtt};
+	use bifrostlink::Rpc;
 	use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 	use super::{IROH, IROH_RANK, IrohCarrier, Pipe, serve_iroh};
@@ -115,7 +115,7 @@ mod tests {
 	use crate::generated::remowt::forward::{NoIroh, UnixListener};
 	use crate::iroh_tunnel::tests::connected_pair;
 	use crate::iroh_tunnel::{DatagramRouter, TunnelDialer};
-	use crate::port::child_port;
+	use crate::link::join;
 	use crate::{Address, BifConfig};
 
 	struct Echo;
@@ -158,17 +158,10 @@ mod tests {
 		}
 	}
 
-	fn linked() -> (Rpc<BifConfig>, Rpc<BifConfig>) {
+	async fn linked() -> (Rpc<BifConfig>, Rpc<BifConfig>) {
 		let user = Rpc::<BifConfig>::new(Address::User);
 		let agent = Rpc::<BifConfig>::new(crate::TEST_AGENT);
-		let (u, a) = tokio::io::duplex(1 << 20);
-		let (ur, uw) = tokio::io::split(u);
-		let (ar, aw) = tokio::io::split(a);
-		user.add_direct(crate::TEST_AGENT, child_port(ur, uw), Rtt(0))
-			.expect("fresh link");
-		agent
-			.add_direct(Address::User, child_port(ar, aw), Rtt(0))
-			.expect("fresh link");
+		join(&user, &agent).await;
 		(user, agent)
 	}
 
@@ -180,7 +173,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn pipes_move_onto_a_direct_iroh_path() {
-		let (user, agent) = linked();
+		let (user, agent) = linked().await;
 		let user_dialer = dialer(&user, crate::TEST_AGENT);
 		let agent_dialer = dialer(&agent, Address::User);
 		service::Server::register_endpoints(Echo, &agent);
@@ -228,14 +221,7 @@ mod tests {
 		let a = Rpc::<BifConfig>::new(Address::Agent(crate::ConnId::generate()));
 		let b = Rpc::<BifConfig>::new(second.clone());
 		for agent in [&a, &b] {
-			let (u, g) = tokio::io::duplex(1 << 20);
-			let (ur, uw) = tokio::io::split(u);
-			let (gr, gw) = tokio::io::split(g);
-			user.add_direct(agent.me(), child_port(ur, uw), Rtt(0))
-				.expect("fresh link");
-			agent
-				.add_direct(Address::User, child_port(gr, gw), Rtt(0))
-				.expect("fresh link");
+			join(&user, agent).await;
 		}
 		service::Server::register_endpoints(Echo, &a);
 		service::Server::register_endpoints(Echo, &b);
@@ -306,14 +292,7 @@ mod tests {
 		let a = Rpc::<BifConfig>::new(first.clone());
 		let b = Rpc::<BifConfig>::new(second.clone());
 		for agent in [&a, &b] {
-			let (u, g) = tokio::io::duplex(1 << 20);
-			let (ur, uw) = tokio::io::split(u);
-			let (gr, gw) = tokio::io::split(g);
-			user.add_direct(agent.me(), child_port(ur, uw), Rtt(0))
-				.expect("fresh link");
-			agent
-				.add_direct(Address::User, child_port(gr, gw), Rtt(0))
-				.expect("fresh link");
+			join(&user, agent).await;
 		}
 		let (stash, mut stashed) = tokio::sync::mpsc::unbounded_channel();
 		service::Server::register_endpoints(Stash(stash), &a);
@@ -365,14 +344,7 @@ mod tests {
 		let a = Rpc::<BifConfig>::new(first.clone());
 		let b = Rpc::<BifConfig>::new(second.clone());
 		for agent in [&a, &b] {
-			let (u, g) = tokio::io::duplex(1 << 20);
-			let (ur, uw) = tokio::io::split(u);
-			let (gr, gw) = tokio::io::split(g);
-			user.add_direct(agent.me(), child_port(ur, uw), Rtt(0))
-				.expect("fresh link");
-			agent
-				.add_direct(Address::User, child_port(gr, gw), Rtt(0))
-				.expect("fresh link");
+			join(&user, agent).await;
 		}
 		let a_dialer = peer_dialer(&a, second.clone());
 		let b_dialer = peer_dialer(&b, first.clone());

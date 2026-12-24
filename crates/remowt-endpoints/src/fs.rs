@@ -9,15 +9,17 @@ use remowt_link_shared::generated::remowt::fs::service;
 pub use remowt_link_shared::generated::remowt::fs::service::Client as FsClient;
 pub use remowt_link_shared::generated::remowt::fs::service::Error;
 pub use remowt_link_shared::generated::remowt::fs::{
-	DirEntry, EntryKind, FileRead, FileWrite, WriteSpec,
+	DirEntry, EntryKind, FileRead, FileWrite, TempDir, WriteSpec,
 };
 use remowt_link_shared::generated::remowt::fs::{
-	InvalidUtf8, NotFound, ReadFailed, Unknown, WriteFailed, file_write,
+	InvalidUtf8, NotFound, ReadFailed, Unknown, WriteFailed, file_write, temp_dir,
 };
 use remowt_link_shared::{Address, BifConfig};
 use tokio::io::AsyncWriteExt as _;
 use tokio::task::JoinHandle;
 use tracing::debug;
+
+use crate::resume::ResumeId;
 
 type Answer<T> = Result<T, Error>;
 
@@ -56,12 +58,7 @@ impl Fs {
 		Ok(out)
 	}
 	async fn mktemp_dir_raw(&self) -> Result<Resource<Utf8PathBuf>, Error> {
-		let dir = tempfile::Builder::new()
-			.prefix("remowt.")
-			.tempdir()
-			.map_err(|_| Error::Unknown(Unknown {}))?;
-		let path = Utf8PathBuf::try_from(dir.path().to_owned())
-			.map_err(|_| Error::InvalidUtf8(InvalidUtf8 {}))?;
+		let (path, dir) = new_temp_dir()?;
 		Ok(Resource::new(path, move || drop(dir)))
 	}
 	async fn rm_file(&self, path: Utf8PathBuf) -> Result<(), Error> {
@@ -70,6 +67,32 @@ impl Fs {
 			Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
 			Err(_) => Err(Error::Unknown(Unknown {})),
 		}
+	}
+}
+
+fn new_temp_dir() -> Result<(Utf8PathBuf, tempfile::TempDir), Error> {
+	let dir = tempfile::Builder::new()
+		.prefix("remowt.")
+		.tempdir()
+		.map_err(|_| Error::Unknown(Unknown {}))?;
+	let path = Utf8PathBuf::try_from(dir.path().to_owned())
+		.map_err(|_| Error::InvalidUtf8(InvalidUtf8 {}))?;
+	Ok((path, dir))
+}
+
+struct TempDirHandle {
+	resume: ResumeId,
+	path: Utf8PathBuf,
+	_dir: tempfile::TempDir,
+}
+
+impl temp_dir::Server for TempDirHandle {
+	fn resume_id(&self) -> Option<Vec<u8>> {
+		self.resume.bytes()
+	}
+
+	async fn path(&self) -> Result<Utf8PathBuf, temp_dir::Error> {
+		Ok(self.path.clone())
 	}
 }
 
@@ -362,6 +385,14 @@ impl service::Server<BifConfig> for Fs {
 	}
 	async fn mktemp_dir_raw(&self, _from: Address) -> Answer<Resource<Utf8PathBuf>> {
 		Fs::mktemp_dir_raw(self).await
+	}
+	async fn temp_dir(&self, _from: Address) -> Answer<TempDir> {
+		let (path, dir) = new_temp_dir()?;
+		Ok(TempDir::new(TempDirHandle {
+			resume: ResumeId::new(),
+			path,
+			_dir: dir,
+		}))
 	}
 	async fn rm_file(&self, _from: Address, path: Utf8PathBuf) -> Answer<()> {
 		Fs::rm_file(self, path).await

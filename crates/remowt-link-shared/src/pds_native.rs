@@ -13,7 +13,8 @@ fn write_str<S>(output: &mut Output<S>, value: &str) {
 }
 
 fn read_str<'i, B: Backing<'i>>(input: &mut Input<'i, B>) -> Result<String> {
-	let len = usize::try_from(read_varint(input)?).map_err(|_| Error::from(bifrostlink::pds::InvalidLength {}))?;
+	let len = usize::try_from(read_varint(input)?)
+		.map_err(|_| Error::from(bifrostlink::pds::InvalidLength {}))?;
 	let bytes = input.u8_slice(len)?;
 	std::str::from_utf8(&bytes)
 		.map(str::to_owned)

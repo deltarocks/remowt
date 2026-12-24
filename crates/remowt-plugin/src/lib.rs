@@ -1,5 +1,6 @@
-use anyhow::Result;
-use bifrostlink::{Rpc, Rtt};
+use anyhow::{Context as _, Result};
+use bifrostlink::{Rpc, Rtt, hello};
+use remowt_link_shared::link::trusted;
 use remowt_link_shared::port::watched_port;
 use tokio::runtime::Builder;
 
@@ -8,40 +9,24 @@ pub mod host;
 pub use bifrostlink;
 pub use remowt_link_shared::{self, Address, BifConfig};
 
-pub fn plugin_index() -> Result<u16> {
-	let arg = std::env::args()
-		.nth(1)
-		.ok_or_else(|| anyhow::anyhow!("missing plugin index argument"))?;
-	arg.parse()
-		.map_err(|e| anyhow::anyhow!("invalid plugin index {arg:?}: {e}"))
-}
-
-pub fn host_address() -> Result<Address> {
-	let arg = std::env::args()
-		.nth(2)
-		.ok_or_else(|| anyhow::anyhow!("missing host address argument"))?;
-	serde_json::from_str(&arg).map_err(|e| anyhow::anyhow!("invalid host address {arg:?}: {e}"))
-}
-
 pub fn run<F>(register: F) -> Result<()>
 where
 	F: FnOnce(&Rpc<BifConfig>),
 {
 	tracing_subscriber::fmt()
 		.with_writer(std::io::stderr)
+		.log_internal_errors(false)
 		.init();
 
-	let index = plugin_index()?;
-	let host = host_address()?;
 	let runtime = Builder::new_current_thread().enable_all().build()?;
 	let result = runtime.block_on(async move {
-		let conn = host
-			.conn()
-			.ok_or_else(|| anyhow::anyhow!("host address {host:?} is not an agent"))?;
-		let rpc = Rpc::<BifConfig>::new(Address::Plugin(conn, index));
 		let (port, closed) = watched_port(tokio::io::stdin(), tokio::io::stdout());
-		rpc.add_direct(host, port, Rtt(0))?;
+		let link = hello::connect::<Address>(port, &trusted(), None)
+			.await
+			.context("linking to the agent")?;
+		let rpc = Rpc::<BifConfig>::new(link.me().clone());
 		register(&rpc);
+		rpc.add_link(link, Rtt(0))?;
 		let _ = closed.await;
 		Ok(())
 	});

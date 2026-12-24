@@ -14,6 +14,7 @@ use super::linux as sys;
 #[cfg(windows)]
 use super::windows as sys;
 use super::{Error, Shell, ShellSpec};
+use crate::resume::ResumeId;
 use crate::subprocess::ExitStatus;
 
 #[derive(Clone, Copy, Default)]
@@ -26,12 +27,17 @@ impl Pty {
 }
 
 struct ShellHandle {
+	resume: ResumeId,
 	resizer: Arc<Mutex<Option<Arc<sys::Resizer>>>>,
 	exit: watch::Receiver<Option<ExitStatus>>,
 	_release: oneshot::Sender<()>,
 }
 
 impl shell::Server for ShellHandle {
+	fn resume_id(&self) -> Option<Vec<u8>> {
+		self.resume.bytes()
+	}
+
 	async fn resize(&self, cols: u16, rows: u16) -> Result<(), shell::Error> {
 		let resizer = self
 			.resizer
@@ -90,6 +96,7 @@ async fn open(tunnel: Pipe, spec: ShellSpec) -> Result<Shell, Error> {
 		info!(program, ?status, "shell closed");
 	});
 	Ok(Shell::new(ShellHandle {
+		resume: ResumeId::new(),
 		resizer,
 		exit,
 		_release: release,

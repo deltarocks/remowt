@@ -20,6 +20,9 @@ use tokio::net::UnixStream;
 use tokio::net::{TcpStream, UdpSocket};
 use tracing::warn;
 
+#[cfg(unix)]
+use crate::resume::ResumeId;
+
 fn connect_failed(addr: String, error: std::io::Error) -> Error {
 	Error::ConnectFailed(ConnectFailed {
 		addr,
@@ -36,6 +39,7 @@ fn listen_failed(path: String, error: std::io::Error) -> ListenFailed {
 
 #[cfg(unix)]
 struct ListenerHandle {
+	resume: ResumeId,
 	listener: tokio::net::UnixListener,
 	path: String,
 }
@@ -49,6 +53,10 @@ impl Drop for ListenerHandle {
 
 #[cfg(unix)]
 impl unix_listener::Server for ListenerHandle {
+	fn resume_id(&self) -> Option<Vec<u8>> {
+		self.resume.bytes()
+	}
+
 	async fn accept(&self, tunnel: Pipe) -> Result<(), unix_listener::Error> {
 		let (mut unix, _) = self
 			.listener
@@ -175,6 +183,7 @@ impl Forward {
 		let listener =
 			tokio::net::UnixListener::bind(&path).map_err(|e| listen_failed(path.clone(), e))?;
 		let handle = ListenerHandle {
+			resume: ResumeId::new(),
 			listener,
 			path: path.clone(),
 		};

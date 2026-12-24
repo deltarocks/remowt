@@ -1,16 +1,13 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
-use bifrostlink::Resource;
-use camino::Utf8PathBuf;
 use remowt_endpoints::forward::ForwardClient;
-use remowt_endpoints::fs::FsClient;
 use remowt_link_shared::BifConfig;
 use remowt_link_shared::pipe::PipeStream;
 use tokio::io::AsyncReadExt as _;
 use tokio::time::timeout;
 
-use crate::{Remowt, RemowtChild, SpawnOptions, StderrMode, StdioMode};
+use crate::{RemoteDir, Remowt, RemowtChild, SpawnOptions, StderrMode, StdioMode};
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_NAME: usize = 256;
@@ -20,16 +17,12 @@ pub struct RemoteCompositor {
 	pub display: String,
 	pub windows: PipeStream,
 	_child: RemowtChild,
-	_dir: Resource<Utf8PathBuf>,
+	_dir: RemoteDir,
 }
 
 impl Remowt {
 	pub async fn start_compositor(&self) -> Result<RemoteCompositor> {
-		let fs: FsClient<BifConfig> = self.endpoints();
-		let dir = fs
-			.mktemp_dir()
-			.await
-			.map_err(|e| anyhow!("agent failed to create a directory: {e}"))?;
+		let dir = self.temp_dir().await?;
 		let socket = dir.join("windows.sock");
 		let mut child = self
 			.spawn(SpawnOptions {

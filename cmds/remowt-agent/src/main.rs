@@ -1,8 +1,9 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 use bifrostlink::Rpc;
 use clap::Parser;
 #[cfg(any(target_os = "linux", windows))]
@@ -27,9 +28,9 @@ use remowt_link_shared::generated::remowt::{
 	nix_daemon::service::Server as _, systemd::service::Server as _,
 };
 use remowt_link_shared::iroh_tunnel::{DatagramHub, TunnelDialer};
+use remowt_link_shared::link::{self, PublicKey, key_from_hex, trusted};
 use remowt_link_shared::pipe;
 use remowt_link_shared::port::watched_port;
-use remowt_link_shared::session_cookie::{self, CookieHash};
 use remowt_link_shared::{Address, BifConfig, ConnId};
 use tokio::runtime::Builder;
 use tracing::debug;
@@ -78,11 +79,17 @@ enum Opts {
 		#[arg(long)]
 		path: Option<PathBuf>,
 		/// Listen for the client on a unix socket instead of serving stdio,
-		/// surviving client disconnects.
-		#[arg(long, conflicts_with = "path", requires = "cookie_hash")]
+		/// surviving client disconnects. Prints the key of the agent when it listens.
+		#[arg(long, conflicts_with = "path", requires = "client_key")]
 		listen: Option<PathBuf>,
 		#[arg(long)]
-		cookie_hash: Option<String>,
+		client_key: Option<String>,
+		#[arg(
+			long,
+			default_value_t = 60,
+			help = "Seconds that shells, linked processes and the like of a client on --listen wait for it to come back"
+		)]
+		grace: u64,
 		#[arg(
 			long,
 			conflicts_with_all = ["path", "listen"],
@@ -190,7 +197,7 @@ enum Transport {
 	#[cfg_attr(not(unix), allow(dead_code))]
 	Path(PathBuf),
 	#[cfg_attr(not(unix), allow(dead_code))]
-	Listen(PathBuf, CookieHash),
+	Listen(PathBuf, PublicKey, Duration),
 	#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 	Serial(String),
 	#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -232,11 +239,13 @@ fn main() -> anyhow::Result<()> {
 			tracing_subscriber::fmt()
 				.with_writer(std::sync::Mutex::new(file))
 				.with_ansi(false)
+				.log_internal_errors(false)
 				.init();
 		}
 		None => tracing_subscriber::fmt()
 			.with_writer(io::stderr)
 			.without_time()
+			.log_internal_errors(false)
 			.init(),
 	}
 	#[cfg(unix)]
@@ -314,7 +323,8 @@ fn main() -> anyhow::Result<()> {
 			id,
 			path,
 			listen,
-			cookie_hash,
+			client_key,
+			grace,
 			serial,
 			vsock,
 			pipe,
@@ -323,10 +333,11 @@ fn main() -> anyhow::Result<()> {
 		} => {
 			let transport = match (path, listen, serial, vsock, pipe) {
 				(Some(path), ..) => Transport::Path(path),
-				(None, Some(listen), ..) => {
-					let hash = cookie_hash.unwrap_or_default();
-					Transport::Listen(listen, session_cookie::parse_hash(&hash)?)
-				}
+				(None, Some(listen), ..) => Transport::Listen(
+					listen,
+					key_from_hex(&client_key.unwrap_or_default())?,
+					Duration::from_secs(grace),
+				),
 				(None, None, Some(serial), ..) => Transport::Serial(serial),
 				(None, None, None, Some(port), _) => Transport::Vsock(port),
 				(None, None, None, None, Some(pipe)) => Transport::Pipe(pipe),
@@ -343,6 +354,14 @@ fn main() -> anyhow::Result<()> {
 	}
 }
 
+async fn link_client(rpc: &Rpc<BifConfig>, port: bifrostlink::Port) -> anyhow::Result<()> {
+	let link = link::accept(port, &trusted(), &rpc.me(), &Address::User)
+		.await
+		.context("linking to the client")?;
+	rpc.add_link(link, bifrostlink::Rtt(0))?;
+	Ok(())
+}
+
 async fn main_real_agent(
 	id: ConnId,
 	transport: Transport,
@@ -356,6 +375,14 @@ async fn main_real_agent(
 		Address::Agent(id)
 	};
 	let rpc = Rpc::<BifConfig>::new(address);
+	match &transport {
+		#[cfg(unix)]
+		Transport::Listen(_, _, grace) => {
+			rpc.set_cap_grace(*grace);
+			rpc.set_pipe_grace(*grace);
+		}
+		_ => rpc.set_cap_grace(Duration::ZERO),
+	}
 
 	let hub = DatagramHub::new(&rpc);
 	let carriers = Arc::new(pipe::IrohCarriers::default());
@@ -386,13 +413,13 @@ async fn main_real_agent(
 		Transport::Stdio => {
 			let (port, closed) = watched_port(tokio::io::stdin(), tokio::io::stdout());
 			stdio_closed = Some(closed);
-			rpc.add_direct(Address::User, port, bifrostlink::Rtt(0))?;
+			link_client(&rpc, port).await?;
 		}
 		#[cfg(unix)]
 		Transport::Path(path) => {
 			let (reader, writer) = tokio::net::UnixStream::connect(path).await?.into_split();
 			let (port, _) = watched_port(reader, writer);
-			rpc.add_direct(Address::User, port, bifrostlink::Rtt(0))?;
+			link_client(&rpc, port).await?;
 		}
 		_ => {}
 	}
@@ -414,7 +441,7 @@ async fn main_real_agent(
 		#[cfg(unix)]
 		Transport::Path(_) => std::future::pending().await,
 		#[cfg(unix)]
-		Transport::Listen(path, cookie_hash) => unix::serve_client_socket(rpc, path, cookie_hash).await,
+		Transport::Listen(path, client_key, _) => unix::serve_client_socket(rpc, path, client_key).await,
 		#[cfg(target_os = "linux")]
 		Transport::Serial(name) => guest::serve_serial(&rpc, &name).await,
 		#[cfg(target_os = "linux")]

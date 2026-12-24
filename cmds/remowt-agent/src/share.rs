@@ -182,10 +182,9 @@ fn map_failed(message: String) -> Error {
 
 #[cfg(test)]
 mod tests {
-	use bifrostlink::Rtt;
 	use remowt_link_shared::ConnId;
 	use remowt_link_shared::generated::remowt::guest::service::Client;
-	use remowt_link_shared::port::child_port;
+	use remowt_link_shared::link::join;
 
 	use super::*;
 
@@ -282,14 +281,7 @@ mod tests {
 		let share = ShareState::new();
 		Guest(Some(share.clone())).register_endpoints(&agent);
 		let plugin = bifrostlink::Rpc::<BifConfig>::new(Address::Plugin(conn, 7));
-		let (ar, pw) = tokio::io::duplex(1 << 16);
-		let (pr, aw) = tokio::io::duplex(1 << 16);
-		agent
-			.add_direct(plugin.me(), child_port(ar, aw), Rtt(0))
-			.expect("fresh link");
-		plugin
-			.add_direct(agent.me(), child_port(pr, pw), Rtt(0))
-			.expect("fresh link");
+		join(&agent, &plugin).await;
 		let client = Client::<BifConfig>::new(plugin.remote(agent.me()));
 		let answer = tokio::time::timeout(
 			std::time::Duration::from_secs(10),

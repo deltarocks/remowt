@@ -750,17 +750,8 @@ pub(crate) mod tests {
 		let user = Rpc::<BifConfig>::new(Address::User);
 		let agent = Rpc::<BifConfig>::new(crate::TEST_AGENT);
 		let plugin = Rpc::<BifConfig>::new(Address::Plugin(crate::TEST_CONN, 1));
-		let link = |a: &Rpc<BifConfig>, b: &Rpc<BifConfig>| {
-			let (x, y) = tokio::io::duplex(1 << 16);
-			let (xr, xw) = tokio::io::split(x);
-			let (yr, yw) = tokio::io::split(y);
-			a.add_direct(b.me(), crate::port::child_port(xr, xw), bifrostlink::Rtt(0))
-				.expect("fresh link");
-			b.add_direct(a.me(), crate::port::child_port(yr, yw), bifrostlink::Rtt(0))
-				.expect("fresh link");
-		};
-		link(&user, &agent);
-		link(&plugin, &agent);
+		crate::link::join(&user, &agent).await;
+		crate::link::join(&plugin, &agent).await;
 		let at_user = DatagramRouter::new(&user, crate::TEST_AGENT);
 		let at_agent = DatagramRouter::new(&agent, Address::User);
 		let at_plugin = DatagramRouter::new(&plugin, crate::TEST_AGENT);

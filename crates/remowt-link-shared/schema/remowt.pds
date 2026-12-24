@@ -138,6 +138,10 @@ namespace(remowt) {
 			field(mode) => option => u32be;
 		};
 
+		interface(TempDir, resume) {
+			request(path, id: 1) {} => path;
+		};
+
 		interface(FileWrite) {
 			request(finish, id: 1) {
 				field(len) => varu64;
@@ -180,6 +184,8 @@ namespace(remowt) {
 			request(list_dir, id: 9) {
 				field(path) => path;
 			} => array(Count: varu64) => DirEntry;
+
+			request(temp_dir, id: 10) {} => TempDir;
 		};
 	};
 
@@ -326,7 +332,7 @@ namespace(remowt) {
 			field(rows) => u16be;
 		};
 
-		interface(Shell) {
+		interface(Shell, resume) {
 			request(resize, id: 1) {
 				field(cols) => u16be;
 				field(rows) => u16be;
@@ -523,7 +529,7 @@ namespace(remowt) {
 			export;
 		} => array(Count: varu64) => DetachedProcess;
 
-		interface(Process) {
+		interface(Process, resume) {
 			request(wait, id: 1) {} => ExitStatus;
 
 			request(kill, id: 2) {
@@ -632,7 +638,7 @@ namespace(remowt) {
 
 		throws(TunnelFailed, ConnectFailed, BadAddr, NoIroh, ListenFailed);
 
-		interface(UnixListener) {
+		interface(UnixListener, resume) {
 			request(accept, id: 1) {
 				field(tunnel) => pipe;
 			};

@@ -5,17 +5,21 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use bifrostlink::RpcError;
+use bifrostlink::hello::Methods;
 use bifrostlink::{Rpc, Rtt};
+use remowt_endpoints::forward::{ForwardClient, unix_listener};
 use remowt_endpoints::fs::FsClient;
+use remowt_endpoints::pty::{PtyClient, ShellSpec};
 use remowt_endpoints::subprocess::{
 	DetachedClient, DetachedOutput, DetachedSpec, ExitStatus, LinkedClient, ProcId, Process,
 	SpawnSpec, StderrSpec, StdioSpec,
 };
+use remowt_link_shared::generated::remowt::pty::shell;
 use remowt_link_shared::generated::remowt::subprocess::{detached, process};
+use remowt_link_shared::link::{self, Initiator, KeyPair, PublicKey};
 use remowt_link_shared::port::child_port;
-use remowt_link_shared::session_cookie::SessionCookie;
 use remowt_link_shared::{Address, BifConfig, ConnId};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
@@ -116,7 +120,7 @@ impl StdioAgent {
 	}
 }
 
-fn over_stdio() -> StdioAgent {
+async fn over_stdio() -> StdioAgent {
 	let id = ConnId::generate();
 	let mut agent = Command::new(agent_binary())
 		.args(["real-agent", "--local", "--id", &id.to_string()])
@@ -129,39 +133,56 @@ fn over_stdio() -> StdioAgent {
 	let stdin = agent.stdin.take().expect("piped");
 	let stdout = agent.stdout.take().expect("piped");
 	let rpc = Rpc::<BifConfig>::new(Address::User);
-	rpc.add_direct(Address::Agent(id), child_port(stdout, stdin), Rtt(0))
-		.expect("fresh link");
+	link::reach(&rpc, child_port(stdout, stdin), &Address::Agent(id))
+		.await
+		.expect("linked");
 	StdioAgent { agent, rpc, id }
 }
 
 struct ListenAgent {
 	agent: Child,
 	socket: PathBuf,
-	cookie: SessionCookie,
+	key: KeyPair,
+	agent_key: PublicKey,
 	id: ConnId,
 	_dir: tempfile::TempDir,
 }
 
 impl ListenAgent {
-	fn start() -> Self {
+	async fn start() -> Self {
+		Self::waiting(60).await
+	}
+
+	async fn waiting(grace: u64) -> Self {
+		Self::logging_to(grace, Stdio::inherit()).await
+	}
+
+	async fn logging_to(grace: u64, stderr: Stdio) -> Self {
 		let dir = tempfile::tempdir().expect("tempdir");
 		let socket = dir.path().join("agent.sock");
-		let cookie = SessionCookie::generate();
+		let key = KeyPair::generate();
 		let id = ConnId::generate();
-		let agent = Command::new(agent_binary())
+		let mut agent = Command::new(agent_binary())
 			.args(["real-agent", "--local", "--id", &id.to_string(), "--listen"])
 			.arg(&socket)
-			.args(["--cookie-hash", &cookie.hash_hex()])
+			.args(["--client-key", &link::key_to_hex(&key.public())])
+			.args(["--grace", &grace.to_string()])
 			.stdin(Stdio::null())
-			.stdout(Stdio::null())
-			.stderr(Stdio::inherit())
+			.stdout(Stdio::piped())
+			.stderr(stderr)
 			.kill_on_drop(true)
 			.spawn()
 			.expect("the agent starts");
+		let said = agent.stdout.as_mut().expect("piped");
+		let agent_key = timeout(STEP, link::read_key(said))
+			.await
+			.expect("in time")
+			.expect("a key");
 		Self {
 			agent,
 			socket,
-			cookie,
+			key,
+			agent_key,
 			id,
 			_dir: dir,
 		}
@@ -172,19 +193,14 @@ impl ListenAgent {
 	}
 
 	async fn attach(&self, rpc: &Rpc<BifConfig>) {
-		let mut stream = timeout(STEP, async {
-			loop {
-				if let Ok(stream) = UnixStream::connect(&self.socket).await {
-					return stream;
-				}
-				sleep(Duration::from_millis(20)).await;
-			}
-		})
-		.await
-		.expect("the agent listens");
-		self.cookie.present(&mut stream).await.expect("admitted");
+		let stream = UnixStream::connect(&self.socket)
+			.await
+			.expect("the agent listens");
 		let (reader, writer) = stream.into_split();
-		rpc.add_direct(self.address(), child_port(reader, writer), Rtt(0))
+		let methods = Methods::new().method(Initiator::new(self.key.clone(), self.agent_key));
+		let port = child_port(reader, writer);
+		let link = link::connect(port, &methods, &Address::User, &self.address()).await;
+		rpc.add_link(link.expect("linked"), Rtt(0))
 			.expect("fresh link");
 		timeout(STEP, rpc.wait_for_connection_to(self.address()))
 			.await
@@ -229,7 +245,7 @@ async fn waited(process: &Process) -> ExitStatus {
 #[tokio::test]
 async fn a_link_child_and_its_group_die_when_the_link_closes() {
 	let dir = tempfile::tempdir().expect("tempdir");
-	let StdioAgent { mut agent, rpc, id } = over_stdio();
+	let StdioAgent { mut agent, rpc, id } = over_stdio().await;
 	let linked = LinkedClient::<BifConfig>::new(rpc.remote(Address::Agent(id)));
 	let _process = spawn(&linked, spec(family(dir.path()))).await;
 	let child = read_pid(&dir.path().join("child")).await;
@@ -246,7 +262,7 @@ async fn a_link_child_and_its_group_die_when_the_link_closes() {
 #[tokio::test]
 async fn a_released_link_child_and_its_group_die_while_the_link_stays() {
 	let dir = tempfile::tempdir().expect("tempdir");
-	let mut agent = over_stdio();
+	let mut agent = over_stdio().await;
 	let process = spawn(&agent.linked(), spec(family(dir.path()))).await;
 	let child = read_pid(&dir.path().join("child")).await;
 	let grandchild = read_pid(&dir.path().join("grandchild")).await;
@@ -262,7 +278,7 @@ async fn a_released_link_child_and_its_group_die_while_the_link_stays() {
 #[tokio::test]
 async fn a_detached_child_outlives_the_link() {
 	let dir = tempfile::tempdir().expect("tempdir");
-	let StdioAgent { mut agent, rpc, id } = over_stdio();
+	let StdioAgent { mut agent, rpc, id } = over_stdio().await;
 	let detached = DetachedClient::<BifConfig>::new(rpc.remote(Address::Agent(id)));
 	spawn_detached(
 		&detached,
@@ -283,7 +299,7 @@ async fn a_detached_child_outlives_the_link() {
 
 #[tokio::test]
 async fn the_exit_code_or_signal_is_reported() {
-	let agent = over_stdio();
+	let agent = over_stdio().await;
 	let three = spawn(&agent.linked(), spec("exit 3".to_owned())).await;
 	assert_eq!(waited(&three).await, ExitStatus::Code(3));
 	assert_eq!(waited(&three).await, ExitStatus::Code(3));
@@ -310,7 +326,7 @@ async fn the_exit_code_or_signal_is_reported() {
 
 #[tokio::test]
 async fn a_link_child_is_killed_through_its_handle() {
-	let agent = over_stdio();
+	let agent = over_stdio().await;
 	let process = spawn(&agent.linked(), spec("exec sleep 600".to_owned())).await;
 	timeout(STEP, process.kill(15))
 		.await
@@ -326,7 +342,7 @@ async fn a_link_child_is_killed_through_its_handle() {
 #[tokio::test]
 async fn a_killed_agent_takes_its_link_child_but_not_the_grandchild() {
 	let dir = tempfile::tempdir().expect("tempdir");
-	let mut agent = over_stdio();
+	let mut agent = over_stdio().await;
 	let _process = spawn(&agent.linked(), spec(family(dir.path()))).await;
 	let child = read_pid(&dir.path().join("child")).await;
 	let grandchild = read_pid(&dir.path().join("grandchild")).await;
@@ -341,19 +357,22 @@ async fn a_killed_agent_takes_its_link_child_but_not_the_grandchild() {
 }
 
 #[tokio::test]
-async fn under_listen_a_link_child_dies_at_disconnect_and_its_handle_is_then_unknown() {
+async fn under_listen_a_link_child_dies_when_its_client_stays_away() {
 	let dir = tempfile::tempdir().expect("tempdir");
-	let mut agent = ListenAgent::start();
+	let mut agent = ListenAgent::waiting(1).await;
 	let rpc = Rpc::<BifConfig>::new(Address::User);
 	agent.attach(&rpc).await;
 	let process = spawn(&agent.linked(&rpc), spec(family(dir.path()))).await;
 	let child = read_pid(&dir.path().join("child")).await;
 	let grandchild = read_pid(&dir.path().join("grandchild")).await;
 	agent.detach(&rpc);
-	assert!(gone(child).await, "the link child outlived the disconnect");
+	assert!(
+		gone(child).await,
+		"the link child outlived the grace period"
+	);
 	assert!(
 		gone(grandchild).await,
-		"the link grandchild outlived the disconnect"
+		"the link grandchild outlived the grace period"
 	);
 	assert!(
 		agent.agent.try_wait().expect("status").is_none(),
@@ -375,10 +394,28 @@ async fn under_listen_a_link_child_dies_at_disconnect_and_its_handle_is_then_unk
 	assert_eq!(waited(&five).await, ExitStatus::Code(5));
 }
 
+/// The ssh session that started the agent has its stderr, and can end long before it.
+#[tokio::test]
+async fn under_listen_the_agent_outlives_whoever_reads_its_log() {
+	let mut agent = ListenAgent::logging_to(60, Stdio::piped()).await;
+	drop(agent.agent.stderr.take());
+	for _ in 0..2 {
+		let mut stranger = UnixStream::connect(&agent.socket).await.expect("listens");
+		stranger.write_all(b"\0\0\0\x02no").await.expect("written");
+		let mut refused = Vec::new();
+		let _ = timeout(STEP, stranger.read_to_end(&mut refused))
+			.await
+			.expect("in time");
+	}
+	let rpc = Rpc::<BifConfig>::new(Address::User);
+	agent.attach(&rpc).await;
+	assert!(agent.agent.try_wait().expect("status").is_none());
+}
+
 #[tokio::test]
 async fn under_listen_a_detached_child_survives_a_reconnect_and_is_found_again() {
 	let dir = tempfile::tempdir().expect("tempdir");
-	let agent = ListenAgent::start();
+	let agent = ListenAgent::start().await;
 	let first = Rpc::<BifConfig>::new(Address::User);
 	agent.attach(&first).await;
 	let id = spawn_detached(
@@ -436,7 +473,7 @@ async fn under_listen_a_detached_childs_fifo_is_read_after_a_reconnect() {
 			.success()
 	);
 	let fifo = camino::Utf8PathBuf::try_from(fifo).expect("utf8");
-	let agent = ListenAgent::start();
+	let agent = ListenAgent::start().await;
 	let first = Rpc::<BifConfig>::new(Address::User);
 	agent.attach(&first).await;
 	let id = spawn_detached(
@@ -480,7 +517,7 @@ async fn under_listen_a_detached_childs_fifo_is_read_after_a_reconnect() {
 
 #[tokio::test]
 async fn an_unknown_detached_id_is_refused() {
-	let agent = over_stdio();
+	let agent = over_stdio().await;
 	let detached = agent.detached();
 	let wait = timeout(STEP, detached.wait(41)).await.expect("in time");
 	assert!(
@@ -496,7 +533,7 @@ async fn an_unknown_detached_id_is_refused() {
 
 #[tokio::test]
 async fn a_released_temp_dir_is_removed() {
-	let agent = over_stdio();
+	let agent = over_stdio().await;
 	let fs = FsClient::<BifConfig>::new(agent.rpc.remote(Address::Agent(agent.id)));
 	let dir = timeout(STEP, fs.mktemp_dir())
 		.await
@@ -514,4 +551,118 @@ async fn a_released_temp_dir_is_removed() {
 	.await
 	.expect("the released temp dir was removed");
 	assert!(agent.agent.id().is_some(), "the agent is still running");
+}
+
+async fn until(from: &mut (impl AsyncRead + Unpin), what: &str) -> String {
+	let mut seen = String::new();
+	let found = timeout(STEP, async {
+		while !seen.contains(what) {
+			let mut chunk = [0; 1024];
+			let read = from.read(&mut chunk).await.expect("read");
+			assert_ne!(read, 0, "ended after {seen:?}");
+			seen.push_str(&String::from_utf8_lossy(&chunk[..read]));
+		}
+	});
+	assert!(found.await.is_ok(), "no {what:?} in time");
+	seen
+}
+
+#[tokio::test]
+async fn under_listen_a_shell_goes_on_after_a_reconnect() {
+	const SCRIPT: &str = "stty -echo; echo ready $$; \
+		while read line; do echo \"$line $$ $(stty size)\"; done";
+	let agent = ListenAgent::start().await;
+	let rpc = Rpc::<BifConfig>::new(Address::User);
+	agent.attach(&rpc).await;
+	let remote = rpc.remote(agent.address());
+	let (tunnel, accept) = remote.pipe("shell").await.expect("offered");
+	let spec = ShellSpec {
+		program: Some("sh".to_owned()),
+		args: vec!["-c".to_owned(), SCRIPT.to_owned()],
+		env: vec![],
+		cwd: None,
+		term: "xterm".to_owned(),
+		cols: 80,
+		rows: 24,
+	};
+	let shell = PtyClient::new(remote)
+		.open_shell_with(tunnel, spec)
+		.await
+		.expect("opened");
+	let stream = accept.accept().await.expect("accepted");
+	let (mut output, mut input) = tokio::io::split(stream);
+	let ready = until(&mut output, "\n").await;
+	let pid = ready.trim().strip_prefix("ready ").expect("pid").to_owned();
+
+	agent.detach(&rpc);
+	sleep(Duration::from_millis(300)).await;
+	let offline = shell.resize(1, 1).await;
+	assert!(matches!(
+		offline,
+		Err(shell::Error::Rpc(RpcError::Disconnected))
+	));
+	input.write_all(b"offline\n").await.expect("buffered");
+	agent.attach(&rpc).await;
+	until(&mut output, &format!("offline {pid} 24 80")).await;
+
+	timeout(STEP, shell.resize(132, 50))
+		.await
+		.expect("in time")
+		.expect("resized");
+	input.write_all(b"online\n").await.expect("written");
+	until(&mut output, &format!("online {pid} 50 132")).await;
+	drop(shell);
+	assert!(gone(pid.parse().expect("pid")).await);
+}
+
+#[tokio::test]
+async fn under_listen_a_socket_and_a_directory_are_kept_for_a_reconnect() {
+	let agent = ListenAgent::start().await;
+	let rpc = Rpc::<BifConfig>::new(Address::User);
+	agent.attach(&rpc).await;
+	let fs = FsClient::<BifConfig>::new(rpc.remote(agent.address()));
+	let dir = fs.temp_dir().await.expect("created");
+	let path = dir.path().await.expect("path");
+	let socket = path.join("socket");
+	let forward = ForwardClient::<BifConfig>::new(rpc.remote(agent.address()));
+	let listener = forward
+		.listen_unix(socket.to_string())
+		.await
+		.expect("listening");
+
+	agent.detach(&rpc);
+	sleep(Duration::from_millis(300)).await;
+	let mut application = UnixStream::connect(&socket).await.expect("still there");
+	application.write_all(b"hello").await.expect("written");
+	agent.attach(&rpc).await;
+
+	let accept = timeout(STEP, async {
+		loop {
+			let (tunnel, accept) = rpc
+				.remote(agent.address())
+				.pipe("socket")
+				.await
+				.expect("offered");
+			match listener.accept(tunnel).await {
+				Ok(()) => return accept,
+				Err(unix_listener::Error::Rpc(RpcError::Disconnected)) => {
+					sleep(Duration::from_millis(20)).await;
+				}
+				Err(e) => panic!("not accepted: {e}"),
+			}
+		}
+	})
+	.await
+	.expect("in time");
+	let mut stream = accept.accept().await.expect("stream");
+	until(&mut stream, "hello").await;
+
+	drop((listener, dir));
+	timeout(STEP, async {
+		while path.exists() {
+			sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("released");
 }

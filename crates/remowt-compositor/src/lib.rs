@@ -55,6 +55,8 @@ pub struct Opts {
 	command: Vec<OsString>,
 }
 
+const RUNTIME_DIR: &str = "XDG_RUNTIME_DIR";
+
 fn parse_size(size: &str) -> Result<(u16, u16), String> {
 	size.split_once('x')
 		.and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
@@ -78,7 +80,21 @@ fn watch<T: 'static>(
 	Ok(())
 }
 
+/// Puts the display's socket next to the one of the viewers where the machine has no directory for
+/// it, as without logind. Applications then need its whole path.
+fn own_runtime_directory(opts: &Opts) -> Option<PathBuf> {
+	if std::env::var_os(RUNTIME_DIR).is_some() {
+		return None;
+	}
+	let socket = opts.windows.as_ref().or(opts.vnc.as_ref())?;
+	let directory = std::path::absolute(socket).ok()?.parent()?.to_owned();
+	// SAFETY: this is the first thing that the process does, so that it has no other threads.
+	unsafe { std::env::set_var(RUNTIME_DIR, &directory) };
+	Some(directory)
+}
+
 pub fn run(opts: &Opts) -> anyhow::Result<()> {
+	let own_directory = own_runtime_directory(opts);
 	let mut event_loop: EventLoop<State> = EventLoop::try_new()?;
 	let mut state = State::new(
 		event_loop.handle(),
@@ -119,7 +135,10 @@ pub fn run(opts: &Opts) -> anyhow::Result<()> {
 			signal.wakeup();
 		});
 	} else {
-		println!("{}", state.socket_name.display());
+		match own_directory {
+			Some(directory) => println!("{}", directory.join(&state.socket_name).display()),
+			None => println!("{}", state.socket_name.display()),
+		}
 	}
 
 	event_loop.run(None::<Duration>, &mut state, |state| {

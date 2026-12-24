@@ -1,17 +1,18 @@
 use std::ffi::OsStr;
 use std::process::Stdio;
 
-use bifrostlink::{Resource, Rpc, Rtt, WeakRpc};
+use bifrostlink::{Resource, Rpc, Rtt, WeakRpc, hello};
 use tokio::process::Command;
 
 use remowt_link_shared::generated::remowt::plugin::service::Server as _;
 use remowt_link_shared::generated::remowt::plugin::{
 	BadName, ConnectionWaitFailed, Gone, SpawnFailed,
 };
+use remowt_link_shared::link::trusted;
 use remowt_link_shared::plugin::{Error, PluginEndpoints, PluginHost};
 use remowt_link_shared::port::child_port;
 use remowt_link_shared::{Address, BifConfig};
-use tokio::select;
+use tracing::warn;
 
 pub fn serve(rpc: &Rpc<BifConfig>) {
 	let host = Host {
@@ -31,8 +32,6 @@ impl Host {
 		let rpc = self.rpc.clone().upgrade().ok_or(Error::Gone(Gone {}))?;
 
 		let mut child = Command::new(path)
-			.arg(id.to_string())
-			.arg(serde_json::to_string(&self.me).expect("address serializes"))
 			.stdin(Stdio::piped())
 			.stdout(Stdio::piped())
 			.kill_on_drop(true)
@@ -47,23 +46,15 @@ impl Host {
 
 		let conn = self.me.conn().ok_or(Error::Gone(Gone {}))?;
 		let addr = Address::Plugin(conn, id);
-		rpc.add_direct(addr.clone(), child_port(stdout, stdin), Rtt(0))
-			.map_err(|e| {
-				Error::SpawnFailed(SpawnFailed {
-					message: e.to_string(),
-				})
-			})?;
-
-		select! {
-			e = rpc.wait_for_connection_to(addr) => {
-				if e.is_err() {
-					return Err(Error::ConnectionWaitFailed(ConnectionWaitFailed {}))
-				}
-			},
-			_ = child.wait() => {
-				return Err(Error::ConnectionWaitFailed(ConnectionWaitFailed {}))
-			}
+		let port = child_port(stdout, stdin);
+		let trusted = trusted();
+		let link = hello::accept(port, &trusted, &self.me, |_, _| Ok(addr));
+		let failed = |e: &dyn std::fmt::Display| {
+			warn!("plugin {id} didn't link to the agent: {e}");
+			Error::ConnectionWaitFailed(ConnectionWaitFailed {})
 		};
+		let link = link.await.map_err(|e| failed(&e))?;
+		rpc.add_link(link, Rtt(0)).map_err(|e| failed(&e))?;
 		Ok(Resource::new((), move || drop(child)))
 	}
 }

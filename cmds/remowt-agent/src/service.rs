@@ -1098,14 +1098,13 @@ pub(crate) async fn keep_share(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-	use bifrostlink::Rtt;
 	use clap::Parser;
 	use remowt_link_shared::generated::remowt::guest::service::Error as GuestError;
 	use remowt_link_shared::generated::remowt::guest::service::{
 		Client as GuestClient, Server as _,
 	};
 	use remowt_link_shared::generated::remowt::guest::{InvalidLayout, MapFailed};
-	use remowt_link_shared::port::child_port;
+	use remowt_link_shared::link::join;
 	use remowt_link_shared::{Address, BifConfig, ConnId};
 	use tokio::time::timeout;
 
@@ -2955,13 +2954,6 @@ mod tests {
 		);
 	}
 
-	fn linked(agent: &bifrostlink::Rpc<BifConfig>, host: &bifrostlink::Rpc<BifConfig>) {
-		let (ar, hw) = tokio::io::duplex(1 << 16);
-		let (hr, aw) = tokio::io::duplex(1 << 16);
-		agent.replace_direct(host.me(), child_port(ar, aw), Rtt(0));
-		host.replace_direct(agent.me(), child_port(hr, hw), Rtt(0));
-	}
-
 	#[tokio::test]
 	async fn the_host_maps_over_a_link_and_a_relinked_host_gets_the_root_again() {
 		let t = Running::start(timing(100, 5000));
@@ -2981,12 +2973,12 @@ mod tests {
 				.expect("linked")
 			}
 		};
-		linked(&agent, &host);
+		join(&agent, &host).await;
 		assert_eq!(ask(&host).await, "Z:");
 		until_runs(&t.log, 2).await;
 		agent.remove_direct(Address::User);
 		host.remove_direct(Address::Agent(id));
-		linked(&agent, &host);
+		join(&agent, &host).await;
 		assert_eq!(ask(&host).await, "Z:");
 		sleep(Duration::from_millis(200)).await;
 		assert_eq!(runs(&t.log), [MAPPED, WATCHING]);

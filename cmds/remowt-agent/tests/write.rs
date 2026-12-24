@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use bifrostlink::hello::Methods;
 use bifrostlink::{Rpc, Rtt};
 use camino::Utf8PathBuf;
 use remowt_endpoints::fs::{FileWrite, FsClient, WriteSpec};
 use remowt_link_shared::generated::remowt::fs::file_write;
+use remowt_link_shared::link::{self, Initiator, KeyPair, PublicKey};
 use remowt_link_shared::pipe::PipeWriteStream;
 use remowt_link_shared::port::child_port;
-use remowt_link_shared::session_cookie::SessionCookie;
 use remowt_link_shared::{Address, BifConfig, ConnId};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::UnixStream;
@@ -26,7 +27,7 @@ fn agent_binary() -> PathBuf {
 		.unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_remowt-agent")))
 }
 
-fn over_stdio() -> (Child, Rpc<BifConfig>, Address) {
+async fn over_stdio() -> (Child, Rpc<BifConfig>, Address) {
 	let id = ConnId::generate();
 	let mut agent = Command::new(agent_binary())
 		.args(["real-agent", "--local", "--id", &id.to_string()])
@@ -40,42 +41,57 @@ fn over_stdio() -> (Child, Rpc<BifConfig>, Address) {
 	let stdout = agent.stdout.take().expect("piped");
 	let rpc = Rpc::<BifConfig>::new(Address::User);
 	let address = Address::Agent(id);
-	rpc.add_direct(address.clone(), child_port(stdout, stdin), Rtt(0))
-		.expect("fresh link");
+	link::reach(&rpc, child_port(stdout, stdin), &address)
+		.await
+		.expect("linked");
 	(agent, rpc, address)
 }
 
-fn listening(dir: &Path) -> (Child, PathBuf, SessionCookie, Address) {
+struct Listening {
+	agent: Child,
+	socket: PathBuf,
+	key: KeyPair,
+	agent_key: PublicKey,
+	address: Address,
+}
+
+async fn listening(dir: &Path) -> Listening {
 	let socket = dir.join("agent.sock");
-	let cookie = SessionCookie::generate();
+	let key = KeyPair::generate();
 	let id = ConnId::generate();
-	let agent = Command::new(agent_binary())
+	let mut agent = Command::new(agent_binary())
 		.args(["real-agent", "--local", "--id", &id.to_string(), "--listen"])
 		.arg(&socket)
-		.args(["--cookie-hash", &cookie.hash_hex()])
+		.args(["--client-key", &link::key_to_hex(&key.public())])
 		.stdin(Stdio::null())
-		.stdout(Stdio::null())
+		.stdout(Stdio::piped())
 		.stderr(Stdio::inherit())
 		.kill_on_drop(true)
 		.spawn()
 		.expect("the agent starts");
-	(agent, socket, cookie, Address::Agent(id))
+	let said = agent.stdout.as_mut().expect("piped");
+	let agent_key = timeout(STEP, link::read_key(said))
+		.await
+		.expect("in time")
+		.expect("a key");
+	Listening {
+		agent,
+		socket,
+		key,
+		agent_key,
+		address: Address::Agent(id),
+	}
 }
 
-async fn attach(rpc: &Rpc<BifConfig>, socket: &Path, cookie: &SessionCookie, agent: &Address) {
-	let mut stream = timeout(STEP, async {
-		loop {
-			if let Ok(stream) = UnixStream::connect(socket).await {
-				return stream;
-			}
-			sleep(Duration::from_millis(20)).await;
-		}
-	})
-	.await
-	.expect("the agent listens");
-	cookie.present(&mut stream).await.expect("admitted");
+async fn attach(rpc: &Rpc<BifConfig>, to: &Listening) {
+	let stream = UnixStream::connect(&to.socket)
+		.await
+		.expect("the agent listens");
 	let (reader, writer) = stream.into_split();
-	rpc.add_direct(agent.clone(), child_port(reader, writer), Rtt(0))
+	let methods = Methods::new().method(Initiator::new(to.key.clone(), to.agent_key));
+	let port = child_port(reader, writer);
+	let link = link::connect(port, &methods, &Address::User, &to.address).await;
+	rpc.add_link(link.expect("linked"), Rtt(0))
 		.expect("fresh link");
 }
 
@@ -153,7 +169,7 @@ fn mode(path: &Path) -> u32 {
 
 #[tokio::test]
 async fn a_complete_write_commits_with_its_mode_and_parents() {
-	let (_agent, rpc, agent) = over_stdio();
+	let (_agent, rpc, agent) = over_stdio().await;
 	let dir = tempfile::tempdir().expect("tempdir");
 	let parent = dir.path().join("secrets/deep");
 	let target = parent.join("one.json");
@@ -183,11 +199,12 @@ async fn a_complete_write_commits_with_its_mode_and_parents() {
 #[tokio::test]
 async fn a_dropped_link_mid_stream_leaves_the_target_under_listen() {
 	let dir = tempfile::tempdir().expect("tempdir");
-	let (mut agent_process, socket, cookie, agent) = listening(dir.path());
+	let mut listening = listening(dir.path()).await;
+	let agent = listening.address.clone();
 	let target = dir.path().join("secret");
 	std::fs::write(&target, "old").expect("old");
 	let rpc = Rpc::<BifConfig>::new(Address::User);
-	attach(&rpc, &socket, &cookie, &agent).await;
+	attach(&rpc, &listening).await;
 	let (_write, mut stream) = open(&rpc, &agent, spec(&target, 0o600, None)).await;
 	stream.write_all(b"half of the new").await.expect("write");
 	stream.flush().await.expect("flush");
@@ -195,12 +212,12 @@ async fn a_dropped_link_mid_stream_leaves_the_target_under_listen() {
 	rpc.remove_direct(agent.clone());
 	no_temps(dir.path()).await;
 	assert_eq!(std::fs::read(&target).expect("read"), b"old");
-	assert!(agent_process.try_wait().expect("status").is_none());
+	assert!(listening.agent.try_wait().expect("status").is_none());
 }
 
 #[tokio::test]
 async fn a_dropped_link_mid_stream_leaves_the_target_when_the_agent_exits() {
-	let (mut agent_process, rpc, agent) = over_stdio();
+	let (mut agent_process, rpc, agent) = over_stdio().await;
 	let dir = tempfile::tempdir().expect("tempdir");
 	let target = dir.path().join("secret");
 	std::fs::write(&target, "old").expect("old");
@@ -219,7 +236,7 @@ async fn a_dropped_link_mid_stream_leaves_the_target_when_the_agent_exits() {
 
 #[tokio::test]
 async fn a_released_write_aborts_even_with_all_its_data() {
-	let (_agent, rpc, agent) = over_stdio();
+	let (_agent, rpc, agent) = over_stdio().await;
 	let dir = tempfile::tempdir().expect("tempdir");
 	let target = dir.path().join("secret");
 	std::fs::write(&target, "old").expect("old");
@@ -234,7 +251,7 @@ async fn a_released_write_aborts_even_with_all_its_data() {
 
 #[tokio::test]
 async fn a_short_stream_is_not_committed() {
-	let (_agent, rpc, agent) = over_stdio();
+	let (_agent, rpc, agent) = over_stdio().await;
 	let dir = tempfile::tempdir().expect("tempdir");
 	let target = dir.path().join("secret");
 	std::fs::write(&target, "old").expect("old");
@@ -252,7 +269,7 @@ async fn a_short_stream_is_not_committed() {
 
 #[tokio::test]
 async fn a_large_stream_is_written() {
-	let (_agent, rpc, agent) = over_stdio();
+	let (_agent, rpc, agent) = over_stdio().await;
 	let dir = tempfile::tempdir().expect("tempdir");
 	let target = dir.path().join("large");
 	let data: Vec<u8> = (0..32u32 << 20)
@@ -273,7 +290,7 @@ async fn a_large_stream_is_written() {
 
 #[tokio::test]
 async fn a_relative_path_is_refused() {
-	let (_agent, rpc, agent) = over_stdio();
+	let (_agent, rpc, agent) = over_stdio().await;
 	let remote = rpc.remote(agent);
 	let (pipe, _accept) = remote.read_pipe("write").await.expect("offered");
 	let refused = timeout(

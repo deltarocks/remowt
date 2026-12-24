@@ -3,9 +3,11 @@ use bifrostlink::Remote;
 use remowt_endpoints::pty::{PtyClient, Shell, ShellSpec};
 use remowt_endpoints::subprocess::ExitStatus;
 use remowt_link_shared::BifConfig;
+use remowt_link_shared::generated::remowt::pty::shell;
 use remowt_link_shared::pipe::PipeStream;
 
 use crate::Remowt;
+use crate::outage::Outage;
 
 pub struct RemowtShell {
 	pub stream: PipeStream,
@@ -32,10 +34,13 @@ pub struct RemowtShellResizer {
 
 impl RemowtShellResizer {
 	pub async fn resize(&self, cols: u16, rows: u16) -> Result<()> {
-		self.shell
-			.resize(cols, rows)
-			.await
-			.map_err(|e| anyhow!("failed to resize remote shell: {e}"))
+		let mut outage = Outage::default();
+		loop {
+			return match self.shell.resize(cols, rows).await {
+				Err(shell::Error::Rpc(e)) if outage.passes(&e).await => continue,
+				result => result.map_err(|e| anyhow!("failed to resize remote shell: {e}")),
+			};
+		}
 	}
 }
 
@@ -46,10 +51,13 @@ pub struct RemowtShellWaiter {
 
 impl RemowtShellWaiter {
 	pub async fn wait(&self) -> Result<ExitStatus> {
-		self.shell
-			.wait()
-			.await
-			.map_err(|e| anyhow!("failed to wait for remote shell: {e}"))
+		let mut outage = Outage::default();
+		loop {
+			return match self.shell.wait().await {
+				Err(shell::Error::Rpc(e)) if outage.passes(&e).await => continue,
+				result => result.map_err(|e| anyhow!("failed to wait for remote shell: {e}")),
+			};
+		}
 	}
 }
 
@@ -99,11 +107,10 @@ mod tests {
 	use std::process::Stdio;
 	use std::time::Duration;
 
-	use bifrostlink::Rtt;
 	use camino::Utf8PathBuf;
 	use remowt_endpoints::pty::ShellSpec;
+	use remowt_link_shared::link::{self, KeyPair};
 	use remowt_link_shared::port::child_port;
-	use remowt_link_shared::session_cookie::SessionCookie;
 	use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 	use tokio::time::timeout;
 
@@ -182,14 +189,14 @@ mod tests {
 			.expect("privileged agent");
 		let stdin = privileged.stdin.take().expect("piped");
 		let stdout = privileged.stdout.take().expect("piped");
-		remowt
-			.0
-			.rpc
-			.add_direct(remowt.privileged_agent(), child_port(stdout, stdin), Rtt(0))
-			.expect("fresh link");
+		let agent = remowt.privileged_agent();
+		link::reach(&remowt.0.rpc, child_port(stdout, stdin), &agent)
+			.await
+			.expect("linked");
 		*remowt.0.elevated.lock().await = Some(PrivilegedLink {
 			sock: Utf8PathBuf::from("/nonexistent"),
-			cookie: SessionCookie::generate(),
+			key: KeyPair::generate(),
+			agent_key: KeyPair::generate().public(),
 		});
 
 		let plain = timeout(STEP, remowt.open_shell_with(spec(), false))

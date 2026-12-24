@@ -26,6 +26,8 @@ use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
+use crate::resume::ResumeId;
+
 pub(crate) const EXITED_RETENTION: Duration = Duration::from_secs(60 * 60);
 
 type Exit = watch::Receiver<Option<ExitStatus>>;
@@ -99,6 +101,7 @@ fn spawned<E: From<SpawnFailed>>(cmd: &mut Command) -> Result<(Child, u32), E> {
 pub struct Linked;
 
 struct LinkedProcess {
+	resume: ResumeId,
 	pid: u32,
 	exit: Exit,
 	terminate: mpsc::UnboundedSender<()>,
@@ -107,6 +110,10 @@ struct LinkedProcess {
 }
 
 impl process::Server for LinkedProcess {
+	fn resume_id(&self) -> Option<Vec<u8>> {
+		self.resume.bytes()
+	}
+
 	async fn wait(&self) -> Result<ExitStatus, process::Error> {
 		exited(self.exit.clone()).await
 	}
@@ -188,6 +195,7 @@ impl linked::Server<BifConfig> for Linked {
 		let stderr_handle = child.stderr.take();
 		let (exit, terminate) = watch_exit(child, program.clone());
 		let process = LinkedProcess {
+			resume: ResumeId::new(),
 			pid,
 			exit,
 			terminate,

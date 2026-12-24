@@ -3,13 +3,14 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use base64::Engine as _;
-use bifrostlink::{Rpc, Rtt};
+use bifrostlink::Rpc;
 use camino::Utf8PathBuf;
 use remowt_endpoints::fs::FsClient;
 use remowt_endpoints::subprocess::{
 	DetachedClient, DetachedOutput, DetachedSpec, ExitStatus, LinkedClient, ProcId, Process,
 	SpawnSpec, StderrSpec, StdioSpec,
 };
+use remowt_link_shared::link;
 use remowt_link_shared::port::child_port;
 #[cfg(unix)]
 use remowt_link_shared::session::{HOST_SILENCE, serve_keepalive};
@@ -287,15 +288,16 @@ async fn the_windows_agent_serves_stdio_and_a_named_pipe() {
 	]);
 	let rpc = Rpc::<BifConfig>::new(Address::User);
 	let agent = Address::Agent(id);
-	rpc.add_direct(
-		agent.clone(),
+	link::reach(
+		&rpc,
 		child_port(
 			ssh.stdout.take().expect("piped"),
 			ssh.stdin.take().expect("piped"),
 		),
-		Rtt(0),
+		&agent,
 	)
-	.expect("fresh link");
+	.await
+	.expect("linked");
 	exercise(&rpc, &agent).await;
 
 	let _held = families(&vm, &rpc, &agent, 601, 602).await;

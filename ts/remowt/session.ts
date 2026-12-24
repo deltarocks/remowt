@@ -1,6 +1,11 @@
 import type { Duplex, Port, Rpc } from '@deltarocks/bifrostlink';
+import {
+	connect,
+	HelloError,
+	type Link,
+	TRUSTED,
+} from '@deltarocks/bifrostlink/hello';
 import { type Address, addressCodec } from './address.ts';
-import { Input, Output } from './pds.ts';
 import { remowt } from './generated/mod.ts';
 
 export const HOST_HELLO = new Uint8Array([
@@ -11,7 +16,7 @@ export const HOST_HELLO = new Uint8Array([
 	0x74,
 	0x2d,
 	0x68,
-	0x02,
+	0x03,
 ]);
 export const AGENT_HELLO = new Uint8Array([
 	0xfe,
@@ -21,52 +26,32 @@ export const AGENT_HELLO = new Uint8Array([
 	0x74,
 	0x2d,
 	0x61,
-	0x02,
+	0x03,
 ]);
 export const SESSION_VERSION = HOST_HELLO[7];
 const AGENT_MAGIC = AGENT_HELLO.subarray(0, 7);
 export const HOST_HELLO_LEN = 16;
-export const AGENT_HELLO_LEN = 33;
+export const AGENT_HELLO_LEN = 16;
 export const MAX_FRAME = 64 << 20;
 export const HANDSHAKE_RETRY_MS = 3000;
 
-export function hostHello(nonce: bigint): Uint8Array {
+function hello(magic: Uint8Array, nonce: bigint): Uint8Array {
 	const out = new Uint8Array(HOST_HELLO_LEN);
-	out.set(HOST_HELLO);
+	out.set(magic);
 	new DataView(out.buffer).setBigUint64(8, nonce);
 	return out;
 }
 
-export function agentHello(echo: bigint, agent: Address): Uint8Array {
-	if (agent.kind !== 'agent' && agent.kind !== 'agentPrivileged') {
-		throw new Error(`${agent.kind} can't serve a session`);
-	}
-	const output = new Output();
-	addressCodec.encode(agent, output);
-	const address = output.into_inner();
-	const out = new Uint8Array(AGENT_HELLO_LEN);
-	out.set(AGENT_HELLO);
-	new DataView(out.buffer).setBigUint64(8, echo);
-	out[16] = address[0] - 1;
-	out.set(address.subarray(1), 17);
-	return out;
+export function hostHello(nonce: bigint): Uint8Array {
+	return hello(HOST_HELLO, nonce);
 }
 
-export function parseAgentHello(
-	bytes: Uint8Array,
-): { echo: bigint; agent: Address } | null {
-	if (bytes.length !== AGENT_HELLO_LEN || !startsWith(bytes, AGENT_HELLO)) {
-		return null;
-	}
-	const kind = bytes[16];
-	if (kind > 1) {
-		return null;
-	}
-	const echo = new DataView(bytes.buffer, bytes.byteOffset).getBigUint64(8);
-	const address = new Uint8Array(17);
-	address[0] = kind + 1;
-	address.set(bytes.subarray(17), 1);
-	return { echo, agent: addressCodec.decode(new Input(address)) };
+export function agentHello(echo: bigint): Uint8Array {
+	return hello(AGENT_HELLO, echo);
+}
+
+function echoOf(hello: Uint8Array): bigint {
+	return new DataView(hello.buffer, hello.byteOffset).getBigUint64(8);
 }
 
 export class SessionVersionError extends Error {
@@ -179,6 +164,8 @@ type Event =
 	| { kind: 'data'; bytes: Uint8Array }
 	| { kind: 'eof'; error?: unknown }
 	| { kind: 'portClosed'; epoch: number }
+	| { kind: 'linked'; epoch: number; link: Link<Address> }
+	| { kind: 'notLinked'; epoch: number; error: unknown }
 	| { kind: 'retry'; epoch: number }
 	| { kind: 'stop' };
 
@@ -206,7 +193,8 @@ class Events {
 }
 
 type Session = {
-	agent: Address;
+	/** `null` until the link is made. */
+	agent: Address | null;
 	epoch: number;
 	deliver: (msg: Uint8Array) => void;
 	end: () => void;
@@ -331,8 +319,12 @@ export class HostLink {
 	}
 
 	#refuse(agentVersion: number): Error {
-		this.#failure = new SessionVersionError(agentVersion);
-		return this.#failure;
+		return this.#fail(new SessionVersionError(agentVersion));
+	}
+
+	#fail(error: Error): Error {
+		this.#failure = error;
+		return error;
 	}
 
 	onSession(listener: (agent: Address) => void): () => void {
@@ -398,7 +390,7 @@ export class HostLink {
 		}
 	}
 
-	#startSession(agent: Address): void {
+	#startSession(): void {
 		this.#clearRetry();
 		const epoch = this.#writer.nextEpoch();
 		let controller!: ReadableStreamDefaultController<Uint8Array>;
@@ -422,7 +414,7 @@ export class HostLink {
 			}),
 		};
 		this.#session = {
-			agent,
+			agent: null,
 			epoch,
 			deliver: (msg) => {
 				if (!ended) {
@@ -441,7 +433,23 @@ export class HostLink {
 				}
 			},
 		};
-		this.#rpc.replaceDirect(agent, port);
+		connect(port, {
+			codec: addressCodec,
+			methods: [TRUSTED],
+			me: this.#rpc.me,
+		}).then(
+			(link) => this.#events.push({ kind: 'linked', epoch, link }),
+			(error) => this.#events.push({ kind: 'notLinked', epoch, error }),
+		);
+	}
+
+	#linked(session: Session, link: Link<Address>): void {
+		const agent = link.peer;
+		if (agent.kind !== 'agent' && agent.kind !== 'agentPrivileged') {
+			throw this.#fail(new Error(`${agent.kind} isn't an agent`));
+		}
+		this.#rpc.replaceLink(link);
+		session.agent = agent;
 		this.#setAgent(agent);
 		for (const listener of [...this.#sessionListeners]) {
 			queueMicrotask(() => listener(agent));
@@ -455,8 +463,10 @@ export class HostLink {
 		}
 		this.#session = null;
 		session.end();
-		this.#rpc.removeDirect(session.agent);
-		this.#setAgent(null);
+		if (session.agent !== null) {
+			this.#rpc.removeDirect(session.agent);
+			this.#setAgent(null);
+		}
 	}
 
 	#startOver(): void {
@@ -492,9 +502,8 @@ export class HostLink {
 				if (theirs !== null) {
 					throw this.#refuse(theirs);
 				}
-				const hello = parseAgentHello(bytes);
-				if (hello !== null && hello.echo === this.#nonce) {
-					this.#startSession(hello.agent);
+				if (echoOf(bytes) === this.#nonce) {
+					this.#startSession();
 				}
 				continue;
 			}
@@ -520,7 +529,7 @@ export class HostLink {
 				if (theirs !== null) {
 					throw this.#refuse(theirs);
 				}
-				if (parseAgentHello(bytes.subarray(0, AGENT_HELLO_LEN)) !== null) {
+				if (startsWith(bytes, AGENT_HELLO)) {
 					buf.consume(AGENT_HELLO_LEN);
 				}
 				this.#startOver();
@@ -550,10 +559,36 @@ export class HostLink {
 						this.#process();
 						break;
 					case 'portClosed':
-						if (this.#session?.epoch === event.epoch) {
+						// While linking, the reason follows.
+						if (
+							this.#session?.epoch === event.epoch &&
+							this.#session.agent !== null
+						) {
 							this.#startOver();
 						}
 						break;
+					case 'linked':
+						if (this.#session?.epoch === event.epoch) {
+							this.#linked(this.#session, event.link);
+						}
+						break;
+					case 'notLinked':
+						if (this.#session?.epoch !== event.epoch) {
+							break;
+						}
+						if (
+							event.error instanceof HelloError &&
+							(event.error.code === 'closed' ||
+								event.error.code === 'timed_out')
+						) {
+							this.#startOver();
+							break;
+						}
+						throw this.#fail(
+							event.error instanceof Error
+								? event.error
+								: new Error(String(event.error)),
+						);
 					case 'retry':
 						if (this.#session === null && event.epoch === this.#helloEpoch) {
 							this.#sayHello();

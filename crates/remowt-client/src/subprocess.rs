@@ -8,7 +8,7 @@ use remowt_endpoints::subprocess::{
 	Process, SpawnSpec, StderrSpec, StdioSpec,
 };
 use remowt_link_shared::BifConfig;
-use remowt_link_shared::generated::remowt::subprocess::detached;
+use remowt_link_shared::generated::remowt::subprocess::{detached, process};
 use remowt_link_shared::pipe::{PipeAccept, PipeStream};
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncWriteExt as _;
@@ -16,6 +16,7 @@ use tokio::select;
 use tokio_util::codec::{BytesCodec, FramedRead, LinesCodec};
 use tracing::{debug, info, warn};
 
+use crate::outage::Outage;
 use crate::{Remowt, drain_to_tracing};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,10 +76,14 @@ impl RemowtChild {
 			}
 		};
 		let wait = async move {
-			match process.wait().await {
-				Ok(ExitStatus::Code(code)) => Ok(Some(code)),
-				Ok(ExitStatus::Signal(_) | ExitStatus::Unknown) => Ok(None),
-				Err(e) => Err(anyhow!("agent wait failed: {e}")),
+			let mut outage = Outage::default();
+			loop {
+				return match process.wait().await {
+					Ok(ExitStatus::Code(code)) => Ok(Some(code)),
+					Ok(ExitStatus::Signal(_) | ExitStatus::Unknown) => Ok(None),
+					Err(process::Error::Rpc(e)) if outage.passes(&e).await => continue,
+					Err(e) => Err(anyhow!("agent wait failed: {e}")),
+				};
 			}
 		};
 		let (code, _, _) = tokio::join!(wait, drain_out, drain_err);

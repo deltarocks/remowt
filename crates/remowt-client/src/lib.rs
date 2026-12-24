@@ -7,10 +7,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use bifrostlink::hello::{Link, Methods};
 use bifrostlink::{Remote, Resource, Rpc, Rtt};
 use camino::{Utf8Path, Utf8PathBuf};
+use remowt_endpoints::fs::{FsClient, TempDir as TempDirHandle};
 use remowt_link_shared::iroh_tunnel::{
 	DatagramHub, DatagramRouter, IrohEndpointAddr, TunnelDialer,
+};
+use remowt_link_shared::link::{
+	self, Initiator, KeyPair, PublicKey, key_from_hex, key_to_hex, read_key,
 };
 use remowt_link_shared::pipe;
 pub use remowt_link_shared::pipe::{
@@ -19,8 +24,8 @@ pub use remowt_link_shared::pipe::{
 };
 use remowt_link_shared::plugin::PluginEndpointsClient;
 use remowt_link_shared::port::{child_port, watched_port};
-use remowt_link_shared::session_cookie::SessionCookie;
 use remowt_link_shared::{Address, BifConfig, ConnId};
+use russh::Channel;
 use russh::client::{ChannelOpenHandle, Config, Handle, Handler, Msg, Session, connect};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
@@ -28,7 +33,6 @@ use russh::keys::{
 	PrivateKeyWithHashAlg, PublicKeyOrCertificate, check_known_hosts, check_known_hosts_path,
 	load_secret_key,
 };
-use russh::{Channel, ChannelStream};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
@@ -45,6 +49,7 @@ pub mod editor;
 mod expose;
 mod forwarded;
 mod gpg;
+mod outage;
 mod rsync;
 mod shell;
 mod sound;
@@ -78,9 +83,14 @@ const ESCALATORS: [(&str, &[&str]); 2] = [("run0", &["--background=", "--pipe"])
 
 const IROH_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 const SSH_WINDOW: u32 = 16 << 20;
-const AGENT_SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const AGENT_START_TIMEOUT: Duration = Duration::from_secs(15);
 const PRIVILEGED_POLL: Duration = Duration::from_millis(150);
-const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Has to leave several attempts within the time that the agent waits for its client.
+const RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const KEEPALIVE: Duration = Duration::from_secs(5);
+const MISSED_KEEPALIVES: usize = 3;
 
 pub struct AgentBundle {
 	dir: PathBuf,
@@ -305,13 +315,15 @@ struct SshTarget {
 struct ReconnectCtx {
 	target: SshTarget,
 	sock: Utf8PathBuf,
-	cookie: SessionCookie,
+	key: KeyPair,
+	agent_key: Mutex<PublicKey>,
 }
 
 #[derive(Clone)]
 struct PrivilegedLink {
 	sock: Utf8PathBuf,
-	cookie: SessionCookie,
+	key: KeyPair,
+	agent_key: PublicKey,
 }
 
 struct ExitWatch {
@@ -353,9 +365,11 @@ async fn dial_ssh(target: &SshTarget, subs: Subs) -> Result<Handle<SshHandler>> 
 	let config = Config {
 		nodelay: true,
 		window_size: SSH_WINDOW,
+		keepalive_interval: Some(KEEPALIVE),
+		keepalive_max: MISSED_KEEPALIVES,
 		..Config::default()
 	};
-	let mut sess = connect(
+	let connecting = connect(
 		Arc::new(config),
 		(target.hostname.clone(), target.port),
 		SshHandler {
@@ -364,8 +378,10 @@ async fn dial_ssh(target: &SshTarget, subs: Subs) -> Result<Handle<SshHandler>> 
 			subs,
 			known_hosts: target.options.known_hosts.clone(),
 		},
-	)
-	.await?;
+	);
+	let mut sess = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
+		.await
+		.with_context(|| format!("{} doesn't answer", target.hostname))??;
 
 	let rsa_hash = sess.best_supported_rsa_hash().await?.flatten();
 	if let Some(identity) = &target.options.identity {
@@ -408,63 +424,56 @@ async fn spawn_listen_agent(
 	id: ConnId,
 	agent_path: &Utf8Path,
 	sock: &Utf8Path,
-	cookie: &SessionCookie,
-) -> Result<()> {
+	key: &KeyPair,
+) -> Result<PublicKey> {
 	let ch = sess.channel_open_session().await?;
 	ch.exec(
 		true,
 		format!(
-			"setsid {} real-agent --id {id} --listen {} --cookie-hash {}",
+			"setsid {} real-agent --id {id} --listen {} --client-key {}",
 			sh_quote(agent_path),
 			sh_quote(sock),
-			cookie.hash_hex()
+			key_to_hex(&key.public())
 		),
 	)
 	.await?;
-	let child = SshExecChild::from_exec(ch);
+	let mut child = SshExecChild::from_exec(ch);
 	drop(child.stdin);
 	drain_to_tracing(child.stderr, "agent".to_owned(), true);
+	let agent_key = tokio::time::timeout(AGENT_START_TIMEOUT, read_key(&mut child.stdout))
+		.await
+		.context("the agent did not start in time")??;
 	drain_to_tracing(child.stdout, "agent".to_owned(), false);
-	Ok(())
+	Ok(agent_key)
 }
 
-async fn present_cookie<S: AsyncRead + AsyncWrite + Unpin>(
-	mut stream: S,
-	cookie: &SessionCookie,
-) -> Result<S> {
-	cookie
-		.present(&mut stream)
+async fn link_by_key<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
+	stream: S,
+	key: &KeyPair,
+	agent_key: PublicKey,
+	agent: &Address,
+) -> Result<(Link<Address>, oneshot::Receiver<()>)> {
+	let (reader, writer) = tokio::io::split(stream);
+	let (port, closed) = watched_port(reader, writer);
+	let methods = Methods::new().method(Initiator::new(key.clone(), agent_key));
+	let link = link::connect(port, &methods, &Address::User, agent)
 		.await
-		.context("presenting the session cookie to the agent")?;
-	Ok(stream)
+		.context("linking to the agent")?;
+	Ok((link, closed))
 }
 
-async fn open_agent_socket(
-	sess: &Handle<SshHandler>,
-	sock: &Utf8Path,
-	cookie: &SessionCookie,
-) -> Result<ChannelStream<Msg>> {
-	let ch = sess
-		.channel_open_direct_streamlocal(sock.as_str())
-		.await
-		.context("connecting to agent socket")?;
-	present_cookie(ch.into_stream(), cookie).await
-}
-
-async fn connect_agent_socket(
-	sess: &Handle<SshHandler>,
-	sock: &Utf8Path,
-	cookie: &SessionCookie,
-) -> Result<ChannelStream<Msg>> {
-	let deadline = tokio::time::Instant::now() + AGENT_SOCKET_CONNECT_TIMEOUT;
-	loop {
-		match sess.channel_open_direct_streamlocal(sock.as_str()).await {
-			Ok(ch) => return present_cookie(ch.into_stream(), cookie).await,
-			Err(e) if tokio::time::Instant::now() >= deadline => {
-				return Err(anyhow!(e).context("connecting to agent socket"));
-			}
-			Err(_) => tokio::time::sleep(Duration::from_millis(150)).await,
-		}
+impl ReconnectCtx {
+	async fn link(
+		&self,
+		sess: &Handle<SshHandler>,
+		agent: &Address,
+	) -> Result<(Link<Address>, oneshot::Receiver<()>)> {
+		let ch = sess
+			.channel_open_direct_streamlocal(self.sock.as_str())
+			.await
+			.context("connecting to agent socket")?;
+		let agent_key = *self.agent_key.lock().expect("not poisoned");
+		link_by_key(ch.into_stream(), &self.key, agent_key, agent).await
 	}
 }
 
@@ -582,6 +591,19 @@ impl IrohState {
 	}
 }
 
+pub(crate) struct RemoteDir {
+	path: Utf8PathBuf,
+	_dir: TempDirHandle,
+}
+
+impl std::ops::Deref for RemoteDir {
+	type Target = Utf8Path;
+
+	fn deref(&self) -> &Utf8Path {
+		&self.path
+	}
+}
+
 #[derive(Clone)]
 pub struct Remowt(Arc<RemowtInner>);
 
@@ -649,19 +671,19 @@ impl Remowt {
 		let mut reconnect = None;
 		if env::var_os("REMOWT_NO_RECONNECT").is_none() {
 			let sock = runtime_dir.join(format!("remowt-agent-{}.sock", Uuid::new_v4()));
-			let cookie = SessionCookie::generate();
+			let key = KeyPair::generate();
 			debug!("starting listening agent");
-			spawn_listen_agent(&sess, id, &agent_path, &sock, &cookie).await?;
-			let stream = connect_agent_socket(&sess, &sock, &cookie).await?;
-			let (reader, writer) = tokio::io::split(stream);
-			let (port, closed) = watched_port(reader, writer);
-			rpc.add_direct(Address::Agent(id), port, Rtt(0))?;
-			agent_closed = Some(closed);
-			reconnect = Some(ReconnectCtx {
+			let agent_key = spawn_listen_agent(&sess, id, &agent_path, &sock, &key).await?;
+			let ctx = ReconnectCtx {
 				target,
 				sock,
-				cookie,
-			});
+				key,
+				agent_key: Mutex::new(agent_key),
+			};
+			let (link, closed) = ctx.link(&sess, &Address::Agent(id)).await?;
+			rpc.add_link(link, Rtt(0))?;
+			agent_closed = Some(closed);
+			reconnect = Some(ctx);
 		} else {
 			let cmd_chan = sess.channel_open_session().await?;
 			debug!("starting agent");
@@ -674,11 +696,12 @@ impl Remowt {
 
 			let child = SshExecChild::from_exec(cmd_chan);
 			drain_to_tracing(child.stderr, "agent".to_owned(), true);
-			rpc.add_direct(
-				Address::Agent(id),
+			link::reach(
+				&rpc,
 				child_port(child.stdout, child.stdin),
-				Rtt(0),
-			)?;
+				&Address::Agent(id),
+			)
+			.await?;
 		}
 
 		let iroh = IrohState::new(net, Address::Agent(id));
@@ -735,7 +758,7 @@ impl Remowt {
 		let stdout = child.stdout.take().expect("stdout piped");
 
 		let rpc = net.rpc();
-		rpc.add_direct(Address::Agent(id), child_port(stdout, stdin), Rtt(0))?;
+		link::reach(&rpc, child_port(stdout, stdin), &Address::Agent(id)).await?;
 
 		let (runtime_dir, runtime_tmp) = local_runtime_dir()?;
 
@@ -828,12 +851,10 @@ impl Remowt {
 	async fn start_privileged(&self) -> Result<StartedPrivileged> {
 		let agent_path = self.agent_path()?;
 		let local = matches!(self.0.transport, Transport::Local { .. });
-		let link = PrivilegedLink {
-			sock: self
-				.runtime_dir()
-				.join(format!("remowt-agent-privileged-{}.sock", Uuid::new_v4())),
-			cookie: SessionCookie::generate(),
-		};
+		let sock = self
+			.runtime_dir()
+			.join(format!("remowt-agent-privileged-{}.sock", Uuid::new_v4()));
+		let key = KeyPair::generate();
 
 		let mut args: Vec<String> = Vec::new();
 		args.push("-w".to_owned());
@@ -858,15 +879,17 @@ impl Remowt {
 			args.push("--local".to_owned());
 		}
 		args.push("--listen".to_owned());
-		args.push(link.sock.to_string());
-		args.push("--cookie-hash".to_owned());
-		args.push(link.cookie.hash_hex());
+		args.push(sock.to_string());
+		args.push("--client-key".to_owned());
+		args.push(key_to_hex(&key.public()));
 
-		let log = Utf8PathBuf::from(format!("{}.log", link.sock));
+		let log = Utf8PathBuf::from(format!("{sock}.log"));
+		let said = Utf8PathBuf::from(format!("{sock}.key"));
 		let child = self
 			.spawn_detached(DetachedOptions {
 				program: "setsid".to_owned(),
 				args,
+				stdout: Some(said.clone()),
 				stderr: Some(log.clone()),
 				..Default::default()
 			})
@@ -874,9 +897,9 @@ impl Remowt {
 			.context("spawning privileged agent")?;
 		let mut exit = ExitWatch::new(child);
 
-		let stream = loop {
-			if let Ok(stream) = self.open_socket(&link.sock).await {
-				break present_cookie(stream, &link.cookie).await?;
+		let agent_key = loop {
+			if let Some(agent_key) = self.key_in(&said).await {
+				break agent_key;
 			}
 			tokio::select! {
 				_ = tokio::time::sleep(PRIVILEGED_POLL) => {}
@@ -885,23 +908,31 @@ impl Remowt {
 				}
 			}
 		};
-		let closed = self.attach_privileged(stream);
+		let link = PrivilegedLink {
+			sock,
+			key,
+			agent_key,
+		};
+		let closed = self.link_privileged(&link).await?;
 		Ok(StartedPrivileged { link, closed, exit })
 	}
 
-	async fn reconnect_privileged(&self, link: &PrivilegedLink) -> Result<oneshot::Receiver<()>> {
-		let stream = self.open_socket(&link.sock).await?;
-		let stream = present_cookie(stream, &link.cookie).await?;
-		Ok(self.attach_privileged(stream))
+	/// The key that the privileged agent said, once it did.
+	async fn key_in(&self, said: &Utf8Path) -> Option<PublicKey> {
+		let fs: FsClient<BifConfig> = self.endpoints();
+		let said = fs.read_file_tiny(said.to_owned()).await.ok()?;
+		let said = String::from_utf8(said.to_vec()).ok()?;
+		said.split_inclusive('\n')
+			.filter(|line| line.ends_with('\n'))
+			.find_map(|line| key_from_hex(line).ok())
 	}
 
-	fn attach_privileged(&self, stream: RemowtStream) -> oneshot::Receiver<()> {
-		let (reader, writer) = tokio::io::split(stream);
-		let (port, closed) = watched_port(reader, writer);
-		self.0
-			.rpc
-			.replace_direct(self.privileged_agent(), port, Rtt(0));
-		closed
+	async fn link_privileged(&self, to: &PrivilegedLink) -> Result<oneshot::Receiver<()>> {
+		let stream = self.open_socket(&to.sock).await?;
+		let agent = self.privileged_agent();
+		let (link, closed) = link_by_key(stream, &to.key, to.agent_key, &agent).await?;
+		self.0.rpc.replace_link(link, Rtt(0))?;
+		Ok(closed)
 	}
 
 	async fn open_socket(&self, sock: &Utf8Path) -> Result<RemowtStream> {
@@ -924,6 +955,16 @@ impl Remowt {
 				.ok_or_else(|| anyhow!("local agent path is not utf-8"))?
 				.to_owned(),
 		})
+	}
+
+	/// Waits until the agent knows of everything that was dropped, so that leaving right after
+	/// doesn't look like a lost link, during which it keeps running for a while.
+	pub async fn settle(&self) {
+		let fs: FsClient<BifConfig> = self.endpoints();
+		let answered = tokio::time::timeout(SETTLE_TIMEOUT, fs.file_exists("/".into())).await;
+		if answered.is_err() {
+			debug!("the agent did not answer before leaving");
+		}
 	}
 
 	async fn is_root(&self) -> bool {
@@ -950,6 +991,16 @@ impl Remowt {
 			}
 		}
 		bail!("no escalation tool found")
+	}
+
+	/// A directory on the agent's machine that is removed when this is dropped, or some time after
+	/// the link is lost for good.
+	pub(crate) async fn temp_dir(&self) -> Result<RemoteDir> {
+		let fs: FsClient<BifConfig> = self.endpoints();
+		let failed = |e| anyhow!("agent failed to create a directory: {e}");
+		let dir = fs.temp_dir().await.map_err(|e| failed(e.to_string()))?;
+		let path = dir.path().await.map_err(|e| failed(e.to_string()))?;
+		Ok(RemoteDir { path, _dir: dir })
 	}
 
 	/// XDG_RUNTIME_DIR on the remote machine.
@@ -1171,25 +1222,24 @@ impl Remowt {
 
 		debug!("redialing ssh");
 		let new_sess = Arc::new(dial_ssh(&ctx.target, subs.clone()).await?);
-		let (stream, respawned) = match open_agent_socket(&new_sess, &ctx.sock, &ctx.cookie).await {
-			Ok(stream) => (stream, false),
+		let agent = self.agent();
+		let (link, closed, respawned) = match ctx.link(&new_sess, &agent).await {
+			Ok((link, closed)) => (link, closed, false),
 			Err(e) => {
 				debug!("agent socket unavailable ({e:#}), respawning agent");
-				spawn_listen_agent(&new_sess, self.0.id, agent_path, &ctx.sock, &ctx.cookie)
-					.await?;
-				(
-					connect_agent_socket(&new_sess, &ctx.sock, &ctx.cookie).await?,
-					true,
-				)
+				let agent_key =
+					spawn_listen_agent(&new_sess, self.0.id, agent_path, &ctx.sock, &ctx.key)
+						.await?;
+				*ctx.agent_key.lock().expect("not poisoned") = agent_key;
+				let (link, closed) = ctx.link(&new_sess, &agent).await?;
+				(link, closed, true)
 			}
 		};
-		let (reader, writer) = tokio::io::split(stream);
-		let (port, closed) = watched_port(reader, writer);
 		if respawned {
 			self.0.iroh.reset();
 		}
 		sess.set(new_sess);
-		self.0.rpc.replace_direct(self.agent(), port, Rtt(0));
+		self.0.rpc.replace_link(link, Rtt(0))?;
 		info!(respawned, "agent link reconnected");
 		self.0.epoch.send_modify(|epoch| *epoch += 1);
 
@@ -1262,7 +1312,7 @@ fn spawn_privileged_supervisor(remowt: &Remowt, started: StartedPrivileged) {
 						Err(e) => warn!("restarting the privileged agent failed: {e:#}"),
 					}
 				} else {
-					match remowt.reconnect_privileged(&started.link).await {
+					match remowt.link_privileged(&started.link).await {
 						Ok(closed) => {
 							started.closed = closed;
 							info!("privileged agent link reconnected");
