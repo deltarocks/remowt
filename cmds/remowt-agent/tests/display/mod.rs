@@ -68,7 +68,10 @@ pub struct Viewer {
 
 impl Viewer {
 	pub fn connect(socket: &Path) -> Self {
-		let mut stream = UnixStream::connect(socket).expect("connected");
+		Self::over(UnixStream::connect(socket).expect("connected"))
+	}
+
+	pub fn over(mut stream: UnixStream) -> Self {
 		stream.set_read_timeout(Some(STEP)).expect("timeout");
 		let mut viewer = |send: &[u8], answer: usize| {
 			stream.write_all(send).expect("write");
@@ -183,11 +186,6 @@ impl Viewer {
 			self.update();
 		}
 	}
-
-	pub fn first_row_of(&self, colour: u32) -> usize {
-		let at = self.pixels.iter().position(|p| *p == colour);
-		at.expect("the colour is shown") / WIDTH
-	}
 }
 
 struct Tiles(std::vec::IntoIter<u8>);
@@ -229,8 +227,20 @@ impl Tiles {
 	}
 }
 
-pub const DIALOG: u32 = 0x24_262b;
-pub const SELECTED: u32 = 0x3b_64c4;
+pub const DIALOG: u32 = 0x1f_1f1f;
+const SELECTED_BAR: u32 = 0xf7_6707;
+const SELECTED_ROW: u32 = 0x2f_2f2f;
+
+pub fn selected_row(pixels: &[u32]) -> Option<usize> {
+	let bar = pixels
+		.windows(4)
+		.position(|pixels| pixels[..2] == [SELECTED_BAR; 2] && pixels[2..].contains(&SELECTED_ROW));
+	bar.map(|at| at / WIDTH)
+}
+
+pub fn selects(pixels: &[u32]) -> bool {
+	selected_row(pixels).is_some()
+}
 
 pub fn shows(colour: u32) -> impl Fn(&[u32]) -> bool {
 	move |pixels| pixels.contains(&colour)
@@ -259,21 +269,18 @@ pub fn ask_twice() -> std::thread::JoinHandle<[u32; 2]> {
 }
 
 pub fn answer_later_then_yes(viewer: &mut Viewer) {
-	viewer.wait_until("the prompt is shown", shows(SELECTED));
-	let first = viewer.first_row_of(SELECTED);
+	viewer.wait_until("the prompt is shown", selects);
+	let first = selected_row(&viewer.pixels).expect("selected");
 	viewer.tap(DOWN);
 	viewer.tap(DOWN);
 	viewer.wait_until("the selection moved", |pixels| {
-		pixels
-			.iter()
-			.position(|p| *p == SELECTED)
-			.is_some_and(|at| at / WIDTH > first + 40)
+		selected_row(pixels).is_some_and(|row| row > first + 40)
 	});
 	viewer.tap(ENTER);
 	viewer.wait_until("the prompt is gone", |pixels| !shows(DIALOG)(pixels));
 
-	viewer.wait_until("the second prompt is shown", shows(SELECTED));
-	let top = viewer.first_row_of(SELECTED);
+	viewer.wait_until("the second prompt is shown", selects);
+	let top = selected_row(&viewer.pixels).expect("selected");
 	viewer.click((WIDTH / 2) as u16, (top + 50) as u16);
 	viewer.wait_until("the prompt is gone", |pixels| !shows(DIALOG)(pixels));
 }

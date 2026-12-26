@@ -52,10 +52,11 @@ async function pidIn(path: string): Promise<number> {
 	throw new Error(`no pid in ${path}`);
 }
 
-async function overStdio(binary = AGENT) {
+async function overStdio(env: Record<string, string> = {}) {
 	const conn = crypto.randomUUID();
-	const child = new Deno.Command(binary, {
+	const child = new Deno.Command(AGENT, {
 		args: ['real-agent', '--local', '--id', conn],
+		env,
 		stdin: 'piped',
 		stdout: 'piped',
 		stderr: 'inherit',
@@ -312,4 +313,77 @@ Deno.test('a released or short write leaves the target as it was', async () => {
 	} finally {
 		await Deno.remove(dir, { recursive: true });
 	}
+});
+
+Deno.test({
+	name: 'a compositor session outlives its agent and has two viewers',
+	ignore: Deno.build.os !== 'linux',
+	async fn() {
+		const runtime = await Deno.makeTempDir();
+		const env = { XDG_RUNTIME_DIR: runtime };
+		const spec: remowt.compositor.SessionSpec.Ty = {
+			name: 'WK-101',
+			mode: { kind: 'vnc' },
+			size: { width: 640, height: 480 },
+			keyboard: {
+				rules: null,
+				model: null,
+				layout: 'us',
+				variant: null,
+				options: null,
+			},
+			gpu: { kind: 'none' },
+		};
+		try {
+			let session: remowt.compositor.Session.Ty;
+			{
+				await using link = await overStdio(env);
+				const compositor = new remowt.compositor.Service.Client(
+					link.rpc.remote(link.agent),
+				);
+				session = await compositor.ensure({ spec });
+				assertEquals(session.spec, spec);
+				assertEquals(
+					session.env.find((v) => v.key === 'WAYLAND_DISPLAY')?.value,
+					session.display,
+				);
+				assertEquals(await compositor.ensure({ spec }), session);
+			}
+
+			await using link = await overStdio(env);
+			const remote = link.rpc.remote(link.agent);
+			const compositor = new remowt.compositor.Service.Client(remote);
+			assertEquals(await compositor.list(), [session]);
+
+			const viewers = [];
+			for (const label of ['first', 'second']) {
+				const [tunnel, accept] = await remote.pipe(label);
+				await compositor.attach({ name: spec.name, tunnel });
+				viewers.push(await accept.accept());
+			}
+			for (const { readable } of viewers) {
+				const reader = readable.getReader();
+				const { value } = await reader.read();
+				assertEquals(new TextDecoder().decode(value), 'RFB 003.008\n');
+				reader.releaseLock();
+			}
+			for (const { readable, writable } of viewers) {
+				await writable.close();
+				await readable.cancel();
+			}
+
+			await compositor.stop({ name: spec.name });
+			assertEquals(await compositor.status({ name: spec.name }), null);
+			const [tunnel] = await remote.pipe('late');
+			await assertRejects(
+				() => compositor.attach({ name: spec.name, tunnel }),
+				remowt.compositor.NotRunning.Error,
+			);
+		} finally {
+			await using link = await overStdio(env);
+			await new remowt.compositor.Service.Client(link.rpc.remote(link.agent))
+				.stop({ name: spec.name });
+			await Deno.remove(runtime, { recursive: true });
+		}
+	},
 });

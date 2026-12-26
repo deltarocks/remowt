@@ -1,6 +1,6 @@
 = Compositor
 :order: 3
-:description: Running applications in the agent's compositor and showing them over VNC, how it places windows, what it sends to viewers, and what it doesn't do yet
+:description: Running applications in the agent's compositor and showing them over VNC, sessions that a client starts and views through the agent, how it places windows, what it sends to viewers, and what it doesn't do yet
 
 `remowt-agent compositor` is a Wayland compositor without a screen. Applications run
 in it on their own machine. It shows them on one screen over VNC, described
@@ -31,6 +31,81 @@ links them statically.
 
 Only the owner of the socket can connect. There is no password: whoever
 connects can type and click in the applications.
+
+== Sessions
+
+A client can have the agent run a compositor, with `remowt::compositor`:
+
+[cols="1,3"]
+|===
+|Request |What it does
+
+|`ensure` |Starts the session with this name, or returns the one that runs already
+|`attach` |Connects a pipe to the session's VNC stream. Every viewer attaches a pipe of its own, and leaves by closing it
+|`status` |Returns the session, or nothing when it doesn't run
+|`stop` |Ends the session, and answers when it is gone. Without a session it does nothing
+|`list` |Returns all sessions of the user
+|===
+
+[source,ts]
+----
+const compositor = new remowt.compositor.Service.Client(rpc.remote(agent));
+const session = await compositor.ensure({
+	spec: {
+		name: 'my-workspace',
+		mode: { kind: 'vnc' },
+		size: { width: 1280, height: 800 },
+		keyboard: { rules: null, model: null, layout: 'us,de', variant: null, options: null },
+		gpu: { kind: 'auto' },
+	},
+});
+const [tunnel, accept] = await rpc.remote(agent).pipe('desktop');
+await compositor.attach({ name: 'my-workspace', tunnel });
+const vnc = await accept.accept();
+----
+
+The name has up to 64 of the characters `a-z`, `A-Z`, `0-9`, `-`, `_` and `.`. The
+keyboard fields are the `XKB_DEFAULT_` variables; those of the agent's own
+environment are not used.
+
+`session.spec` is what the session runs with. A second `ensure` with another size
+or keyboard doesn't change it: `stop` the session first, which closes its
+applications.
+
+=== Environment
+
+`session.env` has the variables that applications need:
+
+* `WAYLAND_DISPLAY`, the whole path of the display's socket. It is the same each
+  time a session with this name starts.
+* `XDG_SESSION_TYPE`, which is `wayland`.
+* `DBUS_SESSION_BUS_ADDRESS`, a session bus that only this session has. Without it
+  an application with a single instance, as Firefox, would open its window on the
+  user's own desktop when it runs there already.
+
+Unset `DISPLAY` and `WAYLAND_SOCKET`, or applications may still find another
+desktop.
+
+The agent starts the bus with `dbus-daemon`, which has to be in its `PATH`,
+`/run/current-system/sw/bin`, `/usr/bin` or `/bin`. NixOS has it unless
+`services.dbus.enable` is off. Other keyboard layouts than the built-in US one
+need xkeyboard-config on the machine; without it the session has the US layout.
+
+=== Lifetime
+
+A session goes on when the link is lost and when the agent ends, and the next
+agent of the same user finds it. It ends with `stop`, or when its compositor or
+its bus ends.
+
+Each session has a supervisor, a process of the agent's binary that isn't a child
+of the link. Under systemd it moves itself into a scope of the user's systemd,
+so that the session doesn't end with the service that the agent runs in, but does
+when the user's systemd ends. `session.unit` names the scope. It is empty where
+systemd doesn't run, as in a gVisor sandbox, and where the user has none.
+
+The sockets and the log are in `$XDG_RUNTIME_DIR/remowt-gui/<name>.d`, or in
+`/run/user/<uid>` or `/tmp/remowt-gui-<uid>` when there is no such directory.
+Only the user can open them.
 
 == Windows
 

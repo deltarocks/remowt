@@ -10,7 +10,7 @@ just test
 
 This runs the Rust tests and the TypeScript client's tests, the latter against
 an agent over stdio. Tests that need a VM are skipped unless the variables
-below are set. Run all commands from the repository root.
+below are set. The compositor's need `dbus-daemon`, which the dev shell has. Run all commands from the repository root.
 
 == Linux VM
 

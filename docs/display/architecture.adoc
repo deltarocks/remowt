@@ -73,7 +73,8 @@ pixels and events, and need no Wayland.
   process of its own: a crash in it or its C libraries leaves the agent running.
 * A static binary can't load the GPU drivers of the machine. Applications use
   them, and the compositor only copies the result, through the kernel.
-* Applications keep their display while no viewer is connected.
+* Applications keep their display while no viewer is connected, and in a
+  xref:compositor.adoc#_sessions[session] also while the agent restarts.
 * Remote applications never talk to the user's own compositor. They reach only
   the protocols that this one offers.
 * It draws only when a viewer waits for a frame, so a slow link skips frames and

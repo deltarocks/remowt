@@ -665,6 +665,113 @@ namespace(remowt) {
 		};
 	};
 
+	namespace(compositor) {
+		@display("invalid session: {message}")
+		error(BadSpec) {
+			field(message) => text;
+		};
+
+		@display("starting the session failed: {message}")
+		error(StartFailed) {
+			field(message) => text;
+		};
+
+		@display("no session {name} is running")
+		error(NotRunning) {
+			field(name) => text;
+		};
+
+		@display("attaching to the session failed: {message}")
+		error(AttachFailed) {
+			field(message) => text;
+		};
+
+		@display("stopping the session failed: {message}")
+		error(StopFailed) {
+			field(message) => text;
+		};
+
+		@display("io error: {message}")
+		error(IoFailed) {
+			field(message) => text;
+		};
+
+		throws(BadSpec, StartFailed, NotRunning, AttachFailed, StopFailed, IoFailed);
+
+		def(Mode) {
+			export;
+		} => union(Tag: u8) {
+			variant(vnc, match: 0);
+		};
+
+		def(ScreenSize) {
+			export;
+		} => container {
+			field(width) => u16be;
+			field(height) => u16be;
+		};
+
+		def(Keyboard) {
+			export;
+		} => container {
+			field(rules) => option => text;
+			field(model) => option => text;
+			field(layout) => option => text;
+			field(variant) => option => text;
+			field(options) => option => text;
+		};
+
+		def(Gpu) {
+			export;
+		} => union(Tag: u8) {
+			variant(auto, match: 0);
+
+			variant(none, match: 1);
+
+			variant(node, match: 2) => path;
+		};
+
+		def(SessionSpec) {
+			export;
+		} => container {
+			field(name) => text;
+			field(mode) => Mode;
+			field(size) => ScreenSize;
+			field(keyboard) => Keyboard;
+			field(gpu) => Gpu;
+		};
+
+		def(Session) {
+			export;
+		} => container {
+			field(spec) => SessionSpec;
+			field(display) => path;
+			field(env) => array(Count: varu64) => subprocess::EnvVar;
+			field(unit) => option => text;
+		};
+
+		service(Service) {
+			request(ensure, id: 1) {
+				field(spec) => SessionSpec;
+			} => Session;
+
+			request(attach, id: 2) {
+				field(name) => text;
+				field(tunnel) => pipe;
+			};
+
+			request(status, id: 3) {
+				field(name) => text;
+			} => option => Session;
+
+			request(stop, id: 4) {
+				field(name) => text;
+			};
+
+			request(list, id: 5) {} => array(Count: varu64) => Session;
+		};
+	};
+
 	namespace(window) {
 		def(Size) {
 			export;

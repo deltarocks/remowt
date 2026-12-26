@@ -16,6 +16,8 @@ use remowt_endpoints::{
 };
 #[cfg(unix)]
 use remowt_endpoints::{nix_daemon::NixDaemon, systemd::Systemd};
+#[cfg(target_os = "linux")]
+use remowt_link_shared::generated::remowt::compositor::service::Server as _;
 #[cfg(any(target_os = "linux", windows))]
 use remowt_link_shared::generated::remowt::pty::service::Server as _;
 use remowt_link_shared::generated::remowt::{
@@ -37,6 +39,8 @@ use tracing::debug;
 
 #[cfg(unix)]
 pub mod askpass;
+#[cfg(target_os = "linux")]
+mod compositor;
 #[cfg(unix)]
 pub mod editor;
 #[cfg(target_os = "linux")]
@@ -121,6 +125,9 @@ enum Opts {
 		about = "Run applications without a screen, and show their windows to remowt-ssh or over VNC"
 	)]
 	Compositor(remowt_compositor::Opts),
+	#[cfg(target_os = "linux")]
+	#[command(name = compositor::SUPERVISOR, hide = true)]
+	CompositorSession { base: PathBuf, spec: String },
 	#[cfg(target_os = "linux")]
 	#[command(name = remowt_endpoints::pty::GUARD, hide = true)]
 	PtyGuard {
@@ -264,6 +271,8 @@ fn main() -> anyhow::Result<()> {
 		#[cfg(target_os = "linux")]
 		Opts::Compositor(opts) => remowt_compositor::run(&opts),
 		#[cfg(target_os = "linux")]
+		Opts::CompositorSession { base, spec } => runtime.block_on(compositor::supervise(base, &spec)),
+		#[cfg(target_os = "linux")]
 		Opts::PtyGuard { tty, command } => remowt_endpoints::pty::guard(tty, command),
 		#[cfg(windows)]
 		Opts::Service { command } => match command {
@@ -395,6 +404,8 @@ async fn main_real_agent(
 	Systemd.register_endpoints(&rpc);
 	#[cfg(any(target_os = "linux", windows))]
 	Pty::new().register_endpoints(&rpc);
+	#[cfg(target_os = "linux")]
+	compositor::Compositor.register_endpoints(&rpc);
 	Linked.register_endpoints(&rpc);
 	Detached::new().register_endpoints(&rpc);
 	#[cfg(unix)]

@@ -30,6 +30,8 @@ zbus = { workspace = true, features = ["tokio"] }
 zbus_polkit = { workspace = true, features = ["tokio"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+camino.workspace = true
+nix = { workspace = true, features = ["process", "signal"] }
 remowt-compositor.workspace = true
 tokio-vsock.workspace = true
 

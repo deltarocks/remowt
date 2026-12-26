@@ -63,6 +63,7 @@
               factory = craneLib.devShell;
               packages = with pkgs; [
                 rust
+                dbus
                 pkg-config
                 just
                 libvpx

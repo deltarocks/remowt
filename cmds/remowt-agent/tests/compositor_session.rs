@@ -1,0 +1,211 @@
+#![cfg(target_os = "linux")]
+
+use std::path::Path;
+
+use remowt_link_shared::generated::remowt::compositor::service::Error;
+use remowt_link_shared::generated::remowt::compositor::{Gpu, Session};
+use session::{Agent, Runtime, STEP, kill, spec};
+use tokio::time::timeout;
+
+#[allow(dead_code)]
+mod session;
+
+const SIZE: (u16, u16) = (640, 480);
+
+fn env<'a>(session: &'a Session, key: &str) -> &'a str {
+	let found = session.env.iter().find(|var| var.key == key);
+	&found.expect(key).value
+}
+
+fn environ(pid: u32) -> Vec<String> {
+	let environ = std::fs::read(format!("/proc/{pid}/environ")).expect("environ");
+	String::from_utf8_lossy(&environ)
+		.split('\0')
+		.map(str::to_owned)
+		.collect()
+}
+
+fn running(runtime: &Runtime, what: &str) -> u32 {
+	let is = |pid: &u32| {
+		std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| {
+			let line = String::from_utf8_lossy(&line).into_owned();
+			line.split('\0').take(2).any(|arg| arg.ends_with(what))
+		})
+	};
+	let found: Vec<u32> = runtime.processes().into_iter().filter(is).collect();
+	assert_eq!(found.len(), 1, "{what}: {found:?}");
+	found[0]
+}
+
+#[tokio::test]
+async fn ensuring_twice_gives_the_same_session() {
+	let runtime = Runtime::new();
+	let agent = Agent::start(runtime.path()).await;
+	let (first, second) = tokio::join!(
+		agent.ensure(spec("one", SIZE)),
+		agent.ensure(spec("one", (800, 600)))
+	);
+	assert_eq!(first, second);
+	assert_eq!(first.display, runtime.session("one").join("wayland-1"));
+	assert_eq!(env(&first, "WAYLAND_DISPLAY"), first.display.as_str());
+	assert_eq!(env(&first, "XDG_SESSION_TYPE"), "wayland");
+	let before = runtime.processes();
+	assert_eq!(before.len(), 3);
+	assert_eq!(agent.ensure(spec("one", SIZE)).await, first);
+	assert_eq!(runtime.processes(), before);
+
+	let other = agent.ensure(spec("two", SIZE)).await;
+	assert_ne!(other.display, first.display);
+	let listed = agent.compositor().list().await.expect("listed");
+	assert_eq!(listed, [first, other]);
+}
+
+#[tokio::test]
+async fn a_session_outlives_its_agent() {
+	let runtime = Runtime::new();
+	let mut agent = Agent::start(runtime.path()).await;
+	let first = agent.ensure(spec("one", SIZE)).await;
+	let before = runtime.processes();
+	agent.rpc.remove_direct(agent.address.clone());
+	let ended = timeout(STEP, agent.process.wait()).await;
+	ended.expect("the agent exits").expect("waited");
+
+	let mut agent = Agent::start(runtime.path()).await;
+	assert_eq!(agent.ensure(spec("one", SIZE)).await, first);
+	agent.process.kill().await.expect("killed");
+
+	let agent = Agent::start(runtime.path()).await;
+	let status = agent.compositor().status("one".to_owned()).await;
+	assert_eq!(status.expect("status"), Some(first));
+	assert_eq!(runtime.processes(), before);
+}
+
+#[tokio::test]
+async fn stopping_ends_the_compositor_and_the_bus() {
+	let runtime = Runtime::new();
+	let agent = Agent::start(runtime.path()).await;
+	let compositor = agent.compositor();
+	compositor
+		.stop("one".to_owned())
+		.await
+		.expect("nothing to stop");
+	for _ in 0..2 {
+		agent.ensure(spec("one", SIZE)).await;
+		assert_eq!(runtime.processes().len(), 3);
+		compositor.stop("one".to_owned()).await.expect("stopped");
+		assert!(runtime.emptied().await);
+		assert_eq!(
+			compositor.status("one".to_owned()).await.expect("status"),
+			None
+		);
+		assert_eq!(compositor.list().await.expect("listed"), []);
+		let left = std::fs::read_dir(runtime.path().join("remowt-gui")).expect("base");
+		assert_eq!(left.count(), 0);
+	}
+
+	let (pipe, _accept) = agent
+		.rpc
+		.remote(agent.address.clone())
+		.pipe("viewer")
+		.await
+		.expect("offered");
+	let refused = compositor.attach("one".to_owned(), pipe).await;
+	assert!(matches!(refused, Err(Error::NotRunning(_))), "{refused:?}");
+}
+
+#[tokio::test]
+async fn the_bus_is_private() {
+	let runtime = Runtime::new();
+	let agent = Agent::start(runtime.path()).await;
+	let session = agent.ensure(spec("one", SIZE)).await;
+	let address = env(&session, "DBUS_SESSION_BUS_ADDRESS");
+	assert!(address.contains(runtime.path().to_str().expect("utf8")));
+	assert_ne!(
+		Some(address.to_owned()),
+		std::env::var("DBUS_SESSION_BUS_ADDRESS").ok()
+	);
+
+	let connect = || async {
+		zbus::connection::Builder::address(address)
+			.expect("address")
+			.build()
+			.await
+			.expect("connected")
+	};
+	let (first, second) = (connect().await, connect().await);
+	first.request_name("rocks.delta.Test").await.expect("owned");
+	let names = zbus::fdo::DBusProxy::new(&second).await.expect("proxy");
+	let name = "rocks.delta.Test".try_into().expect("a name");
+	assert!(names.name_has_owner(name).await.expect("asked"));
+
+	let bus = environ(running(&runtime, "dbus-daemon"));
+	assert!(bus.contains(&format!("WAYLAND_DISPLAY={}", session.display)));
+	assert!(!bus.iter().any(|var| var.starts_with("DISPLAY=")));
+}
+
+#[tokio::test]
+async fn the_keyboard_comes_from_the_spec() {
+	let runtime = Runtime::new();
+	let agent = Agent::start(runtime.path()).await;
+	let mut wanted = spec("one", SIZE);
+	wanted.keyboard.layout = Some("us,ru".to_owned());
+	wanted.keyboard.options = Some("grp:caps_toggle".to_owned());
+	let session = agent.ensure(wanted.clone()).await;
+	assert_eq!(session.spec, wanted);
+	let given: Vec<String> = environ(running(&runtime, "compositor"))
+		.into_iter()
+		.filter(|var| var.starts_with("XKB_DEFAULT_"))
+		.collect();
+	assert_eq!(given.len(), 2);
+	assert!(given.contains(&"XKB_DEFAULT_LAYOUT=us,ru".to_owned()));
+	assert!(given.contains(&"XKB_DEFAULT_OPTIONS=grp:caps_toggle".to_owned()));
+}
+
+#[tokio::test]
+async fn a_session_has_a_scope_of_its_own_under_systemd() {
+	let runtime = Runtime::new();
+	let agent = Agent::start(runtime.path()).await;
+	let session = agent.ensure(spec("one", SIZE)).await;
+	let bus = format!("/run/user/{}/bus", nix::unistd::getuid());
+	let systemd = Path::new("/run/systemd/system").is_dir() && Path::new(&bus).exists();
+	assert_eq!(session.unit.is_some(), systemd);
+	if let Some(unit) = session.unit {
+		for pid in runtime.processes() {
+			let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"));
+			assert!(cgroup.expect("cgroup").contains(&unit));
+		}
+	}
+}
+
+#[tokio::test]
+async fn a_session_ends_as_a_whole_and_can_start_again() {
+	let runtime = Runtime::new();
+	let agent = Agent::start(runtime.path()).await;
+	for victim in ["compositor", "dbus-daemon", "compositor-session"] {
+		agent.ensure(spec("one", SIZE)).await;
+		kill(running(&runtime, victim), "-9");
+		assert!(runtime.emptied().await, "{victim}");
+		let status = agent.compositor().status("one".to_owned()).await;
+		assert_eq!(status.expect("status"), None);
+	}
+}
+
+#[tokio::test]
+async fn a_session_that_can_not_start_says_why() {
+	let runtime = Runtime::new();
+	let agent = Agent::start(runtime.path()).await;
+	let mut wanted = spec("one", SIZE);
+	wanted.gpu = Gpu::Node("/dev/dri/no-such-node".into());
+	match agent.compositor().ensure(wanted).await {
+		Err(Error::StartFailed(e)) => {
+			assert!(e.message.contains("no-such-node"), "{}", e.message);
+		}
+		other => panic!("{other:?}"),
+	}
+	assert!(runtime.emptied().await);
+
+	for wrong in [spec("../one", SIZE), spec("", SIZE), spec("one", (10, 480))] {
+		let refused = agent.compositor().ensure(wrong).await;
+		assert!(matches!(refused, Err(Error::BadSpec(_))), "{refused:?}");
+	}
+}

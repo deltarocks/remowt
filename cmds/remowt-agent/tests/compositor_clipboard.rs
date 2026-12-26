@@ -6,7 +6,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
 
 use desktop::Desktop;
-use display::{Compositor, DIALOG, DOWN, ENTER, HEIGHT, SELECTED, STEP, Viewer, WIDTH, shows};
+use display::{Compositor, DIALOG, DOWN, ENTER, HEIGHT, STEP, Viewer, WIDTH, selects, shows};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use remowt_link_shared::window::{
@@ -153,7 +153,7 @@ impl User {
 	}
 
 	fn answers(&mut self, row: usize) {
-		self.0.wait_until("the user is asked", shows(SELECTED));
+		self.0.wait_until("the user is asked", selects);
 		for _ in 0..row {
 			self.0.tap(DOWN);
 		}

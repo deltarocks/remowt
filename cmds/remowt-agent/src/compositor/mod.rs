@@ -1,0 +1,278 @@
+use std::io;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use camino::Utf8PathBuf;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use remowt_link_shared::generated::remowt::compositor::service::{self, Error};
+use remowt_link_shared::generated::remowt::compositor::{
+	AttachFailed, BadSpec, Gpu, IoFailed, Keyboard, Mode, NotRunning, ScreenSize, Session,
+	SessionSpec, StartFailed, StopFailed,
+};
+use remowt_link_shared::generated::remowt::subprocess::EnvVar;
+use remowt_link_shared::pipe::Pipe;
+use remowt_link_shared::{Address, BifConfig};
+use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::net::UnixStream;
+use tokio::process::Command;
+use tokio::time::{Instant, sleep, timeout};
+
+mod place;
+mod supervisor;
+
+use place::{Place, Running, Spec};
+use supervisor::Report;
+pub use supervisor::supervise;
+
+pub const SUPERVISOR: &str = "compositor-session";
+
+const START: Duration = Duration::from_secs(45);
+const STOP: Duration = Duration::from_secs(20);
+const POLL: Duration = Duration::from_millis(20);
+const AUTO: &str = "auto";
+const NONE: &str = "none";
+
+pub struct Compositor;
+
+fn bad_spec(message: String) -> Error {
+	BadSpec { message }.into()
+}
+
+fn start_failed(message: impl ToString) -> Error {
+	StartFailed {
+		message: message.to_string(),
+	}
+	.into()
+}
+
+fn stop_failed(message: impl ToString) -> Error {
+	StopFailed {
+		message: message.to_string(),
+	}
+	.into()
+}
+
+fn attach_failed(e: io::Error) -> Error {
+	AttachFailed {
+		message: e.to_string(),
+	}
+	.into()
+}
+
+fn io_failed(e: io::Error) -> Error {
+	IoFailed {
+		message: e.to_string(),
+	}
+	.into()
+}
+
+fn base() -> Result<PathBuf, Error> {
+	place::base().map_err(io_failed)
+}
+
+fn place(name: &str) -> Result<Place, Error> {
+	Place::new(base()?, name).map_err(bad_spec)
+}
+
+fn wanted(spec: SessionSpec) -> Result<Spec, Error> {
+	let SessionSpec {
+		name,
+		mode: Mode::Vnc,
+		size: ScreenSize { width, height },
+		keyboard,
+		gpu,
+	} = spec;
+	if ![width, height]
+		.iter()
+		.all(|side| (64..=8192).contains(side))
+	{
+		return Err(bad_spec(format!(
+			"the size {width}x{height} is not from 64x64 to 8192x8192"
+		)));
+	}
+	let gpu = match gpu {
+		Gpu::Auto => AUTO.to_owned(),
+		Gpu::None => NONE.to_owned(),
+		Gpu::Node(node) if node.is_absolute() => node.into_string(),
+		Gpu::Node(node) => return Err(bad_spec(format!("the device {node} is not absolute"))),
+	};
+	Ok(Spec {
+		name,
+		width,
+		height,
+		keyboard: place::Keyboard {
+			rules: keyboard.rules,
+			model: keyboard.model,
+			layout: keyboard.layout,
+			variant: keyboard.variant,
+			options: keyboard.options,
+		},
+		gpu,
+	})
+}
+
+fn session(running: Running) -> Result<Session, Error> {
+	let env = running.env().map(|(key, value)| EnvVar {
+		key: key.to_owned(),
+		value,
+	});
+	let Running {
+		spec,
+		display,
+		unit,
+		..
+	} = running;
+	let display = Utf8PathBuf::from_path_buf(display)
+		.map_err(|path| io_failed(io::Error::other(format!("{path:?} is not utf8"))))?;
+	let keyboard = spec.keyboard;
+	Ok(Session {
+		spec: SessionSpec {
+			name: spec.name,
+			mode: Mode::Vnc,
+			size: ScreenSize {
+				width: spec.width,
+				height: spec.height,
+			},
+			keyboard: Keyboard {
+				rules: keyboard.rules,
+				model: keyboard.model,
+				layout: keyboard.layout,
+				variant: keyboard.variant,
+				options: keyboard.options,
+			},
+			gpu: match spec.gpu.as_str() {
+				AUTO => Gpu::Auto,
+				NONE => Gpu::None,
+				node => Gpu::Node(node.into()),
+			},
+		},
+		display,
+		env: env.into(),
+		unit,
+	})
+}
+
+async fn start(base: PathBuf, spec: &Spec) -> Result<Report, Error> {
+	let spec = serde_json::to_string(spec).map_err(start_failed)?;
+	let mut supervisor = Command::new("/proc/self/exe")
+		.arg0("remowt-agent")
+		.arg(SUPERVISOR)
+		.arg(base)
+		.arg(spec)
+		.current_dir("/")
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.spawn()
+		.map_err(start_failed)?;
+	let pid = supervisor.id();
+	let mut out = BufReader::new(supervisor.stdout.take().expect("piped"));
+	tokio::spawn(async move { supervisor.wait().await });
+	let mut line = String::new();
+	match timeout(START, out.read_line(&mut line)).await {
+		Ok(read) => read.map_err(start_failed)?,
+		Err(_) => {
+			if let Some(pid) = pid {
+				let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
+			}
+			return Err(start_failed(format!("it is not ready after {START:?}")));
+		}
+	};
+	if line.is_empty() {
+		return Err(start_failed("its supervisor ended without a word"));
+	}
+	serde_json::from_str(&line).map_err(start_failed)
+}
+
+impl Compositor {
+	async fn ensure(&self, spec: SessionSpec) -> Result<Session, Error> {
+		let spec = wanted(spec)?;
+		let place = place(&spec.name)?;
+		let deadline = Instant::now() + START;
+		loop {
+			if let Some(running) = place.running().map_err(io_failed)? {
+				return session(running);
+			}
+			if place.holder().map_err(io_failed)?.is_none() {
+				match start(base()?, &spec).await? {
+					Report::Ready(running) => return session(*running),
+					Report::Taken => {}
+					Report::Failed(message) => return Err(start_failed(message)),
+				}
+			}
+			if Instant::now() > deadline {
+				return Err(start_failed(format!("it is not ready after {START:?}")));
+			}
+			sleep(POLL).await;
+		}
+	}
+
+	async fn attach(&self, name: String, tunnel: Pipe) -> Result<(), Error> {
+		let place = place(&name)?;
+		if place.running().map_err(io_failed)?.is_none() {
+			return Err(NotRunning { name }.into());
+		}
+		let mut viewer = UnixStream::connect(place.vnc())
+			.await
+			.map_err(attach_failed)?;
+		let mut stream = tunnel
+			.connect()
+			.await
+			.map_err(|e| attach_failed(io::Error::other(e.to_string())))?;
+		tokio::spawn(async move {
+			let _ = tokio::io::copy_bidirectional(&mut stream, &mut viewer).await;
+		});
+		Ok(())
+	}
+
+	async fn stop(&self, name: String) -> Result<(), Error> {
+		let place = place(&name)?;
+		let Some(holder) = place.holder().map_err(io_failed)? else {
+			return Ok(());
+		};
+		if holder.as_raw() <= 0 {
+			return Err(stop_failed("it runs in another pid namespace"));
+		}
+		for signal in [Signal::SIGTERM, Signal::SIGKILL] {
+			let _ = kill(holder, signal);
+			let deadline = Instant::now() + STOP;
+			while Instant::now() < deadline {
+				if place.holder().map_err(io_failed)? != Some(holder) {
+					return Ok(());
+				}
+				sleep(POLL).await;
+			}
+		}
+		Err(stop_failed(format!("process {holder} does not end")))
+	}
+}
+
+impl service::Server<BifConfig> for Compositor {
+	async fn ensure(&self, _from: Address, spec: SessionSpec) -> Result<Session, Error> {
+		Compositor::ensure(self, spec).await
+	}
+
+	async fn attach(&self, _from: Address, name: String, tunnel: Pipe) -> Result<(), Error> {
+		Compositor::attach(self, name, tunnel).await
+	}
+
+	async fn status(&self, _from: Address, name: String) -> Result<Option<Session>, Error> {
+		let running = place(&name)?.running().map_err(io_failed)?;
+		running.map(session).transpose()
+	}
+
+	async fn stop(&self, _from: Address, name: String) -> Result<(), Error> {
+		Compositor::stop(self, name).await
+	}
+
+	async fn list(&self, _from: Address) -> Result<Vec<Session>, Error> {
+		let mut sessions = Vec::new();
+		for place in Place::all(&base()?).map_err(io_failed)? {
+			if let Some(running) = place.running().map_err(io_failed)? {
+				sessions.push(session(running)?);
+			}
+		}
+		Ok(sessions)
+	}
+}
