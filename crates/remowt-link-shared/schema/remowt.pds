@@ -932,6 +932,31 @@ namespace(remowt) {
 			field(mode) => PointerMode;
 		};
 
+		def(DecorationMode) {
+			export;
+		} => union(Tag: u8) {
+			variant(none, match: 0);
+
+			variant(own, match: 1);
+
+			variant(hidden, match: 2);
+		};
+
+		def(Decorations) {
+			export;
+		} => container {
+			field(id) => u32be;
+			field(mode) => DecorationMode;
+			field(own) => bool;
+		};
+
+		def(DecorationsFor) {
+			export;
+		} => container {
+			field(id) => option => u32be;
+			field(mode) => DecorationMode;
+		};
+
 		def(Event) {
 			export;
 		} => union(Tag: u8) {
@@ -966,6 +991,8 @@ namespace(remowt) {
 			variant(popup_placed, match: 14) => Placed;
 
 			variant(pointer_mode, match: 15) => PointerModeOf;
+
+			variant(decorations, match: 16) => Decorations;
 		};
 
 		def(Configure) {
@@ -1094,6 +1121,8 @@ namespace(remowt) {
 			variant(pointer_locked, match: 22) => bool;
 
 			variant(shows, match: 23) => Shows;
+
+			variant(decorations, match: 24) => DecorationsFor;
 		};
 	};
 };

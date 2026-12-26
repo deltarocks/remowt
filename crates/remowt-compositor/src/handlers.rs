@@ -11,7 +11,6 @@ use smithay::desktop::{
 use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData, Focus};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::calloop::Interest;
-use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
@@ -22,28 +21,28 @@ use smithay::reexports::wayland_server::{Client, Resource as _};
 use smithay::utils::Serial;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-	BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
-	SurfaceAttributes, add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface,
-	with_states,
+	BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
+	add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states,
 };
 use smithay::wayland::dmabuf::{
 	DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf,
 };
 use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional_scale};
 use smithay::wayland::output::OutputHandler;
-use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::selection::data_device::{
 	ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
 	set_data_device_focus,
 };
-use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
+use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::{
 	PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState, with_buffer_contents};
 use smithay::{
-	delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_fractional_scale, delegate_output, delegate_pointer_constraints, delegate_relative_pointer, delegate_seat, delegate_shm,
-	delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
+	delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_fractional_scale,
+	delegate_kde_decoration, delegate_output, delegate_pointer_constraints,
+	delegate_relative_pointer, delegate_seat, delegate_shm, delegate_viewporter,
+	delegate_xdg_decoration, delegate_xdg_shell,
 };
 use tracing::debug;
 
@@ -437,23 +436,6 @@ impl XdgShellHandler for State {
 	}
 }
 
-impl XdgDecorationHandler for State {
-	fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-		toplevel.with_pending_state(|state| state.decoration_mode = Some(Mode::ServerSide));
-	}
-
-	fn request_mode(&mut self, toplevel: ToplevelSurface, _: Mode) {
-		self.unset_mode(toplevel);
-	}
-
-	fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-		toplevel.with_pending_state(|state| state.decoration_mode = Some(Mode::ServerSide));
-		if toplevel.is_initial_configure_sent() {
-			toplevel.send_configure();
-		}
-	}
-}
-
 impl SeatHandler for State {
 	type KeyboardFocus = WlSurface;
 	type PointerFocus = WlSurface;
@@ -567,6 +549,7 @@ delegate_data_device!(State);
 delegate_output!(State);
 delegate_xdg_shell!(State);
 delegate_xdg_decoration!(State);
+delegate_kde_decoration!(State);
 delegate_viewporter!(State);
 delegate_fractional_scale!(State);
 delegate_dmabuf!(State);

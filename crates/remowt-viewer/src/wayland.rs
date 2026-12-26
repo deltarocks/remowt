@@ -14,9 +14,9 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::unistd::pipe2;
 use remowt_link_shared::clipboard::{Transfers, sane_types, send_content};
 use remowt_link_shared::window::{
-	Button, ClipboardContent, ClipboardRequest, Command, Configure, Cursor, Event, FIXED_UNIT, Key,
-	Locks, Motion, Placed, PointerAt, PointerMode, PointerModeOf, Popup, Rect, SCALE_UNIT, Scroll,
-	Size, Toplevel, Wish,
+	Button, ClipboardContent, ClipboardRequest, Command, Configure, Cursor, DecorationMode,
+	DecorationsFor, Event, FIXED_UNIT, Key, Locks, Motion, Placed, PointerAt, PointerMode,
+	PointerModeOf, Popup, Rect, SCALE_UNIT, SHARED_SINCE, Scroll, Size, Toplevel, Wish,
 };
 use remowt_ui::keyboard::Keyboard;
 use remowt_ui::shm;
@@ -175,6 +175,7 @@ struct State {
 
 pub(crate) fn run(
 	host: &str,
+	version: u16,
 	incoming: &Receiver<Incoming>,
 	mut woken: &UnixStream,
 	commands: Sender<Command>,
@@ -236,6 +237,12 @@ pub(crate) fn run(
 		.map(|manager| manager.get_data_device(&state.seat, &state.qh, ()));
 	if state.decorations.is_none() {
 		warn!("the desktop draws no title bars, so windows don't show their host");
+		if version >= SHARED_SINCE {
+			state.send(Command::Decorations(DecorationsFor {
+				id: None,
+				mode: DecorationMode::Own,
+			}));
+		}
 	}
 
 	loop {
@@ -316,6 +323,7 @@ impl State {
 	fn event(&mut self, event: Event) -> anyhow::Result<()> {
 		match event {
 			Event::Hello(_) | Event::Frame(_) | Event::Leads(_) | Event::PopupPlaced(_) => {}
+			Event::Decorations(_) => {}
 			Event::PointerMode(mode) => self.pointer_mode(&mode),
 			Event::Toplevel(toplevel) => self.toplevel(&toplevel),
 			Event::Popup(popup) => self.popup(&popup),

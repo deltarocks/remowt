@@ -122,7 +122,8 @@ Only the user can open them.
 * A new window comes to the front. When it closes, the one below gets the
   keyboard.
 * `Alt+Esc` brings the lowest window to the front.
-* Applications are asked not to draw title bars, but GTK draws them anyway.
+* Applications are asked not to draw title bars, but GTK draws them anyway. With
+  `--windows` it is xref:windows.adoc#_title_bars[asked too].
 
 == Drawing
 

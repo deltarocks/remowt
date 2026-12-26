@@ -64,3 +64,4 @@ wayland-protocols = { workspace = true, features = [
 	"staging",
 	"unstable",
 ] }
+wayland-protocols-misc = { workspace = true, features = ["client"] }

@@ -149,6 +149,11 @@ impl State {
 			}
 			Command::Button(button) => self.press(from, button.button, button.down),
 			Command::Scroll(scroll) => self.scroll(from, &scroll),
+			Command::Decorations(wanted) => {
+				if link.role == Role::Lead {
+					self.decorate(wanted.id, &wanted.mode);
+				}
+			}
 			Command::Focus(id) => {
 				link.focus = Some(id);
 				if windows.typing == Some(from) {

@@ -5,11 +5,12 @@ use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use app::{App, Did, OWN_SIZE};
+use app::{App, Asks, Did, OWN_SIZE};
 use display::{Compositor, STEP};
 use remowt_link_shared::window::{
-	Button, ClipboardContent, Command, Configure, Event, FIXED_UNIT, Key, Lead, Motion, Placed,
-	PointerAt, PointerMode, PointerModeOf, Rect, Role, Size, VERSIONS, Versions, receive, send,
+	Button, ClipboardContent, Command, Configure, DecorationMode, Decorations, DecorationsFor,
+	Event, FIXED_UNIT, Key, Lead, Motion, Placed, PointerAt, PointerMode, PointerModeOf, Rect,
+	Role, Size, VERSIONS, Versions, receive, send,
 };
 
 #[path = "display/app.rs"]
@@ -186,6 +187,14 @@ fn leads(id: u32, leads: bool) -> Event {
 
 fn mode(id: u32, mode: PointerMode) -> Event {
 	Event::PointerMode(PointerModeOf { id, mode })
+}
+
+fn decorations(id: u32, mode: DecorationMode, own: bool) -> Event {
+	Event::Decorations(Decorations { id, mode, own })
+}
+
+fn decorate(id: Option<u32>, mode: DecorationMode) -> Command {
+	Command::Decorations(DecorationsFor { id, mode })
 }
 
 fn tapped(key: u32) -> [Did; 2] {
@@ -625,4 +634,82 @@ fn a_role_changes_while_a_viewer_watches() {
 	app.sees(&[Did::Key(KEY_SHIFT, false), Did::Focused(false)]);
 	alice.tap(KEY_B);
 	assert_eq!(app.settles(), []);
+}
+
+#[test]
+fn an_application_that_follows_draws_a_title_only_when_asked() {
+	let compositor = Compositor::start(&["--windows"]);
+	let mut alice = Person::join(&compositor, None, (300, 200));
+	let mut app = App::open_asking(&compositor, Asks::Xdg);
+	let id = alice.sees_window(&mut app);
+	alice.told(&mut app, &decorations(id, DecorationMode::None, false));
+	app.sees(&[Did::DrawsOwn(false)]);
+
+	alice.send(decorate(Some(id), DecorationMode::Own));
+	app.sees(&[Did::DrawsOwn(true)]);
+	alice.told(&mut app, &decorations(id, DecorationMode::Own, true));
+	alice.send(decorate(Some(id), DecorationMode::Hidden));
+	app.sees(&[Did::DrawsOwn(false)]);
+	alice.told(&mut app, &decorations(id, DecorationMode::Hidden, false));
+	assert_eq!(app.settles(), []);
+}
+
+#[test]
+fn a_title_that_an_application_insists_on_is_hidden_by_fullscreen() {
+	let compositor = Compositor::start(&["--windows"]);
+	let mut alice = Person::join(&compositor, None, (300, 200));
+	for asks in [Asks::Nothing, Asks::Kde { own: true }] {
+		let mut app = App::open_asking(&compositor, asks);
+		let id = alice.sees_window(&mut app);
+		alice.told(&mut app, &decorations(id, DecorationMode::None, true));
+		alice.sees_size(&mut app, (300, 200));
+		let mut agent = Person::join(&compositor, Some(Role::Assist), (300, 200));
+		agent.told(&mut app, &decorations(id, DecorationMode::None, true));
+		agent.send(decorate(Some(id), DecorationMode::Hidden));
+		app.settles();
+
+		alice.send(decorate(Some(id), DecorationMode::Hidden));
+		app.sees(&[Did::Fullscreen(true)]);
+		alice.told(&mut app, &decorations(id, DecorationMode::Hidden, false));
+		agent.told(&mut app, &decorations(id, DecorationMode::Hidden, false));
+		alice.size = (320, 200);
+		alice.configure(id);
+		app.has_size((320, 200));
+		assert_eq!(app.settles(), []);
+		alice.size = (300, 200);
+
+		alice.send(decorate(Some(id), DecorationMode::None));
+		app.sees(&[Did::Fullscreen(false)]);
+		alice.told(&mut app, &decorations(id, DecorationMode::None, true));
+	}
+}
+
+#[test]
+fn a_session_can_have_a_mode_for_all_windows() {
+	let compositor = Compositor::start(&["--windows"]);
+	assert!(App::offers_kde_decorations(&compositor));
+	let mut alice = Person::join(&compositor, None, (300, 200));
+	let mut app = App::open_asking(&compositor, Asks::Kde { own: false });
+	let id = alice.sees_window(&mut app);
+	alice.told(&mut app, &decorations(id, DecorationMode::None, false));
+
+	alice.send(decorate(None, DecorationMode::Hidden));
+	alice.told(&mut app, &decorations(id, DecorationMode::Hidden, false));
+	assert_eq!(app.settles(), []);
+	let mut later = App::open(&compositor);
+	alice.sees_window(&mut later);
+	later.sees(&[Did::Fullscreen(true)]);
+
+	alice.send(decorate(None, DecorationMode::Own));
+	later.sees(&[Did::Fullscreen(false)]);
+	assert!(!App::offers_kde_decorations(&compositor));
+	let mut last = App::open_asking(&compositor, Asks::Xdg);
+	alice.sees_window(&mut last);
+	last.sees(&[Did::DrawsOwn(true)]);
+}
+
+#[test]
+fn one_screen_keeps_the_titles_of_gtk() {
+	let compositor = Compositor::start(&["--vnc"]);
+	assert!(!App::offers_kde_decorations(&compositor));
 }

@@ -77,13 +77,11 @@ pub fn show(
 	let mut reader = BufReader::new(stream.try_clone()?);
 	send(&mut &stream, &Command::Hello(VERSIONS))?;
 	send(&mut &stream, &Command::Codecs(vec![CODEC.to_owned()]))?;
-	match receive(&mut reader).context("greeting the compositor")? {
-		Event::Hello(theirs) => {
-			let version = VERSIONS.common(&theirs)?;
-			debug!(version, "greeted the compositor");
-		}
+	let version = match receive(&mut reader).context("greeting the compositor")? {
+		Event::Hello(theirs) => VERSIONS.common(&theirs)?,
 		other => bail!("the compositor didn't say hello: {other:?}"),
-	}
+	};
+	debug!(version, "greeted the compositor");
 
 	let (commands, outgoing) = channel();
 	let writer = stream.try_clone()?;
@@ -110,7 +108,7 @@ pub fn show(
 		events.send(Incoming::Ended);
 	});
 
-	let result = wayland::run(host, &incoming, &woken, commands, questions);
+	let result = wayland::run(host, version, &incoming, &woken, commands, questions);
 	let _ = stream.shutdown(std::net::Shutdown::Both);
 	result
 }

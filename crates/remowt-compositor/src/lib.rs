@@ -13,6 +13,7 @@ use crate::state::State;
 
 mod amdgpu;
 mod constraint;
+mod decorations;
 mod gpu;
 mod handlers;
 mod input;

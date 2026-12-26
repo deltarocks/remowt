@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use remowt_link_shared::clipboard::Transfers;
 use remowt_link_shared::window::{
-	Configure, Cursor as WireCursor, Event, Lead, Locks, MAX_VIDEOS, Placed, PointerMode, Popup,
-	Rect as WireRect, Role, SHARED_SINCE, Size as WireSize, Toplevel, Wish, WishFor,
+	Configure, Cursor as WireCursor, DecorationMode, Decorations, Event, Lead, Locks, MAX_VIDEOS,
+	Placed, PointerMode, Popup, Rect as WireRect, Role, SHARED_SINCE, Size as WireSize, Toplevel,
+	Wish, WishFor,
 };
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
@@ -31,6 +32,7 @@ use smithay::wayland::shell::xdg::{
 };
 use tracing::{debug, error};
 
+use crate::decorations::Asked;
 use crate::link::{Drawing, Joined, LinkId, ToLink, VideoPart};
 use crate::motion::{Motion, Plan};
 use crate::renderer::CpuRenderer;
@@ -72,11 +74,19 @@ pub struct View {
 	drawn: Option<Drawn>,
 	pub leader: Option<LinkId>,
 	scale: f64,
-	asked: Instant,
+	unseen_since: Instant,
+	pub decorations: DecorationMode,
+	pub asked: Asked,
+	pub told: Option<Decorations>,
 }
 
 impl View {
+	pub fn is_announced(&self) -> bool {
+		self.announced
+	}
+
 	fn forget(&mut self) {
+		self.told = None;
 		self.described = None;
 		self.announced = false;
 		self.drawn = None;
@@ -182,7 +192,10 @@ impl Link {
 
 	pub fn event(&self, event: Event) {
 		let since = match event {
-			Event::Leads(_) | Event::PopupPlaced(_) | Event::PointerMode(_) => SHARED_SINCE,
+			Event::Leads(_)
+			| Event::PopupPlaced(_)
+			| Event::PointerMode(_)
+			| Event::Decorations(_) => SHARED_SINCE,
 			_ => 0,
 		};
 		if self.version >= since {
@@ -254,6 +267,7 @@ pub struct Windows {
 	pub pointed_at: Instant,
 	pub pointer_mode: Option<(LinkId, u32, PointerMode)>,
 	pub keymap: Option<String>,
+	pub decorations: DecorationMode,
 }
 
 impl Windows {
@@ -268,6 +282,7 @@ impl Windows {
 			pointed_at: Instant::now(),
 			pointer_mode: None,
 			keymap: None,
+			decorations: DecorationMode::None,
 		}
 	}
 
@@ -320,10 +335,10 @@ impl Windows {
 
 	pub fn next_unseen(&self) -> Option<Instant> {
 		let unseen = self.views.iter().filter(|view| !self.is_visible(view));
-		unseen.map(|view| view.asked + UNSEEN).min()
+		unseen.map(|view| view.unseen_since + UNSEEN).min()
 	}
 
-	fn event(&self, event: Event) {
+	pub fn event(&self, event: Event) {
 		for link in &self.links {
 			link.event(event.clone());
 		}
@@ -402,7 +417,10 @@ impl Windows {
 			drawn: None,
 			leader: None,
 			scale,
-			asked: Instant::now(),
+			unseen_since: Instant::now(),
+			decorations: self.decorations.clone(),
+			asked: Asked::default(),
+			told: None,
 		});
 	}
 
@@ -633,6 +651,7 @@ impl Windows {
 			rest = if stuck { Vec::new() } else { later };
 		}
 		for view in self.views.iter().filter(|v| v.announced) {
+			events.extend(view.told.clone().map(Event::Decorations));
 			if let Some(popup) = &view.popup
 				&& let Some(described) = self.describe_popup(view.id, &popup.surface, popup.grab)
 			{
@@ -869,6 +888,7 @@ impl State {
 			&& !toplevel.is_initial_configure_sent()
 		{
 			toplevel.with_pending_state(|state| state.states.set(Xdg::Activated));
+			self.set_fullscreen(&toplevel, false);
 			toplevel.send_configure();
 		}
 	}
@@ -880,6 +900,7 @@ impl State {
 		let Some(new) = windows.describe(toplevel) else {
 			return;
 		};
+		windows.tell_decorations(new);
 		let parent = toplevel.parent().and_then(|p| windows.view_of(&p)?.leader);
 		let leads = |id: &LinkId| windows.link(*id).is_some_and(|l| l.leads(new));
 		let leader = parent.filter(leads).or(windows.candidate(new));
@@ -935,10 +956,11 @@ impl State {
 				for link in &mut windows.links {
 					link.update(view);
 				}
-			} else if watched && (windows.is_visible(view) || view.asked.elapsed() < UNSEEN) {
+			} else if watched && (windows.is_visible(view) || view.unseen_since.elapsed() < UNSEEN)
+			{
 				continue;
 			}
-			view.asked = Instant::now();
+			view.unseen_since = Instant::now();
 			send_frames(&view.surface, &self.output, time);
 		}
 		windows.views = views;
@@ -1086,7 +1108,6 @@ impl State {
 			for (on, name) in [
 				(configure.activated, Xdg::Activated),
 				(configure.maximized, Xdg::Maximized),
-				(configure.fullscreen, Xdg::Fullscreen),
 				(configure.resizing, Xdg::Resizing),
 			] {
 				if on {
@@ -1096,6 +1117,7 @@ impl State {
 				}
 			}
 		});
+		self.set_fullscreen(&toplevel, configure.fullscreen);
 		if toplevel.is_initial_configure_sent() {
 			toplevel.send_pending_configure();
 		} else {

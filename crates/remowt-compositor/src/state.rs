@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow};
@@ -18,6 +19,7 @@ use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use smithay::reexports::pixman::Image;
+use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeMode;
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Display, DisplayHandle};
@@ -29,6 +31,7 @@ use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsState;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
+use smithay::wayland::shell::kde::decoration::KdeDecorationState;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shm::ShmState;
@@ -80,6 +83,8 @@ pub struct State {
 	pub data_device: DataDeviceState,
 	_outputs: OutputManagerState,
 	_decorations: XdgDecorationState,
+	pub kde_decorations: KdeDecorationState,
+	pub decorated_here: Arc<AtomicBool>,
 	_viewporter: ViewporterState,
 	pub dmabuf: DmabufState,
 	_fractional: FractionalScaleManagerState,
@@ -184,6 +189,7 @@ impl State {
 		}
 		let framebuffer = renderer.create_buffer(Fourcc::Xrgb8888, (width, height).into())?;
 
+		let decorated_here = Arc::new(AtomicBool::new(windows));
 		let mut state = Self {
 			handle,
 			socket_name,
@@ -195,6 +201,15 @@ impl State {
 			data_device: DataDeviceState::new::<State>(&dh),
 			_outputs: OutputManagerState::new_with_xdg_output::<State>(&dh),
 			_decorations: XdgDecorationState::new::<State>(&dh),
+			kde_decorations: KdeDecorationState::new_with_filter::<State, _>(
+				&dh,
+				KdeMode::Server,
+				{
+					let offered = decorated_here.clone();
+					move |_| offered.load(Ordering::Relaxed)
+				},
+			),
+			decorated_here,
 			_viewporter: ViewporterState::new::<State>(&dh),
 			dmabuf,
 			_fractional: FractionalScaleManagerState::new::<State>(&dh),

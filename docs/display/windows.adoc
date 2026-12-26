@@ -73,6 +73,36 @@ Frames:: Each viewer gets them as fast as it shows them, and only of the windows
 shows. Each has videos of its own, which are encoded separately. An application whose
 window nobody shows is asked to draw once a second.
 
+== Title Bars
+
+The viewer draws the frame of a window, so applications are asked not to draw a title
+bar of their own. A viewer with the role `lead` can change that for a window, or for all
+of the session, also those that open later:
+
+[cols="1,3"]
+|===
+|Mode |Applications
+
+|`none` |Are asked not to draw a title bar. The default
+|`own` |Draw their own, for a viewer without a frame. `remowt-viewer` asks for it on desktops without title bars
+|`hidden` |As `none`, and those that draw one anyway are told that they are fullscreen, which makes most of them drop it
+|===
+
+[cols="2,1,1"]
+|===
+|Application |`none` |`hidden`
+
+|Those that know xdg-decoration, as with Qt, SDL, winit and libdecor |No title bar |No title bar
+|GTK, a window without a header bar of its own |No title bar |No title bar
+|GTK, a window with a header bar |Header bar |Nothing, also without the buttons in it
+|libadwaita |Header bar |Header bar
+|Weston's own, as weston-terminal |Title bar and frame |Nothing
+|===
+
+An application that is told so can also hide other things that it doesn't show in
+fullscreen, as browsers do. GTK windows that are open already keep their title bar when
+the mode changes from or to `own`.
+
 == Video
 
 Windows are sent exactly as the application drew them. A part of a window is
@@ -179,6 +209,9 @@ answer, since the compositor keeps the pointer in the window.
 Shown windows:: `shows` lists the toplevels that the viewer shows, and with them their
 popups. A viewer that never sends it shows all of them, also new ones. Sent before
 `hello`, it also keeps out the first frames.
+Title bars:: `decorations` from a viewer sets the mode of a window, or without an `id` of
+all. The compositor sends `decorations` for each new toplevel and after each change:
+the mode, and with `own` whether the application draws a title bar, as far as it is known.
 Role:: The agent sends `role` before the viewer's `hello`. Later ones change the role,
 so that whoever passes on the messages of a viewer that isn't trusted has to drop
 those that come from it.

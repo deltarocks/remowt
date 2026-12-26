@@ -32,6 +32,10 @@ use wayland_protocols::wp::relative_pointer::zv1::client::{
 	zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
 	zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
 };
+use wayland_protocols::xdg::decoration::zv1::client::{
+	zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+	zxdg_toplevel_decoration_v1::{self, Mode, ZxdgToplevelDecorationV1},
+};
 use wayland_protocols::xdg::shell::client::{
 	xdg_popup::{self, XdgPopup},
 	xdg_positioner::XdgPositioner,
@@ -40,7 +44,19 @@ use wayland_protocols::xdg::shell::client::{
 	xdg_wm_base::{self, XdgWmBase},
 };
 
+use wayland_protocols_misc::server_decoration::client::{
+	org_kde_kwin_server_decoration::{Mode as KdeMode, OrgKdeKwinServerDecoration},
+	org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager,
+};
+
 use crate::display::{Compositor, STEP};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Asks {
+	Nothing,
+	Xdg,
+	Kde { own: bool },
+}
 
 pub const OWN_SIZE: (i32, i32) = (200, 150);
 
@@ -53,6 +69,8 @@ pub enum Did {
 	Relative(f64, f64),
 	Constrained(bool),
 	PopupAt(i32, i32),
+	DrawsOwn(bool),
+	Fullscreen(bool),
 }
 
 #[derive(Default)]
@@ -65,6 +83,7 @@ struct State {
 	offered: Vec<String>,
 	offer: Option<WlDataOffer>,
 	draws: usize,
+	fullscreen: bool,
 }
 
 pub struct App {
@@ -83,6 +102,21 @@ pub struct App {
 
 impl App {
 	pub fn open(compositor: &Compositor) -> Self {
+		Self::open_asking(compositor, Asks::Nothing)
+	}
+
+	pub fn offers_kde_decorations(compositor: &Compositor) -> bool {
+		let path = compositor.dir.path().join(&compositor.display);
+		let stream = UnixStream::connect(path).expect("connected");
+		let connection = Connection::from_socket(stream).expect("wayland");
+		let (globals, _) = registry_queue_init::<State>(&connection).expect("globals");
+		let name = OrgKdeKwinServerDecorationManager::interface().name;
+		globals
+			.contents()
+			.with_list(|list| list.iter().any(|global| global.interface == name))
+	}
+
+	pub fn open_asking(compositor: &Compositor, asks: Asks) -> Self {
 		let path = compositor.dir.path().join(&compositor.display);
 		let stream = UnixStream::connect(path).expect("connected");
 		let connection = Connection::from_socket(stream).expect("wayland");
@@ -96,6 +130,25 @@ impl App {
 		let surface = compositor.create_surface(&qh, ());
 		let xdg = shell.get_xdg_surface(&surface, &qh, false);
 		let toplevel = xdg.get_toplevel(&qh, ());
+		match asks {
+			Asks::Nothing => {}
+			Asks::Xdg => {
+				let manager: ZxdgDecorationManagerV1 =
+					globals.bind(&qh, 1..=1, ()).expect("decorations");
+				let decoration = manager.get_toplevel_decoration(&toplevel, &qh, ());
+				decoration.set_mode(Mode::ClientSide);
+			}
+			Asks::Kde { own } => {
+				let manager: OrgKdeKwinServerDecorationManager =
+					globals.bind(&qh, 1..=1, ()).expect("decorations");
+				let mode = if own {
+					KdeMode::Client
+				} else {
+					KdeMode::Server
+				};
+				manager.create(&surface, &qh, ()).request_mode(mode);
+			}
+		}
 		surface.commit();
 		let pointer = seat.get_pointer(&qh, ());
 		Self {
@@ -245,6 +298,9 @@ delegate_noop!(State: ignore WlShmPool);
 delegate_noop!(State: ignore WlSeat);
 delegate_noop!(State: ignore WlDataDeviceManager);
 delegate_noop!(State: ignore XdgPositioner);
+delegate_noop!(State: ignore ZxdgDecorationManagerV1);
+delegate_noop!(State: ignore OrgKdeKwinServerDecorationManager);
+delegate_noop!(State: ignore OrgKdeKwinServerDecoration);
 delegate_noop!(State: ignore ZwpPointerConstraintsV1);
 delegate_noop!(State: ignore ZwpRelativePointerManagerV1);
 
@@ -265,6 +321,18 @@ macro_rules! on {
 	};
 }
 
+on!(
+	ZxdgToplevelDecorationV1,
+	(),
+	|state, _from, event, _with| {
+		if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
+			let own = mode == WEnum::Value(Mode::ClientSide);
+			if state.did.last() != Some(&Did::DrawsOwn(own)) {
+				state.did.push(Did::DrawsOwn(own));
+			}
+		}
+	}
+);
 on!(WlCallback, (), |state, _from, event, _with| {
 	if let wl_callback::Event::Done { .. } = event {
 		state.draws += 1;
@@ -289,7 +357,19 @@ on!(XdgSurface, bool, |state, xdg, event, popup| {
 	}
 });
 on!(XdgToplevel, (), |state, _from, event, _with| {
-	if let xdg_toplevel::Event::Configure { width, height, .. } = event {
+	if let xdg_toplevel::Event::Configure {
+		width,
+		height,
+		states,
+	} = event
+	{
+		let fullscreen =
+			states.as_chunks::<4>().0.iter().any(|state| {
+				u32::from_ne_bytes(*state) == u32::from(xdg_toplevel::State::Fullscreen)
+			});
+		if std::mem::replace(&mut state.fullscreen, fullscreen) != fullscreen {
+			state.did.push(Did::Fullscreen(fullscreen));
+		}
 		state.size = match (width, height) {
 			(0, 0) => OWN_SIZE,
 			size => size,
