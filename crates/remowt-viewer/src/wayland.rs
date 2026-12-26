@@ -15,7 +15,8 @@ use nix::unistd::pipe2;
 use remowt_link_shared::clipboard::{Transfers, sane_types, send_content};
 use remowt_link_shared::window::{
 	Button, ClipboardContent, ClipboardRequest, Command, Configure, Cursor, Event, FIXED_UNIT, Key,
-	Locks, Placed, PointerAt, Popup, Rect, SCALE_UNIT, Scroll, Size, Toplevel, Wish,
+	Locks, Motion, Placed, PointerAt, PointerMode, PointerModeOf, Popup, Rect, SCALE_UNIT, Scroll,
+	Size, Toplevel, Wish,
 };
 use remowt_ui::keyboard::Keyboard;
 use remowt_ui::shm;
@@ -45,6 +46,14 @@ use wayland_client::{
 use wayland_protocols::wp::fractional_scale::v1::client::{
 	wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
 	wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
+use wayland_protocols::wp::pointer_constraints::zv1::client::{
+	zwp_locked_pointer_v1::{self, ZwpLockedPointerV1},
+	zwp_pointer_constraints_v1::{Lifetime, ZwpPointerConstraintsV1},
+};
+use wayland_protocols::wp::relative_pointer::zv1::client::{
+	zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
+	zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
 };
 use wayland_protocols::wp::viewporter::client::{
 	wp_viewport::WpViewport, wp_viewporter::WpViewporter,
@@ -110,6 +119,13 @@ struct Scrolled {
 	steps: i32,
 }
 
+struct Lock {
+	id: u32,
+	pointer: ZwpLockedPointerV1,
+	relative: ZwpRelativePointerV1,
+	active: bool,
+}
+
 struct State {
 	host: String,
 	commands: Sender<Command>,
@@ -121,6 +137,8 @@ struct State {
 	viewporter: Option<WpViewporter>,
 	fractional: Option<WpFractionalScaleManagerV1>,
 	decorations: Option<ZxdgDecorationManagerV1>,
+	constraints: Option<ZwpPointerConstraintsV1>,
+	relative_pointers: Option<ZwpRelativePointerManagerV1>,
 
 	windows: HashMap<u32, Window>,
 	scale: u32,
@@ -130,6 +148,7 @@ struct State {
 	pointed: Option<u32>,
 	entered: u32,
 	pressed: Option<u32>,
+	lock: Option<Lock>,
 	scrolled: [Scrolled; 2],
 	cursor: WlSurface,
 	hotspot: (i32, i32),
@@ -181,6 +200,8 @@ pub(crate) fn run(
 		viewporter,
 		fractional,
 		decorations: globals.bind(&qh, 1..=1, ()).ok(),
+		constraints: globals.bind(&qh, 1..=1, ()).ok(),
+		relative_pointers: globals.bind(&qh, 1..=1, ()).ok(),
 		windows: HashMap::new(),
 		scale: SCALE_UNIT as u32,
 		keyboard: None,
@@ -188,6 +209,7 @@ pub(crate) fn run(
 		pointed: None,
 		entered: 0,
 		pressed: None,
+		lock: None,
 		scrolled: Default::default(),
 		hotspot: (0, 0),
 		has_cursor: false,
@@ -293,7 +315,8 @@ impl State {
 
 	fn event(&mut self, event: Event) -> anyhow::Result<()> {
 		match event {
-			Event::Hello(_) | Event::Frame(_) => {}
+			Event::Hello(_) | Event::Frame(_) | Event::Leads(_) | Event::PopupPlaced(_) => {}
+			Event::PointerMode(mode) => self.pointer_mode(&mode),
 			Event::Toplevel(toplevel) => self.toplevel(&toplevel),
 			Event::Popup(popup) => self.popup(&popup),
 			Event::PopupMoved(popup) => self.popup_moved(&popup),
@@ -332,6 +355,35 @@ impl State {
 			}
 		}
 		Ok(())
+	}
+
+	fn pointer_mode(&mut self, wanted: &PointerModeOf) {
+		self.unlock();
+		if wanted.mode != PointerMode::Locked {
+			return;
+		}
+		if let (Some(constraints), Some(relative), Some(pointer), Some(window)) = (
+			&self.constraints,
+			&self.relative_pointers,
+			&self.pointer,
+			self.windows.get(&wanted.id),
+		) {
+			let lifetime = Lifetime::Persistent;
+			let surface = &window.surface;
+			self.lock = Some(Lock {
+				id: wanted.id,
+				pointer: constraints.lock_pointer(surface, pointer, None, lifetime, &self.qh, ()),
+				relative: relative.get_relative_pointer(pointer, &self.qh, ()),
+				active: false,
+			});
+		}
+	}
+
+	fn unlock(&mut self) {
+		if let Some(lock) = self.lock.take() {
+			lock.pointer.destroy();
+			lock.relative.destroy();
+		}
 	}
 
 	fn xdg_toplevel(&self, id: u32) -> Option<&XdgToplevel> {
@@ -501,6 +553,9 @@ impl State {
 		let Some(window) = self.windows.remove(&id) else {
 			return;
 		};
+		if self.lock.as_ref().is_some_and(|lock| lock.id == id) {
+			self.unlock();
+		}
 		if self.pointed == Some(id) {
 			self.pointed = None;
 			self.send(Command::PointerLeft);
@@ -824,6 +879,8 @@ delegate_noop!(State: WlShmPool);
 delegate_noop!(State: ignore WlShm);
 delegate_noop!(State: WpViewporter);
 delegate_noop!(State: WpViewport);
+delegate_noop!(State: ZwpPointerConstraintsV1);
+delegate_noop!(State: ZwpRelativePointerManagerV1);
 delegate_noop!(State: WpFractionalScaleManagerV1);
 delegate_noop!(State: XdgPositioner);
 delegate_noop!(State: ZxdgDecorationManagerV1);
@@ -838,6 +895,41 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
 		_: &Connection,
 		_: &QueueHandle<Self>,
 	) {
+	}
+}
+
+impl Dispatch<ZwpLockedPointerV1, ()> for State {
+	fn event(
+		state: &mut Self,
+		pointer: &ZwpLockedPointerV1,
+		event: zwp_locked_pointer_v1::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		let active = matches!(event, zwp_locked_pointer_v1::Event::Locked);
+		if let Some(lock) = state.lock.as_mut().filter(|lock| lock.pointer == *pointer) {
+			lock.active = active;
+			state.send(Command::PointerLocked(active));
+		}
+	}
+}
+
+impl Dispatch<ZwpRelativePointerV1, ()> for State {
+	fn event(
+		state: &mut Self,
+		_: &ZwpRelativePointerV1,
+		event: zwp_relative_pointer_v1::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event
+			&& state.lock.as_ref().is_some_and(|lock| lock.active)
+		{
+			let (dx, dy) = (fixed(dx), fixed(dy));
+			state.send(Command::Motion(Motion { dx, dy }));
+		}
 	}
 }
 

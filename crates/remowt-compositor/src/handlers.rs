@@ -42,14 +42,14 @@ use smithay::wayland::shell::xdg::{
 };
 use smithay::wayland::shm::{ShmHandler, ShmState, with_buffer_contents};
 use smithay::{
-	delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_fractional_scale, delegate_output, delegate_seat, delegate_shm,
+	delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_fractional_scale, delegate_output, delegate_pointer_constraints, delegate_relative_pointer, delegate_seat, delegate_shm,
 	delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
 };
 use tracing::debug;
 
+use crate::link::LinkId;
 use crate::rfb::Cursor;
 use crate::state::{ClientState, State};
-use crate::windows::prefer_scale;
 
 const MAX_CURSOR: i32 = 256;
 
@@ -163,10 +163,9 @@ impl State {
 	}
 
 	fn redescribe(&mut self, toplevel: &ToplevelSurface) {
-		if let Some(windows) = &mut self.windows
-			&& windows.id(toplevel.wl_surface()).is_some()
-		{
-			windows.describe(toplevel);
+		let windows = self.windows.as_ref();
+		if windows.is_some_and(|w| w.id(toplevel.wl_surface()).is_some()) {
+			self.describe(toplevel);
 		}
 	}
 
@@ -272,7 +271,6 @@ impl XdgShellHandler for State {
 
 	fn new_toplevel(&mut self, surface: ToplevelSurface) {
 		if let Some(windows) = &mut self.windows {
-			prefer_scale(surface.wl_surface(), windows.scale);
 			windows.add(surface.wl_surface().clone(), None);
 		}
 		let window = Window::new_wayland_window(surface);
@@ -297,7 +295,6 @@ impl XdgShellHandler for State {
 	fn new_popup(&mut self, surface: PopupSurface, _: PositionerState) {
 		self.unconstrain(&surface);
 		if let Some(windows) = &mut self.windows {
-			prefer_scale(surface.wl_surface(), windows.scale);
 			windows.add(surface.wl_surface().clone(), Some(surface.clone()));
 		}
 		if let Err(e) = self.popups.track_popup(PopupKind::Xdg(surface)) {
@@ -380,10 +377,8 @@ impl XdgShellHandler for State {
 	}
 
 	fn move_request(&mut self, surface: ToplevelSurface, _: WlSeat, _: Serial) {
-		if let Some(windows) = &self.windows
-			&& let Some(id) = windows.id(surface.wl_surface())
-		{
-			windows.event(Event::MoveWindow(id));
+		if let Some(windows) = &self.windows {
+			windows.dragged(surface.wl_surface(), Event::MoveWindow);
 		}
 	}
 
@@ -394,11 +389,11 @@ impl XdgShellHandler for State {
 		_: Serial,
 		edges: xdg_toplevel::ResizeEdge,
 	) {
-		if let Some(windows) = &self.windows
-			&& let Some(id) = windows.id(surface.wl_surface())
-		{
+		if let Some(windows) = &self.windows {
 			let edges = edges as u32 as u8;
-			windows.event(Event::ResizeWindow(Resize { id, edges }));
+			windows.dragged(surface.wl_surface(), |id| {
+				Event::ResizeWindow(Resize { id, edges })
+			});
 		}
 	}
 
@@ -517,7 +512,7 @@ impl DmabufHandler for State {
 }
 
 impl SelectionHandler for State {
-	type SelectionUserData = ();
+	type SelectionUserData = LinkId;
 
 	fn new_selection(
 		&mut self,
@@ -527,7 +522,7 @@ impl SelectionHandler for State {
 	) {
 		if let (SelectionTarget::Clipboard, Some(windows)) = (target, &self.windows) {
 			let types = source.map(|s| s.mime_types()).unwrap_or_default();
-			windows.event(Event::Clipboard(sane_types(types)));
+			windows.offer(sane_types(types));
 		}
 	}
 
@@ -537,10 +532,10 @@ impl SelectionHandler for State {
 		mime_type: String,
 		application: OwnedFd,
 		_: Seat<Self>,
-		(): &(),
+		from: &LinkId,
 	) {
 		if let (SelectionTarget::Clipboard, Some(windows)) = (target, &mut self.windows) {
-			windows.paste(mime_type, application);
+			windows.paste(*from, mime_type, application);
 		}
 	}
 }
@@ -557,7 +552,8 @@ impl OutputHandler for State {}
 
 impl FractionalScaleHandler for State {
 	fn new_fractional_scale(&mut self, surface: WlSurface) {
-		let scale = self.windows.as_ref().map_or(1.0, |windows| windows.scale);
+		let windows = self.windows.as_ref();
+		let scale = windows.map_or(1.0, |windows| windows.scale_of(&surface));
 		with_states(&surface, |states| {
 			with_fractional_scale(states, |fractional| fractional.set_preferred_scale(scale));
 		});
@@ -574,3 +570,5 @@ delegate_xdg_decoration!(State);
 delegate_viewporter!(State);
 delegate_fractional_scale!(State);
 delegate_dmabuf!(State);
+delegate_pointer_constraints!(State);
+delegate_relative_pointer!(State);

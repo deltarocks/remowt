@@ -22,9 +22,18 @@ pub struct Keyboard {
 	pub options: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+	#[default]
+	Vnc,
+	Windows,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Spec {
 	pub name: String,
+	#[serde(default)]
+	pub mode: Mode,
 	pub width: u16,
 	pub height: u16,
 	pub keyboard: Keyboard,
@@ -138,8 +147,11 @@ impl Place {
 		self.base.join(format!("{}.d", self.name))
 	}
 
-	pub fn vnc(&self) -> PathBuf {
-		self.dir().join("vnc")
+	pub fn viewers(&self, mode: Mode) -> PathBuf {
+		self.dir().join(match mode {
+			Mode::Vnc => "vnc",
+			Mode::Windows => "windows",
+		})
 	}
 
 	pub fn bus(&self) -> PathBuf {

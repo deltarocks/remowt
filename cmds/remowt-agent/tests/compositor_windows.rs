@@ -5,6 +5,7 @@ use display::{Compositor, DIALOG, Viewer, answer_later_then_yes, ask_twice, show
 
 #[path = "display/desktop.rs"]
 mod desktop;
+#[allow(dead_code)]
 mod display;
 
 #[test]

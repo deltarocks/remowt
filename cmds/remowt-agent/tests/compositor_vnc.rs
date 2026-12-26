@@ -4,6 +4,7 @@ use std::os::unix::net::UnixStream;
 
 use display::{Compositor, DIALOG, HEIGHT, Viewer, WIDTH, answer_later_then_yes, ask_twice, shows};
 
+#[allow(dead_code)]
 mod display;
 
 #[test]

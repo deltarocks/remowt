@@ -193,6 +193,10 @@ impl Motion {
 		self.committed.get_or_insert(now);
 	}
 
+	pub fn has_committed(&self) -> bool {
+		self.committed.is_some()
+	}
+
 	/// Starts over, except for the frames that are on their way.
 	pub fn resized(&mut self) {
 		*self = Self {

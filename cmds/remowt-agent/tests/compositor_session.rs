@@ -6,8 +6,12 @@ use nix::mount::{MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
 use nix::unistd::{getgid, getuid};
 use remowt_link_shared::generated::remowt::compositor::service::Error;
-use remowt_link_shared::generated::remowt::compositor::{Gpu, Session};
+use remowt_link_shared::generated::remowt::compositor::{Gpu, Mode, Session};
+use remowt_link_shared::window::{
+	Command as WindowCommand, Event, Message as _, Role, VERSIONS, send,
+};
 use session::{Agent, Runtime, STEP, kill, spec};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -275,4 +279,45 @@ async fn a_session_that_can_not_start_says_why() {
 		let refused = agent.compositor().ensure(wrong).await;
 		assert!(matches!(refused, Err(Error::BadSpec(_))), "{refused:?}");
 	}
+}
+
+#[tokio::test]
+async fn a_session_of_windows_takes_viewers_with_their_role() {
+	let runtime = Runtime::new();
+	let agent = Agent::start(runtime.path()).await;
+	let mut wanted = spec("one", SIZE);
+	wanted.mode = Mode::Windows;
+	assert_eq!(agent.ensure(wanted.clone()).await.spec, wanted);
+	let compositor = agent.compositor();
+	let remote = agent.rpc.remote(agent.address.clone());
+	for role in [Role::Lead, Role::Assist, Role::Watch] {
+		let (pipe, accept) = remote.pipe("viewer").await.expect("offered");
+		let attached = compositor
+			.attach_windows("one".to_owned(), role, pipe)
+			.await;
+		attached.expect("attached");
+		let mut stream = accept.accept().await.expect("a stream");
+		let mut hello = Vec::new();
+		send(&mut hello, &WindowCommand::Hello(VERSIONS)).expect("encoded");
+		stream.write_all(&hello).await.expect("written");
+		let mut len = [0; 4];
+		for greeting in ["hello", "cursor"] {
+			timeout(STEP, stream.read_exact(&mut len))
+				.await
+				.expect(greeting)
+				.expect("read");
+			let mut event = vec![0; u32::from_be_bytes(len) as usize];
+			stream.read_exact(&mut event).await.expect("read");
+			let event = Event::decode(event).expect("decoded");
+			assert_eq!(matches!(event, Event::Hello(_)), greeting == "hello");
+			assert_eq!(matches!(event, Event::Cursor(_)), greeting == "cursor");
+		}
+	}
+
+	let (pipe, _accept) = remote.pipe("viewer").await.expect("offered");
+	let refused = compositor.attach("one".to_owned(), pipe).await;
+	assert!(
+		matches!(refused, Err(Error::AttachFailed(_))),
+		"{refused:?}"
+	);
 }

@@ -26,6 +26,8 @@ const MAX_CUT_TEXT: u64 = 1 << 20;
 const ZRLE: i32 = 16;
 const CURSOR: i32 = -239;
 const QEMU_KEYS: i32 = -258;
+const QEMU_POINTER: i32 = -257;
+const NOT_MOVED: u16 = 0x7fff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ViewerId(u64);
@@ -38,6 +40,7 @@ pub struct Update {
 pub enum ToViewer {
 	Update(Update),
 	AcceptScanCodes,
+	Relative(bool),
 }
 
 pub enum FromViewer {
@@ -49,6 +52,7 @@ pub enum FromViewer {
 	WantsFrame {
 		whole: bool,
 	},
+	KnowsRelative,
 	Key {
 		key: u32,
 		down: bool,
@@ -59,6 +63,12 @@ pub enum FromViewer {
 		before: u8,
 		buttons: u8,
 	},
+}
+
+pub fn relative(x: u16, y: u16) -> Option<(f64, f64)> {
+	let moved = |value: u16| f64::from(value) - f64::from(NOT_MOVED);
+	let far = NOT_MOVED / 2;
+	(x > far && y > far).then(|| (moved(x), moved(y)))
 }
 
 type Events = EventSender<(ViewerId, FromViewer)>;
@@ -143,7 +153,7 @@ fn serve(
 		let stream = stream.try_clone()?;
 		let settings = settings.clone();
 		std::thread::spawn(move || {
-			if let Err(e) = write_updates(&stream, &updates, &settings) {
+			if let Err(e) = write_updates(&stream, &updates, &settings, size) {
 				debug!(?id, "sending to the viewer failed: {e}");
 			}
 			let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -216,6 +226,9 @@ impl<R: Read> Reader<'_, R> {
 				if encodings.contains(&QEMU_KEYS) {
 					let _ = self.to_viewer.send(ToViewer::AcceptScanCodes);
 				}
+				if encodings.contains(&QEMU_POINTER) {
+					return Ok(Some(FromViewer::KnowsRelative));
+				}
 			}
 			3 => {
 				let [incremental, ..] = read::<9>(&mut self.from)?;
@@ -273,6 +286,7 @@ fn write_updates(
 	mut stream: &UnixStream,
 	updates: &Receiver<ToViewer>,
 	settings: &Mutex<Settings>,
+	size: (u16, u16),
 ) -> io::Result<()> {
 	let mut encoder = Encoder::new();
 	for message in updates {
@@ -283,6 +297,11 @@ fn write_updates(
 			ToViewer::AcceptScanCodes => {
 				rects += 1;
 				rect_header(&mut body, [0; 4], QEMU_KEYS);
+			}
+			ToViewer::Relative(relative) => {
+				rects += 1;
+				let place = [u16::from(!relative), 0, size.0, size.1];
+				rect_header(&mut body, place, QEMU_POINTER);
 			}
 			ToViewer::Update(update) => {
 				if let Some(cursor) = update.cursor.filter(|_| settings.cursor) {

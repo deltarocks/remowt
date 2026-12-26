@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use remowt_link_shared::window::{
-	Command, Event, Frame, Patch, Rect as WireRect, Size, VERSIONS, Video as WireVideo, receive,
-	send,
+	Command, Event, Frame, Patch, Rect as WireRect, Role, Size, VERSIONS, Video as WireVideo,
+	receive, send,
 };
 use remowt_video::{CODEC, Encoder, Error};
 use smithay::reexports::calloop::channel::Sender as EventSender;
@@ -25,6 +25,13 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkId(u64);
+
+pub struct Joined {
+	pub to: Sender<ToLink>,
+	pub version: u16,
+	pub role: Role,
+	pub shows: Option<Vec<u32>>,
+}
 
 pub enum VideoPart {
 	/// The window has no video, or not anymore.
@@ -51,7 +58,7 @@ pub enum ToLink {
 }
 
 pub enum FromLink {
-	Joined(Sender<ToLink>),
+	Joined(Joined),
 	Command(Command),
 	Left,
 }
@@ -75,20 +82,26 @@ fn serve(stream: &UnixStream, id: LinkId, events: &Events) -> io::Result<()> {
 	stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
 	let mut reader = BufReader::new(stream);
 	send(&mut { stream }, &Event::Hello(VERSIONS))?;
-	let greeted = match receive(&mut reader)? {
-		Command::Hello(theirs) => VERSIONS.common(&theirs),
-		_ => Err(io::ErrorKind::InvalidData.into()),
+	let (mut role, mut shows) = (Role::Lead, None);
+	let greeted = loop {
+		match receive(&mut reader)? {
+			Command::Role(given) => role = given,
+			Command::Shows(windows) => shows = Some(windows),
+			Command::Hello(theirs) => break VERSIONS.common(&theirs),
+			_ => return Err(io::ErrorKind::InvalidData.into()),
+		}
 	};
-	match greeted {
-		Ok(version) => debug!(?id, version, "greeted a viewer"),
+	let version = match greeted {
+		Ok(version) => version,
 		Err(e) => {
 			warn!("a viewer can't be served: {e}");
 			return Ok(());
 		}
-	}
+	};
+	debug!(?id, version, ?role, "greeted a viewer");
 	stream.set_read_timeout(None)?;
 
-	let (to_link, outgoing) = channel();
+	let (to, outgoing) = channel();
 	let writer = {
 		let stream = stream.try_clone()?;
 		std::thread::spawn(move || {
@@ -99,7 +112,13 @@ fn serve(stream: &UnixStream, id: LinkId, events: &Events) -> io::Result<()> {
 		})
 	};
 	let gone = |_| io::Error::other("the compositor is gone");
-	events.send((id, FromLink::Joined(to_link))).map_err(gone)?;
+	let joined = Joined {
+		to,
+		version,
+		role,
+		shows,
+	};
+	events.send((id, FromLink::Joined(joined))).map_err(gone)?;
 	let result = loop {
 		match receive(&mut reader) {
 			Ok(command) => events

@@ -1,5 +1,6 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
 import { lengthPrefixed, Rpc } from '@deltarocks/bifrostlink';
+import { Input } from '@deltarocks/bifrostlink/pds';
 import { connect, TRUSTED } from '@deltarocks/bifrostlink/hello';
 import { type Address, addressCodec, rpcOptions, USER } from './address.ts';
 import { remowt } from './generated/mod.ts';
@@ -383,6 +384,55 @@ Deno.test({
 			await using link = await overStdio(env);
 			await new remowt.compositor.Service.Client(link.rpc.remote(link.agent))
 				.stop({ name: spec.name });
+			await Deno.remove(runtime, { recursive: true });
+		}
+	},
+});
+
+Deno.test({
+	name: 'a session of windows greets its viewers',
+	ignore: Deno.build.os !== 'linux',
+	async fn() {
+		const runtime = await Deno.makeTempDir();
+		try {
+			await using link = await overStdio({ XDG_RUNTIME_DIR: runtime });
+			const remote = link.rpc.remote(link.agent);
+			const compositor = new remowt.compositor.Service.Client(remote);
+			const name = 'windows';
+			await compositor.ensure({
+				spec: {
+					name,
+					mode: { kind: 'windows' },
+					size: { width: 640, height: 480 },
+					keyboard: {
+						rules: null,
+						model: null,
+						layout: null,
+						variant: null,
+						options: null,
+					},
+					gpu: { kind: 'none' },
+				},
+			});
+			try {
+				for (const kind of ['lead', 'watch'] as const) {
+					const [tunnel, accept] = await remote.pipe(kind);
+					await compositor.attach_windows({ name, role: { kind }, tunnel });
+					const port = lengthPrefixed(await accept.accept());
+					const reader = port.readable.getReader();
+					const { value } = await reader.read();
+					const hello = remowt.window.Event.deserialize(new Input(value!));
+					assertEquals(hello, {
+						kind: 'hello',
+						value: { oldest: 4, newest: 5 },
+					});
+					await port.writable.close();
+					await reader.cancel();
+				}
+			} finally {
+				await compositor.stop({ name });
+			}
+		} finally {
 			await Deno.remove(runtime, { recursive: true });
 		}
 	},

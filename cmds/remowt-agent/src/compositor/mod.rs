@@ -13,8 +13,9 @@ use remowt_link_shared::generated::remowt::compositor::{
 };
 use remowt_link_shared::generated::remowt::subprocess::EnvVar;
 use remowt_link_shared::pipe::Pipe;
+use remowt_link_shared::window::{Command as WindowCommand, Role, send};
 use remowt_link_shared::{Address, BifConfig};
-use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::time::{Instant, sleep, timeout};
@@ -79,7 +80,7 @@ fn place(name: &str) -> Result<Place, Error> {
 fn wanted(spec: SessionSpec) -> Result<Spec, Error> {
 	let SessionSpec {
 		name,
-		mode: Mode::Vnc,
+		mode,
 		size: ScreenSize { width, height },
 		keyboard,
 		gpu,
@@ -100,6 +101,10 @@ fn wanted(spec: SessionSpec) -> Result<Spec, Error> {
 	};
 	Ok(Spec {
 		name,
+		mode: match mode {
+			Mode::Vnc => place::Mode::Vnc,
+			Mode::Windows => place::Mode::Windows,
+		},
 		width,
 		height,
 		keyboard: place::Keyboard {
@@ -130,7 +135,10 @@ fn session(running: Running) -> Result<Session, Error> {
 	Ok(Session {
 		spec: SessionSpec {
 			name: spec.name,
-			mode: Mode::Vnc,
+			mode: match spec.mode {
+				place::Mode::Vnc => Mode::Vnc,
+				place::Mode::Windows => Mode::Windows,
+			},
 			size: ScreenSize {
 				width: spec.width,
 				height: spec.height,
@@ -208,14 +216,27 @@ impl Compositor {
 		}
 	}
 
-	async fn attach(&self, name: String, tunnel: Pipe) -> Result<(), Error> {
+	async fn attach(
+		&self,
+		name: String,
+		mode: place::Mode,
+		greeting: &[u8],
+		tunnel: Pipe,
+	) -> Result<(), Error> {
 		let place = place(&name)?;
-		if place.running().map_err(io_failed)?.is_none() {
+		let Some(running) = place.running().map_err(io_failed)? else {
 			return Err(NotRunning { name }.into());
+		};
+		if running.spec.mode != mode {
+			return Err(attach_failed(io::Error::other(format!(
+				"the mode of the session is {:?}",
+				running.spec.mode
+			))));
 		}
-		let mut viewer = UnixStream::connect(place.vnc())
+		let mut viewer = UnixStream::connect(place.viewers(mode))
 			.await
 			.map_err(attach_failed)?;
+		viewer.write_all(greeting).await.map_err(attach_failed)?;
 		let mut stream = tunnel
 			.connect()
 			.await
@@ -254,7 +275,19 @@ impl service::Server<BifConfig> for Compositor {
 	}
 
 	async fn attach(&self, _from: Address, name: String, tunnel: Pipe) -> Result<(), Error> {
-		Compositor::attach(self, name, tunnel).await
+		Compositor::attach(self, name, place::Mode::Vnc, &[], tunnel).await
+	}
+
+	async fn attach_windows(
+		&self,
+		_from: Address,
+		name: String,
+		role: Role,
+		tunnel: Pipe,
+	) -> Result<(), Error> {
+		let mut greeting = Vec::new();
+		send(&mut greeting, &WindowCommand::Role(role)).map_err(attach_failed)?;
+		Compositor::attach(self, name, place::Mode::Windows, &greeting, tunnel).await
 	}
 
 	async fn status(&self, _from: Address, name: String) -> Result<Option<Session>, Error> {

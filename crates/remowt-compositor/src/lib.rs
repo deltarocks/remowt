@@ -12,6 +12,7 @@ use crate::gpu::Gpu;
 use crate::state::State;
 
 mod amdgpu;
+mod constraint;
 mod gpu;
 mod handlers;
 mod input;
@@ -20,6 +21,7 @@ mod link;
 mod motion;
 mod renderer;
 mod rfb;
+mod sharing;
 mod socket;
 mod state;
 mod stream;
@@ -142,6 +144,7 @@ pub fn run(opts: &Opts) -> anyhow::Result<()> {
 	}
 
 	event_loop.run(None::<Duration>, &mut state, |state| {
+		state.update_constraint();
 		let _ = state.display.flush_clients();
 	})?;
 	Ok(())

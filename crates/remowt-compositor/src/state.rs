@@ -21,11 +21,13 @@ use smithay::reexports::pixman::Image;
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Display, DisplayHandle};
-use smithay::utils::{SERIAL_COUNTER, Transform};
+use smithay::utils::{Logical, Point, SERIAL_COUNTER, Transform};
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufState};
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::output::OutputManagerState;
+use smithay::wayland::pointer_constraints::PointerConstraintsState;
+use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
@@ -35,7 +37,7 @@ use smithay::wayland::viewporter::ViewporterState;
 use tracing::{error, info, warn};
 
 use crate::gpu::Gpu;
-use crate::keymap::add_keyboard;
+use crate::keymap::{add_keyboard, keymap_text};
 use crate::renderer::CpuRenderer;
 use crate::rfb::{Cursor, Rect, ToViewer, Update, ViewerId};
 use crate::windows::Windows;
@@ -61,13 +63,15 @@ pub struct Viewer {
 	pub wants_frame: bool,
 	pub damage: Vec<Rect>,
 	pub cursor_changed: bool,
+	pub knows_relative: bool,
+	pub at: Option<(u16, u16)>,
 }
 
 pub struct State {
 	pub handle: LoopHandle<'static, State>,
 	pub display: DisplayHandle,
 	pub socket_name: OsString,
-	started: Instant,
+	pub started: Instant,
 
 	pub compositor: CompositorState,
 	pub xdg_shell: XdgShellState,
@@ -79,6 +83,8 @@ pub struct State {
 	_viewporter: ViewporterState,
 	pub dmabuf: DmabufState,
 	_fractional: FractionalScaleManagerState,
+	_constraints: PointerConstraintsState,
+	_relative_pointers: RelativePointerManagerState,
 
 	pub seat: Seat<State>,
 	pub space: Space<Window>,
@@ -96,6 +102,9 @@ pub struct State {
 	pub cursor: Arc<Cursor>,
 	pub cursor_surface: Option<WlSurface>,
 	pub size: (u16, u16),
+	pub pointer_origin: Point<f64, Logical>,
+	pub relative: bool,
+	pub keymap: String,
 }
 
 impl State {
@@ -175,7 +184,7 @@ impl State {
 		}
 		let framebuffer = renderer.create_buffer(Fourcc::Xrgb8888, (width, height).into())?;
 
-		Ok(Self {
+		let mut state = Self {
 			handle,
 			socket_name,
 			started: Instant::now(),
@@ -189,6 +198,8 @@ impl State {
 			_viewporter: ViewporterState::new::<State>(&dh),
 			dmabuf,
 			_fractional: FractionalScaleManagerState::new::<State>(&dh),
+			_constraints: PointerConstraintsState::new::<State>(&dh),
+			_relative_pointers: RelativePointerManagerState::new::<State>(&dh),
 			display: dh,
 			seat,
 			space,
@@ -204,7 +215,12 @@ impl State {
 			cursor: Arc::new(Cursor::arrow()),
 			cursor_surface: None,
 			size,
-		})
+			pointer_origin: (0.0, 0.0).into(),
+			relative: false,
+			keymap: String::new(),
+		};
+		state.keymap = keymap_text(&mut state);
+		Ok(state)
 	}
 
 	pub fn pending_frame(&self) -> bool {
@@ -250,7 +266,8 @@ impl State {
 				(false, _) => FRAME_UNWATCHED,
 				(true, true) => FRAME,
 				(true, false) => {
-					not_before = windows.settles_at();
+					let next = [windows.settles_at(), windows.next_unseen()];
+					not_before = next.into_iter().flatten().min();
 					if not_before.is_none() {
 						return;
 					}

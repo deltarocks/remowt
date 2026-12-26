@@ -19,7 +19,7 @@ use tracing::{debug, warn};
 use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, Value};
 
-use super::place::{Place, Running, Spec};
+use super::place::{Mode, Place, Running, Spec};
 
 const STEP: Duration = Duration::from_secs(10);
 const LOG_TAIL: usize = 5;
@@ -152,8 +152,11 @@ async fn start(place: &Place, spec: Spec, unit: Option<String>) -> anyhow::Resul
 		.arg0("remowt-agent")
 		.args(["compositor", "--gpu", &spec.gpu, "--size"])
 		.arg(format!("{}x{}", spec.width, spec.height))
-		.arg("--vnc")
-		.arg(place.vnc())
+		.arg(match spec.mode {
+			Mode::Vnc => "--vnc",
+			Mode::Windows => "--windows",
+		})
+		.arg(place.viewers(spec.mode))
 		.env("XDG_RUNTIME_DIR", place.dir());
 	for (key, value) in layout {
 		match value {

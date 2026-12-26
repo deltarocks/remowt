@@ -59,4 +59,8 @@ nix = { workspace = true, features = ["mount", "sched"] }
 remowt-video.workspace = true
 remowt-viewer.workspace = true
 wayland-client.workspace = true
-wayland-protocols = { workspace = true, features = ["client", "staging"] }
+wayland-protocols = { workspace = true, features = [
+	"client",
+	"staging",
+	"unstable",
+] }

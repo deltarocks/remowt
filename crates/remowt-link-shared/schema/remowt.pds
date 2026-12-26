@@ -702,6 +702,8 @@ namespace(remowt) {
 			export;
 		} => union(Tag: u8) {
 			variant(vnc, match: 0);
+
+			variant(windows, match: 1);
 		};
 
 		def(ScreenSize) {
@@ -769,6 +771,12 @@ namespace(remowt) {
 			};
 
 			request(list, id: 5) {} => array(Count: varu64) => Session;
+
+			request(attach_windows, id: 6) {
+				field(name) => text;
+				field(role) => window::Role;
+				field(tunnel) => pipe;
+			};
 		};
 	};
 
@@ -900,6 +908,30 @@ namespace(remowt) {
 			field(newest) => u16be;
 		};
 
+		def(Lead) {
+			export;
+		} => container {
+			field(id) => u32be;
+			field(leads) => bool;
+		};
+
+		def(PointerMode) {
+			export;
+		} => union(Tag: u8) {
+			variant(free, match: 0);
+
+			variant(confined, match: 1);
+
+			variant(locked, match: 2);
+		};
+
+		def(PointerModeOf) {
+			export;
+		} => container {
+			field(id) => u32be;
+			field(mode) => PointerMode;
+		};
+
 		def(Event) {
 			export;
 		} => union(Tag: u8) {
@@ -928,6 +960,12 @@ namespace(remowt) {
 			variant(clipboard_wanted, match: 11) => ClipboardRequest;
 
 			variant(clipboard_content, match: 12) => ClipboardContent;
+
+			variant(leads, match: 13) => Lead;
+
+			variant(popup_placed, match: 14) => Placed;
+
+			variant(pointer_mode, match: 15) => PointerModeOf;
 		};
 
 		def(Configure) {
@@ -985,6 +1023,27 @@ namespace(remowt) {
 			field(layout) => u32be;
 		};
 
+		def(Motion) {
+			export;
+		} => container {
+			field(dx) => i32be;
+			field(dy) => i32be;
+		};
+
+		def(Role) {
+			export;
+		} => union(Tag: u8) {
+			variant(lead, match: 0);
+
+			variant(assist, match: 1);
+
+			variant(watch, match: 2);
+		};
+
+		def(Shows) {
+			export;
+		} => array(Count: varu64) => u32be;
+
 		def(Command) {
 			export;
 		} => union(Tag: u8) {
@@ -1027,6 +1086,14 @@ namespace(remowt) {
 			variant(clipboard_content, match: 18) => ClipboardContent;
 
 			variant(codecs, match: 19) => texts;
+
+			variant(role, match: 20) => Role;
+
+			variant(motion, match: 21) => Motion;
+
+			variant(pointer_locked, match: 22) => bool;
+
+			variant(shows, match: 23) => Shows;
 		};
 	};
 };

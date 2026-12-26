@@ -1,7 +1,7 @@
 use std::io;
 use std::path::Path;
 
-use smithay::input::keyboard::XkbConfig;
+use smithay::input::keyboard::{XkbConfig, xkb};
 use smithay::input::{Seat, keyboard::KeyboardHandle};
 use tracing::info;
 
@@ -46,6 +46,17 @@ pub fn add_keyboard(seat: &mut Seat<State>) -> anyhow::Result<KeyboardHandle<Sta
 		}
 	}
 	keyboard.map_err(|e| anyhow::anyhow!("loading the built-in keyboard layout: {e}"))
+}
+
+pub fn keymap_text(state: &mut State) -> String {
+	let Some(keyboard) = state.seat.get_keyboard() else {
+		return String::new();
+	};
+	keyboard.with_xkb_state(state, |context| {
+		let xkb = context.xkb().lock().expect("not poisoned");
+		let keymap = unsafe { xkb.keymap() };
+		keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+	})
 }
 
 fn unpack(dir: &Path) -> io::Result<()> {

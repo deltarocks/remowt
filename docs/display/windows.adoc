@@ -25,7 +25,7 @@ remowt-viewer /tmp/windows.sock --host builder
 ----
 
 Started this way, applications outlive the viewer. When a viewer connects again
-it gets all windows, and a new viewer replaces the current one.
+it gets all windows. Several viewers can be connected at once.
 
 == On The Desktop
 
@@ -38,6 +38,40 @@ it gets all windows, and a new viewer replaces the current one.
 * The keyboard layout is the local one, and follows when it is switched.
 * Moving, resizing, maximizing and closing work from the desktop and from the
   application.
+
+* Applications can lock the pointer, as games do, while their window has the
+  keyboard. The desktop decides how the user gets it back. It has to support
+  `zwp_pointer_constraints_v1` and `zwp_relative_pointer_manager_v1`.
+
+== Several Viewers
+
+Viewers learn of all windows. What they may do with them depends on their role, which
+they get from `attach_windows` of a xref:compositor.adoc#_sessions[session]:
+
+[cols="1,3"]
+|===
+|Role |May
+
+|`lead` |Use windows and decide their size. Viewers that connect to the socket on their own have this role
+|`assist` |Use windows, but never decide their size. For programs that help the user
+|`watch` |Only look
+|===
+
+Size:: Each window has the size and the scale that its leader wants, which is
+the viewer with the role `lead` that last clicked, scrolled or typed in it. The
+others get it in that size. When the leader leaves, another viewer with that role that
+shows the window follows. A window that nobody leads has the size that the application chose.
+Keyboard:: Keys go to the window that their viewer has focused, with the
+layout of that viewer. When another viewer begins to type, the keys that the one
+before held are released.
+Pointer:: One viewer has it at a time. Another gets it by clicking or scrolling, or by
+moving after it rested for a second, but not while a button is held or the
+pointer is locked. Only `lead` can then take it, from `assist`.
+Clipboard:: What an application copies is offered to the viewer that typed last,
+and a paste asks that viewer.
+Frames:: Each viewer gets them as fast as it shows them, and only of the windows that it
+shows. Each has videos of its own, which are encoded separately. An application whose
+window nobody shows is asked to draw once a second.
 
 == Video
 
@@ -134,6 +168,22 @@ and gets exact frames from then on.
 Clipboard:: Each side tells the other the types of its `clipboard`. A paste sends
 `clipboard_wanted` with a number and a type, and the other side answers with
 `clipboard_content` of the same number, the last one empty.
+Several viewers:: Every viewer answers each `toplevel` and `popup`, but the
+compositor uses only the answers of the leader. `leads` tells a viewer that it leads a
+window, or doesn't anymore. The others learn from `popup_placed` where a popup is.
+Pointer lock:: `pointer_mode` tells the viewer that has the pointer what the
+application wants. For `locked`, the viewer locks its own pointer, says so with
+`pointer_locked`, and sends `motion` from then on. It also says when it lost the lock.
+Until it has it, the application gets the pointer as usual. `confined` needs no
+answer, since the compositor keeps the pointer in the window.
+Shown windows:: `shows` lists the toplevels that the viewer shows, and with them their
+popups. A viewer that never sends it shows all of them, also new ones. Sent before
+`hello`, it also keeps out the first frames.
+Role:: The agent sends `role` before the viewer's `hello`. Later ones change the role,
+so that whoever passes on the messages of a viewer that isn't trusted has to drop
+those that come from it.
+Keyboard layout:: A viewer that never sends `keymap` types with the layout of the
+compositor.
 Sizes:: `size` is in logical pixels and `pixels` in those of the screen.
 Positions are fixed-point with 8 fractional bits, scales are in 120ths.
 
@@ -144,6 +194,7 @@ A remote application can open windows and draw anything in them. It can't:
 * read the keyboard or the pointer outside its windows,
 * read or replace the clipboard without the user's consent,
 * see other windows or the screen,
+* keep the pointer after the user went to another window,
 * hide its title: when it asks for fullscreen nothing happens, since that would
   let it imitate the desktop, including a remowt prompt.
 

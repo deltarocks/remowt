@@ -1,19 +1,13 @@
-use std::collections::BTreeSet;
-use std::os::fd::OwnedFd;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use nix::fcntl::OFlag;
-use nix::unistd::pipe2;
-use remowt_link_shared::clipboard::{Transfers, sane_types, send_content};
+use remowt_link_shared::clipboard::Transfers;
 use remowt_link_shared::window::{
-	ClipboardContent, ClipboardRequest, Command, Configure, Cursor as WireCursor, Event,
-	FIXED_UNIT, MAX_VIDEOS, Popup, Rect as WireRect, SCALE_UNIT, Size as WireSize, Toplevel, Wish,
-	WishFor,
+	Configure, Cursor as WireCursor, Event, Lead, Locks, MAX_VIDEOS, Placed, PointerMode, Popup,
+	Rect as WireRect, Role, SHARED_SINCE, Size as WireSize, Toplevel, Wish, WishFor,
 };
-use remowt_video::CODEC;
 use smithay::backend::allocator::Fourcc;
-use smithay::backend::input::{Axis, AxisSource, ButtonState};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::surface::{
@@ -21,37 +15,31 @@ use smithay::backend::renderer::element::surface::{
 };
 use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::backend::renderer::{Bind as _, Offscreen as _};
-use smithay::desktop::utils::{send_frames_surface_tree, under_from_surface_tree};
-use smithay::desktop::{PopupKind, PopupManager, WindowSurfaceType, find_popup_root_surface};
-use smithay::input::keyboard::Layout;
-use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
+use smithay::desktop::utils::send_frames_surface_tree;
+use smithay::desktop::{PopupKind, find_popup_root_surface};
 use smithay::output::{Output, Scale as OutputScale};
 use smithay::reexports::pixman::Image;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as Xdg;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Size, Transform};
+use smithay::utils::{Logical, Physical, Point, Rectangle, Size, Transform};
 use smithay::wayland::compositor::{
-	TraversalAction, send_surface_state, with_states, with_surface_tree_downward,
+	TraversalAction, get_parent, send_surface_state, with_states, with_surface_tree_downward,
 };
 use smithay::wayland::fractional_scale::with_fractional_scale;
-use smithay::wayland::selection::data_device::{
-	clear_data_device_selection, current_data_device_selection_userdata,
-	request_data_device_client_selection, set_data_device_selection,
-};
 use smithay::wayland::shell::xdg::{
 	PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgToplevelSurfaceData,
 };
-use tracing::{debug, error, warn};
+use tracing::{debug, error};
 
-use crate::link::{Drawing, FromLink, LinkId, ToLink, VideoPart};
+use crate::link::{Drawing, Joined, LinkId, ToLink, VideoPart};
 use crate::motion::{Motion, Plan};
 use crate::renderer::CpuRenderer;
 use crate::rfb::{Cursor, Rect};
 use crate::state::State;
 
-const MAX_SIDE: i32 = 16384;
-const LOCK: u32 = 1 << 1;
-const NUM_LOCK: u32 = 1 << 4;
+pub const MAX_SIDE: i32 = 16384;
+const MAX_DAMAGE: usize = 24;
+const UNSEEN: Duration = Duration::from_secs(1);
 
 struct Drawn {
 	framebuffer: Image<'static, 'static>,
@@ -61,169 +49,344 @@ struct Drawn {
 	fresh: bool,
 }
 
-struct PopupView {
-	surface: PopupSurface,
-	grab: bool,
-	repositioned: Option<u32>,
+impl Drawn {
+	fn whole(&self) -> Rect {
+		Rect::all((self.pixels.w as u16, self.pixels.h as u16))
+	}
 }
 
-struct View {
-	id: u32,
-	surface: WlSurface,
-	popup: Option<PopupView>,
+pub struct PopupView {
+	pub surface: PopupSurface,
+	grab: bool,
+	pub repositioned: Option<u32>,
+}
+
+pub struct View {
+	pub id: u32,
+	pub surface: WlSurface,
+	pub popup: Option<PopupView>,
 	described: Option<Toplevel>,
 	announced: bool,
 	wishes: Vec<Wish>,
 	dirty: bool,
-	motion: Motion,
 	drawn: Option<Drawn>,
+	pub leader: Option<LinkId>,
+	scale: f64,
+	asked: Instant,
 }
 
 impl View {
-	fn ready(&self) -> bool {
-		self.wanted() && (self.dirty || self.motion.has_inexact())
-	}
-
-	fn wanted(&self) -> bool {
-		self.announced && self.motion.has_room()
-	}
-
-	fn settles_at(&self) -> Option<Instant> {
-		self.motion
-			.settles_at()
-			.filter(|_| self.wanted() && !self.dirty)
-	}
-
 	fn forget(&mut self) {
 		self.described = None;
 		self.announced = false;
-		self.motion = Motion::default();
 		self.drawn = None;
 		self.dirty = true;
 	}
 }
 
-pub struct Windows {
-	link: Option<(LinkId, Sender<ToLink>)>,
-	next: u32,
-	views: Vec<View>,
-	pub scale: f64,
-	keys: BTreeSet<u32>,
-	buttons: BTreeSet<u32>,
-	transfers: Transfers,
+#[derive(Default)]
+pub struct Shown {
+	pub motion: Motion,
+	damage: Vec<Rect>,
+	pub configure: Option<Configure>,
+	visible: bool,
+}
+
+impl Shown {
+	fn show(&mut self, visible: bool, drawn: Option<&Drawn>) {
+		if self.visible == visible {
+			return;
+		}
+		self.visible = visible;
+		self.motion = Motion::default();
+		self.damage.clear();
+		if visible {
+			self.damage.extend(drawn.map(Drawn::whole));
+		}
+	}
+
+	fn has_room(&self) -> bool {
+		self.visible && self.motion.has_room()
+	}
+
+	fn waits(&self) -> bool {
+		!self.damage.is_empty() || self.motion.has_inexact() || self.motion.has_committed()
+	}
+
+	fn damaged(&mut self, rects: &[Rect]) {
+		if !self.visible {
+			return;
+		}
+		self.damage.extend(rects);
+		if self.damage.len() > MAX_DAMAGE {
+			let all = self.damage.drain(..).reduce(Rect::union);
+			self.damage.extend(all);
+		}
+	}
+}
+
+pub struct Link {
+	pub id: LinkId,
+	pub to: Sender<ToLink>,
+	pub version: u16,
+	pub role: Role,
 	/// Whether the viewer decodes the videos made here.
-	video: bool,
+	pub video: bool,
+	pub scale: Option<f64>,
+	pub keymap: Option<String>,
+	pub locks: Option<Locks>,
+	pub focus: Option<u32>,
+	pub at: Option<(u32, Point<f64, Logical>)>,
+	pub clipboard: Vec<String>,
+	pub clipboard_changed: bool,
+	pub transfers: Transfers,
+	pub keys: BTreeSet<u32>,
+	pub buttons: BTreeSet<u32>,
+	pub captured: bool,
+	pub shown: HashMap<u32, Shown>,
+	pub shows: Option<HashSet<u32>>,
+}
+
+impl Link {
+	fn new(id: LinkId, joined: Joined) -> Self {
+		Self {
+			id,
+			to: joined.to,
+			version: joined.version,
+			role: joined.role,
+			video: false,
+			scale: None,
+			keymap: None,
+			locks: None,
+			focus: None,
+			at: None,
+			clipboard: Vec::new(),
+			clipboard_changed: false,
+			transfers: Transfers::default(),
+			keys: BTreeSet::new(),
+			buttons: BTreeSet::new(),
+			captured: false,
+			shown: HashMap::new(),
+			shows: joined.shows.map(HashSet::from_iter),
+		}
+	}
+
+	pub fn shows(&self, toplevel: u32) -> bool {
+		let listed = |shows: &HashSet<u32>| shows.contains(&toplevel);
+		self.shows.as_ref().is_none_or(listed)
+	}
+
+	pub fn leads(&self, toplevel: u32) -> bool {
+		self.role == Role::Lead && self.shows(toplevel)
+	}
+
+	pub fn event(&self, event: Event) {
+		let since = match event {
+			Event::Leads(_) | Event::PopupPlaced(_) | Event::PointerMode(_) => SHARED_SINCE,
+			_ => 0,
+		};
+		if self.version >= since {
+			let _ = self.to.send(ToLink::Event(event));
+		}
+	}
+
+	fn update(&mut self, view: &View) {
+		let Some(drawn) = &view.drawn else {
+			return;
+		};
+		let videos = self.shown.values().filter(|s| s.motion.is_video()).count();
+		let Some(shown) = self.shown.get_mut(&view.id) else {
+			return;
+		};
+		if !shown.has_room() || !shown.waits() {
+			return;
+		}
+		let video = self.video && (shown.motion.is_video() || videos < MAX_VIDEOS);
+		let limit = (drawn.pixels.w as u16, drawn.pixels.h as u16);
+		let mut plan = Plan::default();
+		if !shown.damage.is_empty() || shown.motion.has_committed() {
+			let damage = std::mem::take(&mut shown.damage);
+			plan = shown.motion.drew(Instant::now(), damage, limit, video);
+		}
+		plan.exact.extend(shown.motion.sharpen());
+		if plan != Plan::default() {
+			let drawing = drawing(view.id, drawn, plan, &mut shown.motion);
+			let _ = self.to.send(ToLink::Draw(drawing));
+		}
+	}
+}
+
+fn drawing(id: u32, drawn: &Drawn, plan: Plan, motion: &mut Motion) -> Drawing {
+	let stride = drawn.framebuffer.stride() / 4;
+	let (width, height) = (drawn.pixels.w as u32, drawn.pixels.h as u32);
+	// SAFETY: the image owns `stride * height` pixels, and nothing draws to it here.
+	let contents =
+		unsafe { std::slice::from_raw_parts(drawn.framebuffer.data(), stride * height as usize) };
+	motion.sent(Instant::now(), plan.video.is_some(), &plan.exact);
+	Drawing {
+		id,
+		size: drawn.size.clone(),
+		pixels: WireSize { width, height },
+		video: match plan.video {
+			Some(video) => VideoPart::Encode {
+				content: video.rect.copy(contents, stride),
+				video,
+			},
+			None if motion.is_video() => VideoPart::Unchanged,
+			None => VideoPart::None,
+		},
+		patches: plan
+			.exact
+			.into_iter()
+			.map(|rect| (rect, rect.copy(contents, stride)))
+			.collect(),
+		feedback: motion.feedback.clone(),
+	}
+}
+
+pub struct Windows {
+	pub links: Vec<Link>,
+	next: u32,
+	pub views: Vec<View>,
+	scale: f64,
+	pub typing: Option<LinkId>,
+	pub pointing: Option<LinkId>,
+	pub pointed_at: Instant,
+	pub pointer_mode: Option<(LinkId, u32, PointerMode)>,
+	pub keymap: Option<String>,
 }
 
 impl Windows {
 	pub fn new() -> Self {
 		Self {
-			link: None,
+			links: Vec::new(),
 			next: 1,
 			views: Vec::new(),
 			scale: 1.0,
-			keys: BTreeSet::new(),
-			buttons: BTreeSet::new(),
-			transfers: Transfers::default(),
-			video: false,
+			typing: None,
+			pointing: None,
+			pointed_at: Instant::now(),
+			pointer_mode: None,
+			keymap: None,
 		}
 	}
 
-	pub fn paste(&mut self, mime_type: String, application: OwnedFd) {
-		if self.link.is_some()
-			&& let Some(transfer) = self.transfers.start(application)
-		{
-			self.event(Event::ClipboardWanted(ClipboardRequest {
-				transfer,
-				mime_type,
-			}));
-		}
+	pub fn link(&self, id: LinkId) -> Option<&Link> {
+		self.links.iter().find(|link| link.id == id)
+	}
+
+	pub fn link_mut(&mut self, id: LinkId) -> Option<&mut Link> {
+		self.links.iter_mut().find(|link| link.id == id)
 	}
 
 	pub fn watched(&self) -> bool {
-		self.link.is_some()
+		!self.links.is_empty()
+	}
+
+	fn is_ready(&self, view: &View) -> bool {
+		view.announced
+			&& self.links.iter().any(|link| {
+				link.shown
+					.get(&view.id)
+					.is_some_and(|shown| shown.has_room() && (view.dirty || shown.waits()))
+			})
 	}
 
 	pub fn has_ready(&self) -> bool {
-		self.views.iter().any(View::ready)
+		self.views.iter().any(|view| self.is_ready(view))
 	}
 
 	/// When a video has stood still for long enough, if nothing changes until then.
 	pub fn settles_at(&self) -> Option<Instant> {
-		self.views.iter().filter_map(View::settles_at).min()
+		let quiet = self.views.iter().filter(|v| v.announced && !v.dirty);
+		quiet
+			.flat_map(|view| {
+				self.links
+					.iter()
+					.filter_map(|link| link.shown.get(&view.id))
+					.filter(|shown| shown.has_room() && !shown.waits())
+					.filter_map(|shown| shown.motion.settles_at())
+			})
+			.min()
 	}
 
-	fn send(&self, message: ToLink) {
-		if let Some((_, link)) = &self.link {
-			let _ = link.send(message);
+	fn is_visible(&self, view: &View) -> bool {
+		let mut shown = self
+			.links
+			.iter()
+			.filter_map(|link| link.shown.get(&view.id));
+		shown.any(|shown| shown.visible)
+	}
+
+	pub fn next_unseen(&self) -> Option<Instant> {
+		let unseen = self.views.iter().filter(|view| !self.is_visible(view));
+		unseen.map(|view| view.asked + UNSEEN).min()
+	}
+
+	fn event(&self, event: Event) {
+		for link in &self.links {
+			link.event(event.clone());
 		}
 	}
 
-	fn draw(&self, id: u32, drawn: &Drawn, plan: Plan, motion: &mut Motion) {
-		let stride = drawn.framebuffer.stride() / 4;
-		let (width, height) = (drawn.pixels.w as u32, drawn.pixels.h as u32);
-		// SAFETY: the image owns `stride * height` pixels, and nothing draws to it here.
-		let contents = unsafe {
-			std::slice::from_raw_parts(drawn.framebuffer.data(), stride * height as usize)
-		};
-		motion.sent(Instant::now(), plan.video.is_some(), &plan.exact);
-		self.send(ToLink::Draw(Drawing {
-			id,
-			size: drawn.size.clone(),
-			pixels: WireSize { width, height },
-			video: match plan.video {
-				Some(video) => VideoPart::Encode {
-					content: video.rect.copy(contents, stride),
-					video,
-				},
-				None if motion.is_video() => VideoPart::Unchanged,
-				None => VideoPart::None,
-			},
-			patches: plan
-				.exact
-				.into_iter()
-				.map(|rect| (rect, rect.copy(contents, stride)))
-				.collect(),
-			feedback: motion.feedback.clone(),
-		}));
-	}
-
-	pub fn event(&self, event: Event) {
-		self.send(ToLink::Event(event));
-	}
-
 	pub fn cursor(&self, cursor: &Cursor) {
-		self.event(Event::Cursor(WireCursor {
-			width: cursor.width,
-			height: cursor.height,
-			hotspot_x: cursor.hotspot.0,
-			hotspot_y: cursor.hotspot.1,
-			data: cursor
-				.pixels
-				.iter()
-				.flat_map(|p| p.to_le_bytes())
-				.collect::<Vec<u8>>(),
-		}));
+		self.event(cursor_event(cursor));
 	}
 
-	fn view(&mut self, surface: &WlSurface) -> Option<&mut View> {
-		self.views.iter_mut().find(|v| v.surface == *surface)
-	}
-
-	fn by_id(&self, id: u32) -> Option<&View> {
+	pub fn view(&self, id: u32) -> Option<&View> {
 		self.views.iter().find(|v| v.id == id)
 	}
 
+	pub fn view_mut(&mut self, id: u32) -> Option<&mut View> {
+		self.views.iter_mut().find(|v| v.id == id)
+	}
+
+	pub fn view_of(&self, surface: &WlSurface) -> Option<&View> {
+		self.views.iter().find(|v| v.surface == *surface)
+	}
+
 	pub fn id(&self, surface: &WlSurface) -> Option<u32> {
-		self.views
-			.iter()
-			.find(|v| v.surface == *surface && v.announced)
-			.map(|v| v.id)
+		self.view_of(surface).filter(|v| v.announced).map(|v| v.id)
+	}
+
+	pub fn toplevel_of(&self, surface: &WlSurface) -> Option<&View> {
+		let mut root = surface.clone();
+		while let Some(parent) = get_parent(&root) {
+			root = parent;
+		}
+		let view = self.view_of(&root)?;
+		match &view.popup {
+			Some(popup) => {
+				let kind = PopupKind::Xdg(popup.surface.clone());
+				self.view_of(&find_popup_root_surface(&kind).ok()?)
+			}
+			None => Some(view),
+		}
+	}
+
+	pub fn leader(&self, id: u32) -> Option<LinkId> {
+		self.toplevel_of(&self.view(id)?.surface)?.leader
+	}
+
+	fn candidate(&self, window: u32) -> Option<LinkId> {
+		let leads = |id: &LinkId| self.link(*id).is_some_and(|l| l.leads(window));
+		let newest = self.links.iter().rev().map(|link| link.id).find(leads);
+		self.typing
+			.filter(leads)
+			.or(self.pointing.filter(leads))
+			.or(newest)
+	}
+
+	pub fn scale_of(&self, surface: &WlSurface) -> f64 {
+		self.toplevel_of(surface).map_or(self.scale, |v| v.scale)
 	}
 
 	pub fn add(&mut self, surface: WlSurface, popup: Option<PopupSurface>) {
 		let id = self.next;
 		self.next += 1;
+		let parent = popup.as_ref().and_then(PopupSurface::get_parent_surface);
+		let scale = parent.map_or(self.scale, |parent| self.scale_of(&parent));
+		prefer_scale(&surface, scale);
 		self.views.push(View {
 			id,
 			surface,
@@ -236,9 +399,22 @@ impl Windows {
 			announced: false,
 			wishes: Vec::new(),
 			dirty: true,
-			motion: Motion::default(),
 			drawn: None,
+			leader: None,
+			scale,
+			asked: Instant::now(),
 		});
+	}
+
+	fn drop_view(&mut self, id: u32, announced: bool) {
+		if announced {
+			self.event(Event::Closed(id));
+		}
+		for link in &mut self.links {
+			link.shown.remove(&id);
+			link.focus.take_if(|focus| *focus == id);
+			link.at.take_if(|(at, _)| *at == id);
+		}
 	}
 
 	pub fn remove(&mut self, surface: &WlSurface) {
@@ -246,47 +422,78 @@ impl Windows {
 			return;
 		};
 		let view = self.views.remove(at);
-		if view.announced {
-			self.event(Event::Closed(view.id));
-		}
+		self.drop_view(view.id, view.announced);
 	}
 
 	pub fn grabbed(&mut self, surface: &WlSurface) {
-		if let Some(popup) = self.view(surface).and_then(|v| v.popup.as_mut()) {
+		let view = self.views.iter_mut().find(|v| v.surface == *surface);
+		if let Some(popup) = view.and_then(|v| v.popup.as_mut()) {
 			popup.grab = true;
 		}
 	}
 
 	pub fn wish(&mut self, surface: &WlSurface, wish: Wish) {
-		let Some(view) = self.view(surface) else {
+		let Some(view) = self.views.iter_mut().find(|v| v.surface == *surface) else {
 			return;
 		};
-		if view.announced {
-			let id = view.id;
-			self.event(Event::Wish(WishFor { id, wish }));
-		} else {
-			view.wishes.push(wish);
+		view.wishes.retain(|old| *old != wish);
+		view.wishes.push(wish);
+		let id = view.id;
+		self.tell_wishes(id);
+	}
+
+	fn tell_wishes(&mut self, id: u32) {
+		let Some(leader) = self.leader(id) else {
+			return;
+		};
+		let Some(view) = self.view_mut(id).filter(|v| v.announced) else {
+			return;
+		};
+		let wishes = std::mem::take(&mut view.wishes);
+		if let Some(link) = self.link(leader) {
+			for wish in wishes {
+				link.event(Event::Wish(WishFor { id, wish }));
+			}
+		}
+	}
+
+	pub fn dragged(&self, surface: &WlSurface, event: impl FnOnce(u32) -> Event) {
+		let Some(id) = self.id(surface) else {
+			return;
+		};
+		let leader = self.leader(id).filter(|id| Some(*id) == self.pointing);
+		if let Some(link) = leader.and_then(|id| self.link(id)) {
+			link.event(event(id));
 		}
 	}
 
 	pub fn repositioned(&mut self, surface: &PopupSurface, token: u32) -> bool {
-		let Some(view) = self.view(surface.wl_surface()) else {
+		let Some(id) = self.id(surface.wl_surface()) else {
 			return false;
 		};
-		if !view.announced {
+		let led = self.leader(id).is_some();
+		let Some(popup) = self.view_mut(id).and_then(|v| v.popup.as_mut()) else {
 			return false;
+		};
+		popup.repositioned = led.then_some(token);
+		let grab = popup.grab;
+		let Some(popup) = self.describe_popup(id, surface, grab) else {
+			return false;
+		};
+		self.event(Event::PopupMoved(popup));
+		if !led {
+			surface.send_repositioned(token);
+			self.tell_place(id);
 		}
-		let id = view.id;
-		let grab = view.popup.as_mut().is_some_and(|popup| {
-			popup.repositioned = Some(token);
-			popup.grab
-		});
-		match self.describe_popup(id, surface, grab) {
-			Some(popup) => {
-				self.event(Event::PopupMoved(popup));
-				true
+		true
+	}
+
+	pub fn tell_place(&self, id: u32) {
+		let leader = self.leader(id);
+		if let Some(event) = self.view(id).and_then(placed) {
+			for link in self.links.iter().filter(|link| Some(link.id) != leader) {
+				link.event(event.clone());
 			}
-			None => false,
 		}
 	}
 
@@ -344,29 +551,144 @@ impl Windows {
 		})
 	}
 
-	pub fn describe(&mut self, toplevel: &ToplevelSurface) {
-		let Some(view) = self.view(toplevel.wl_surface()) else {
-			return;
-		};
-		let id = view.id;
-		if self.link.is_none() {
-			return;
-		}
+	fn describe(&mut self, toplevel: &ToplevelSurface) -> Option<u32> {
+		let id = self.view_of(toplevel.wl_surface())?.id;
 		let described = self.describe_toplevel(id, toplevel);
-		let Some(view) = self.view(toplevel.wl_surface()) else {
-			return;
-		};
+		let view = self.view_mut(id)?;
 		if view.described.as_ref() == Some(&described) {
-			return;
+			return None;
 		}
+		let new = !view.announced;
 		view.described = Some(described.clone());
 		view.announced = true;
-		let wishes = std::mem::take(&mut view.wishes);
-		self.event(Event::Toplevel(described));
-		for wish in wishes {
-			self.event(Event::Wish(WishFor { id, wish }));
+		for link in &mut self.links {
+			let visible = link.shows(id);
+			link.shown.entry(id).or_default().show(visible, None);
+			link.event(Event::Toplevel(described.clone()));
+		}
+		new.then_some(id)
+	}
+
+	fn popup_committed(&mut self, surface: &WlSurface) -> bool {
+		let Some(view) = self.view_of(surface) else {
+			return false;
+		};
+		let Some(popup) = &view.popup else {
+			return false;
+		};
+		let (id, grab, popup) = (view.id, popup.grab, popup.surface.clone());
+		if !view.announced
+			&& let Some(description) = self.describe_popup(id, &popup, grab)
+		{
+			if let Some(view) = self.view_mut(id) {
+				view.announced = true;
+			}
+			let toplevel = self.toplevel_of(surface).map(|view| view.id);
+			for link in &mut self.links {
+				let visible = toplevel.is_some_and(|id| link.shows(id));
+				link.shown.entry(id).or_default().show(visible, None);
+				link.event(Event::Popup(description.clone()));
+			}
+		}
+		if !popup.is_initial_configure_sent() && self.leader(id).is_none() {
+			self.place_alone(id);
+		}
+		popup.is_initial_configure_sent()
+	}
+
+	fn place_alone(&mut self, id: u32) {
+		let Some(popup) = self.view_mut(id).and_then(|v| v.popup.as_mut()) else {
+			return;
+		};
+		if let Some(token) = popup.repositioned.take() {
+			popup.surface.send_repositioned(token);
+		} else if popup.surface.is_initial_configure_sent() {
+			return;
+		} else if let Err(e) = popup.surface.send_configure() {
+			debug!("configuring a popup failed: {e}");
+		}
+		self.tell_place(id);
+	}
+
+	fn introduce(&mut self, to: LinkId) {
+		let mut events = Vec::new();
+		let mut told = HashSet::new();
+		let mut rest: Vec<&Toplevel> = self
+			.views
+			.iter()
+			.filter(|v| v.announced)
+			.filter_map(|v| v.described.as_ref())
+			.collect();
+		let ids: HashSet<u32> = rest.iter().map(|toplevel| toplevel.id).collect();
+		while !rest.is_empty() {
+			let waits = |toplevel: &&Toplevel| {
+				let parent = toplevel.parent;
+				parent.is_some_and(|id| ids.contains(&id) && !told.contains(&id))
+			};
+			let (later, now): (Vec<_>, Vec<_>) = rest.iter().copied().partition(waits);
+			let stuck = now.is_empty();
+			let now = if stuck { later.clone() } else { now };
+			told.extend(now.iter().map(|toplevel| toplevel.id));
+			events.extend(now.into_iter().cloned().map(Event::Toplevel));
+			rest = if stuck { Vec::new() } else { later };
+		}
+		for view in self.views.iter().filter(|v| v.announced) {
+			if let Some(popup) = &view.popup
+				&& let Some(described) = self.describe_popup(view.id, &popup.surface, popup.grab)
+			{
+				events.push(Event::Popup(described));
+				events.extend(placed(view));
+			}
+		}
+		let Some(link) = self.link(to) else {
+			return;
+		};
+		let mut shown = HashMap::new();
+		for view in self.views.iter().filter(|v| v.announced) {
+			let toplevel = self.toplevel_of(&view.surface).map(|view| view.id);
+			let visible = toplevel.is_some_and(|id| link.shows(id));
+			let entry: &mut Shown = shown.entry(view.id).or_default();
+			entry.show(visible, view.drawn.as_ref());
+		}
+		if let Some(link) = self.link_mut(to) {
+			link.shown = shown;
+			for event in events {
+				link.event(event);
+			}
 		}
 	}
+}
+
+fn cursor_event(cursor: &Cursor) -> Event {
+	Event::Cursor(WireCursor {
+		width: cursor.width,
+		height: cursor.height,
+		hotspot_x: cursor.hotspot.0,
+		hotspot_y: cursor.hotspot.1,
+		data: cursor
+			.pixels
+			.iter()
+			.flat_map(|p| p.to_le_bytes())
+			.collect::<Vec<u8>>(),
+	})
+}
+
+fn placed(view: &View) -> Option<Event> {
+	let popup = view.popup.as_ref().map(|popup| &popup.surface)?;
+	if !popup.is_initial_configure_sent() {
+		return None;
+	}
+	let geometry = popup.with_pending_state(|state| state.geometry);
+	let WireSize { width, height } = wire_size(geometry.size);
+	Some(Event::PopupPlaced(Placed {
+		id: view.id,
+		rect: WireRect {
+			x: geometry.loc.x,
+			y: geometry.loc.y,
+			width,
+			height,
+		},
+	}))
 }
 
 fn wire_size(size: Size<i32, Logical>) -> WireSize {
@@ -394,75 +716,202 @@ pub fn prefer_scale(surface: &WlSurface, scale: f64) {
 }
 
 impl State {
-	pub fn link_event(&mut self, id: LinkId, event: FromLink) {
+	pub fn link_joined(&mut self, id: LinkId, joined: Joined) {
+		let cursor = cursor_event(&self.cursor);
 		let Some(windows) = &mut self.windows else {
 			return;
 		};
-		match event {
-			FromLink::Joined(link) => {
-				self.link_lost();
-				let cursor = self.cursor.clone();
-				if let Some(windows) = &mut self.windows {
-					windows.link = Some((id, link));
-					windows.cursor(&cursor);
-				}
-				self.announce_all();
-			}
-			FromLink::Left if windows.link.as_ref().is_some_and(|(link, _)| *link == id) => {
-				self.link_lost();
-			}
-			FromLink::Command(command)
-				if windows.link.as_ref().is_some_and(|(link, _)| *link == id) =>
-			{
-				self.command(command);
-			}
-			FromLink::Left | FromLink::Command(_) => {}
-		}
-		self.schedule();
+		let link = Link::new(id, joined);
+		link.event(cursor);
+		windows.links.push(link);
+		windows.introduce(id);
+		self.elect();
 	}
 
-	fn link_lost(&mut self) {
-		self.release_buttons();
-		self.leave_keyboard();
-		if current_data_device_selection_userdata(&self.seat).is_some() {
-			clear_data_device_selection(&self.display, &self.seat);
+	pub fn link_left(&mut self, id: LinkId) {
+		if let Some(link) = self.windows.as_mut().and_then(|w| w.link_mut(id)) {
+			link.role = Role::Watch;
 		}
-		if let Some(windows) = &mut self.windows {
-			windows.link = None;
-			windows.video = false;
-			windows.transfers.cancel();
-			windows.views.iter_mut().for_each(View::forget);
-		}
-	}
-
-	fn announce_all(&mut self) {
-		let surfaces: Vec<WlSurface> = match &self.windows {
-			Some(windows) => windows.views.iter().map(|v| v.surface.clone()).collect(),
-			None => return,
+		self.stop_input(id);
+		let Some(windows) = &mut self.windows else {
+			return;
 		};
-		for surface in surfaces {
-			self.window_committed(&surface);
+		windows.links.retain(|link| link.id != id);
+		if !windows.watched() {
+			for view in &mut windows.views {
+				view.drawn = None;
+				view.dirty = true;
+			}
 		}
+		let led: Vec<u32> = windows
+			.views
+			.iter()
+			.filter(|v| v.leader == Some(id))
+			.map(|v| v.id)
+			.collect();
+		for window in led {
+			self.pass_lead(window);
+		}
+	}
+
+	fn pass_lead(&mut self, window: u32) {
+		let next = self.windows.as_ref().and_then(|w| w.candidate(window));
+		self.set_leader(window, next);
+	}
+
+	pub fn change_role(&mut self, id: LinkId, role: Role) {
+		let Some(link) = self.windows.as_mut().and_then(|w| w.link_mut(id)) else {
+			return;
+		};
+		link.role = role;
+		if link.role == Role::Watch {
+			self.stop_input(id);
+		}
+		self.review_leads(id);
+		self.elect();
+		self.hand_keyboard();
+	}
+
+	pub fn show_only(&mut self, id: LinkId, shows: Vec<u32>) {
+		let Some(windows) = &mut self.windows else {
+			return;
+		};
+		let toplevels: HashMap<u32, u32> = windows
+			.views
+			.iter()
+			.filter_map(|view| Some((view.id, windows.toplevel_of(&view.surface)?.id)))
+			.collect();
+		let Some(link) = windows.links.iter_mut().find(|link| link.id == id) else {
+			return;
+		};
+		link.shows = Some(shows.into_iter().collect());
+		for view in &windows.views {
+			let visible = toplevels.get(&view.id).is_some_and(|id| link.shows(*id));
+			if let Some(shown) = link.shown.get_mut(&view.id) {
+				shown.show(visible, view.drawn.as_ref());
+			}
+		}
+		self.review_leads(id);
+		self.elect();
+	}
+
+	fn review_leads(&mut self, id: LinkId) {
+		let Some(windows) = &self.windows else {
+			return;
+		};
+		let Some(link) = windows.link(id) else {
+			return;
+		};
+		let lost: Vec<u32> = windows
+			.views
+			.iter()
+			.filter(|v| v.leader == Some(id) && !link.leads(v.id))
+			.map(|v| v.id)
+			.collect();
+		for window in lost {
+			self.pass_lead(window);
+		}
+	}
+
+	fn elect(&mut self) {
+		let Some(windows) = &self.windows else {
+			return;
+		};
+		let without: Vec<u32> = windows
+			.views
+			.iter()
+			.filter(|v| v.announced && v.popup.is_none() && v.leader.is_none())
+			.map(|v| v.id)
+			.collect();
+		for id in without {
+			self.pass_lead(id);
+		}
+	}
+
+	pub fn set_leader(&mut self, id: u32, leader: Option<LinkId>) {
+		let Some(windows) = &mut self.windows else {
+			return;
+		};
+		let Some(view) = windows.view_mut(id) else {
+			return;
+		};
+		let before = std::mem::replace(&mut view.leader, leader);
+		if before != leader {
+			for (link, leads) in [(before, false), (leader, true)] {
+				if let Some(link) = link.and_then(|id| windows.link(id)) {
+					link.event(Event::Leads(Lead { id, leads }));
+				}
+			}
+			if before.is_some() {
+				for popup in windows.popups_of(id) {
+					windows.place_alone(popup);
+				}
+			}
+			windows.tell_wishes(id);
+		}
+		match leader.and_then(|id| windows.link(id)) {
+			Some(link) => {
+				let scale = link.scale;
+				let configure = link.shown.get(&id).and_then(|s| s.configure.clone());
+				if let Some(scale) = scale {
+					self.rescale(id, scale);
+				}
+				if let Some(configure) = configure {
+					self.apply_configure(&configure);
+				}
+			}
+			None => self.size_alone(id),
+		}
+	}
+
+	fn size_alone(&self, id: u32) {
+		if let Some(toplevel) = self.toplevel(id)
+			&& !toplevel.is_initial_configure_sent()
+		{
+			toplevel.with_pending_state(|state| state.states.set(Xdg::Activated));
+			toplevel.send_configure();
+		}
+	}
+
+	pub fn describe(&mut self, toplevel: &ToplevelSurface) {
+		let Some(windows) = &mut self.windows else {
+			return;
+		};
+		let Some(new) = windows.describe(toplevel) else {
+			return;
+		};
+		let parent = toplevel.parent().and_then(|p| windows.view_of(&p)?.leader);
+		let leads = |id: &LinkId| windows.link(*id).is_some_and(|l| l.leads(new));
+		let leader = parent.filter(leads).or(windows.candidate(new));
+		self.set_leader(new, leader);
 	}
 
 	pub fn window_committed(&mut self, surface: &WlSurface) {
 		let toplevel = self
 			.window(surface)
 			.and_then(|window| window.toplevel().cloned());
-		let Some(windows) = &mut self.windows else {
-			return;
-		};
 		if let Some(toplevel) = toplevel {
-			windows.describe(&toplevel);
+			self.describe(&toplevel);
 			if !toplevel.is_initial_configure_sent() {
 				return;
 			}
-		} else if !windows.popup_committed(surface) {
+		} else if !self
+			.windows
+			.as_mut()
+			.is_some_and(|windows| windows.popup_committed(surface))
+		{
 			return;
 		}
-		if let Some(view) = windows.view(surface) {
+		let Some(windows) = &mut self.windows else {
+			return;
+		};
+		if let Some(view) = windows.views.iter_mut().find(|v| v.surface == *surface) {
 			view.dirty = true;
-			view.motion.committed(Instant::now());
+			for link in &mut windows.links {
+				if let Some(shown) = link.shown.get_mut(&view.id) {
+					shown.motion.committed(Instant::now());
+				}
+			}
 		}
 	}
 
@@ -473,47 +922,36 @@ impl State {
 		let mut views = std::mem::take(&mut windows.views);
 		let time = self.time();
 		let watched = windows.watched();
-		let mut videos = views.iter().filter(|v| v.motion.is_video()).count();
 		for view in &mut views {
-			view.motion.settle(Instant::now());
-			if watched && !view.ready() {
+			for link in &mut windows.links {
+				if let Some(shown) = link.shown.get_mut(&view.id) {
+					shown.motion.settle(Instant::now());
+				}
+			}
+			if windows.is_ready(view) {
+				if std::mem::take(&mut view.dirty) {
+					self.draw_view(&mut windows, view);
+				}
+				for link in &mut windows.links {
+					link.update(view);
+				}
+			} else if watched && (windows.is_visible(view) || view.asked.elapsed() < UNSEEN) {
 				continue;
 			}
-			if view.ready() {
-				let had_video = view.motion.is_video();
-				let video = windows.video && (had_video || videos < MAX_VIDEOS);
-				if std::mem::take(&mut view.dirty) {
-					self.draw_view(&windows, view, video);
-				} else {
-					Self::sharpen(&windows, view);
-				}
-				if !had_video && view.motion.is_video() {
-					videos += 1;
-				}
-			}
+			view.asked = Instant::now();
 			send_frames(&view.surface, &self.output, time);
 		}
 		windows.views = views;
 		self.windows = Some(windows);
 	}
 
-	fn sharpen(windows: &Windows, view: &mut View) {
-		let (Some(drawn), Some(band)) = (&view.drawn, view.motion.sharpen()) else {
-			return;
-		};
-		let plan = Plan {
-			video: None,
-			exact: vec![band],
-		};
-		windows.draw(view.id, drawn, plan, &mut view.motion);
-	}
-
-	fn draw_view(&mut self, windows: &Windows, view: &mut View, video: bool) {
+	fn draw_view(&mut self, windows: &mut Windows, view: &mut View) {
 		let mapped = with_renderer_surface_state(&view.surface, |s| s.buffer().is_some());
 		if mapped != Some(true) {
 			if view.drawn.is_some() {
-				windows.event(Event::Closed(view.id));
+				windows.drop_view(view.id, true);
 				view.forget();
+				view.leader = None;
 				view.dirty = false;
 			}
 			return;
@@ -528,7 +966,7 @@ impl State {
 		let pixels: Size<i32, Physical> = geometry
 			.size
 			.to_f64()
-			.to_physical(windows.scale)
+			.to_physical(view.scale)
 			.to_i32_round();
 		if !(1..=MAX_SIDE).contains(&pixels.w) || !(1..=MAX_SIDE).contains(&pixels.h) {
 			return;
@@ -548,10 +986,15 @@ impl State {
 					return;
 				}
 			};
-			view.motion.resized();
+			for link in &mut windows.links {
+				if let Some(shown) = link.shown.get_mut(&view.id) {
+					shown.motion.resized();
+					shown.damage.clear();
+				}
+			}
 			view.drawn = Some(Drawn {
 				framebuffer,
-				damage: OutputDamageTracker::new(pixels, windows.scale, Transform::Normal),
+				damage: OutputDamageTracker::new(pixels, view.scale, Transform::Normal),
 				pixels,
 				size: wire_size(geometry.size),
 				fresh: true,
@@ -560,17 +1003,13 @@ impl State {
 		let Some(drawn) = &mut view.drawn else {
 			return;
 		};
-		let at: Point<i32, Physical> = geometry
-			.loc
-			.to_f64()
-			.to_physical(windows.scale)
-			.to_i32_round();
+		let at: Point<i32, Physical> = geometry.loc.to_f64().to_physical(view.scale).to_i32_round();
 		let elements: Vec<WaylandSurfaceRenderElement<CpuRenderer>> =
 			render_elements_from_surface_tree(
 				&mut self.renderer,
 				&view.surface,
 				(-at.x, -at.y),
-				windows.scale,
+				view.scale,
 				1.0,
 				Kind::Unspecified,
 			);
@@ -607,180 +1046,33 @@ impl State {
 			drawn.fresh = false;
 		}
 		drawn.size = wire_size(geometry.size);
-		let mut plan = view.motion.drew(Instant::now(), rects, limit, video);
-		if plan == Plan::default() {
-			return;
-		}
-		plan.exact.extend(view.motion.sharpen());
-		windows.draw(view.id, drawn, plan, &mut view.motion);
-	}
-
-	fn command(&mut self, command: Command) {
-		let Some(windows) = &mut self.windows else {
-			return;
-		};
-		match command {
-			Command::Hello(_) => {}
-			Command::FrameShown(id) => {
-				if let Some(view) = windows.views.iter_mut().find(|v| v.id == id) {
-					view.motion.shown(Instant::now());
-				}
-			}
-			Command::Codecs(codecs) => {
-				windows.video = codecs.iter().any(|codec| codec == CODEC);
-				if !windows.video {
-					for view in &mut windows.views {
-						view.motion.end_video();
-					}
-				}
-			}
-			Command::Configure(configure) => self.configure(&configure),
-			Command::Close(id) => {
-				if let Some(toplevel) = self.toplevel(id) {
-					toplevel.send_close();
-				}
-			}
-			Command::PopupPlaced(placed) => {
-				let view = windows.views.iter_mut().find(|v| v.id == placed.id);
-				if let Some(popup) = view.and_then(|v| v.popup.as_mut()) {
-					popup.surface.with_pending_state(|state| {
-						state.geometry = Rectangle::new(
-							(placed.rect.x, placed.rect.y).into(),
-							(
-								placed.rect.width.min(MAX_SIDE as u32) as i32,
-								placed.rect.height.min(MAX_SIDE as u32) as i32,
-							)
-								.into(),
-						);
-					});
-					if let Some(token) = popup.repositioned.take() {
-						popup.surface.send_repositioned(token);
-					} else if let Err(e) = popup.surface.send_configure() {
-						debug!("configuring a popup failed: {e}");
-					}
-				}
-			}
-			Command::PopupDismissed(id) => {
-				let popup = windows.by_id(id).and_then(|v| v.popup.as_ref());
-				if let Some(popup) = popup {
-					let kind = PopupKind::Xdg(popup.surface.clone());
-					if let Ok(root) = find_popup_root_surface(&kind) {
-						let _ = PopupManager::dismiss_popup(&root, &kind);
-					}
-				}
-			}
-			Command::Pointer(at) => {
-				let at_view = (f64::from(at.x) / FIXED_UNIT, f64::from(at.y) / FIXED_UNIT);
-				self.point(at.id, at_view.into());
-			}
-			Command::PointerLeft => {
-				self.release_buttons();
-				self.move_pointer(None, (0.0, 0.0).into());
-			}
-			Command::Button(button) => self.button(button.button, button.down),
-			Command::Scroll(scroll) => {
-				let axis = if scroll.horizontal {
-					Axis::Horizontal
-				} else {
-					Axis::Vertical
-				};
-				let mut frame = AxisFrame::new(self.time())
-					.source(AxisSource::Wheel)
-					.value(axis, f64::from(scroll.distance) / FIXED_UNIT);
-				if scroll.steps != 0 {
-					frame = frame.v120(axis, scroll.steps);
-				}
-				if let Some(pointer) = self.seat.get_pointer() {
-					pointer.axis(self, frame);
-					pointer.frame(self);
-				}
-			}
-			Command::Focus(id) => {
-				let surface = windows.by_id(id).map(|v| v.surface.clone());
-				if let Some(keyboard) = self.seat.get_keyboard() {
-					keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
-				}
-			}
-			Command::Unfocus => self.leave_keyboard(),
-			Command::Key(key) => {
-				let changed = if key.down {
-					windows.keys.insert(key.key)
-				} else {
-					windows.keys.remove(&key.key)
-				};
-				if changed {
-					self.key(key.key, key.down);
-				}
-			}
-			Command::Locks(locks) => {
-				let Some(keyboard) = self.seat.get_keyboard() else {
-					return;
-				};
-				keyboard.with_xkb_state(self, |mut xkb| {
-					xkb.set_layout(Layout(locks.layout));
-				});
-				let mut modifiers = keyboard.modifier_state();
-				let caps_lock = locks.modifiers & LOCK != 0;
-				let num_lock = locks.modifiers & NUM_LOCK != 0;
-				if (modifiers.caps_lock, modifiers.num_lock) != (caps_lock, num_lock) {
-					modifiers.caps_lock = caps_lock;
-					modifiers.num_lock = num_lock;
-					keyboard.set_modifier_state(modifiers);
-				}
-			}
-			Command::Clipboard(types) => {
-				let types = sane_types(types);
-				if types.is_empty() {
-					clear_data_device_selection(&self.display, &self.seat);
-				} else {
-					set_data_device_selection(&self.display, &self.seat, types, ());
-				}
-			}
-			Command::ClipboardWanted(request) => self.copy(request),
-			Command::ClipboardContent(content) => {
-				windows.transfers.received(content.transfer, content.chunk);
-			}
-			Command::Scale(scale) => self.rescale(f64::from(scale) / SCALE_UNIT),
-			Command::Keymap(keymap) => {
-				if let Some(keyboard) = self.seat.get_keyboard()
-					&& let Err(e) = keyboard.set_keymap_from_string(self, keymap)
-				{
-					warn!("the viewer's keymap was refused: {e}");
-				}
+		for link in &mut windows.links {
+			if let Some(shown) = link.shown.get_mut(&view.id) {
+				shown.damaged(&rects);
 			}
 		}
 	}
 
-	fn copy(&self, request: ClipboardRequest) {
-		let Some((_, link)) = self.windows.as_ref().and_then(|w| w.link.as_ref()) else {
-			return;
-		};
-		let link = link.clone();
-		let transfer = request.transfer;
-		let send = move |chunk| {
-			let content = ClipboardContent { transfer, chunk };
-			link.send(ToLink::Event(Event::ClipboardContent(content)))
-				.is_ok()
-		};
-		match pipe2(OFlag::O_CLOEXEC) {
-			Ok((content, application)) => {
-				if let Err(e) =
-					request_data_device_client_selection(&self.seat, request.mime_type, application)
-				{
-					debug!("no application has this clipboard: {e}");
-				}
-				send_content(content, send);
-			}
-			Err(e) => error!("creating a pipe failed: {e}"),
-		}
-	}
-
-	fn toplevel(&self, id: u32) -> Option<ToplevelSurface> {
-		let surface = self.windows.as_ref()?.by_id(id)?.surface.clone();
+	pub fn toplevel(&self, id: u32) -> Option<ToplevelSurface> {
+		let surface = self.windows.as_ref()?.view(id)?.surface.clone();
 		self.window(&surface)?.toplevel().cloned()
 	}
 
-	fn configure(&self, configure: &Configure) {
+	pub fn configure(&mut self, from: LinkId, configure: Configure) {
+		let Some(windows) = &mut self.windows else {
+			return;
+		};
+		let leads = windows.leader(configure.id) == Some(from);
+		let link = windows.link_mut(from);
+		if let Some(shown) = link.and_then(|link| link.shown.get_mut(&configure.id)) {
+			shown.configure = Some(configure.clone());
+		}
+		if leads {
+			self.apply_configure(&configure);
+		}
+	}
+
+	fn apply_configure(&self, configure: &Configure) {
 		let Some(toplevel) = self.toplevel(configure.id) else {
 			return;
 		};
@@ -811,128 +1103,46 @@ impl State {
 		}
 	}
 
-	fn rescale(&mut self, scale: f64) {
+	pub fn rescale(&mut self, id: u32, scale: f64) {
 		let Some(windows) = &mut self.windows else {
 			return;
 		};
-		if !(0.5..=8.0).contains(&scale) || windows.scale == scale {
-			return;
-		}
 		windows.scale = scale;
-		for view in &mut windows.views {
+		let mut changed = windows.popups_of(id);
+		changed.push(id);
+		for id in changed {
+			let Some(view) = windows.view_mut(id).filter(|v| v.scale != scale) else {
+				continue;
+			};
+			view.scale = scale;
 			view.drawn = None;
 			view.dirty = true;
 			prefer_scale(&view.surface, scale);
 		}
-		self.output
-			.change_current_state(None, None, Some(OutputScale::Fractional(scale)), None);
-	}
-
-	fn point(&mut self, id: u32, at: Point<f64, Logical>) {
-		let Some(view) = self.windows.as_ref().and_then(|w| w.by_id(id)) else {
-			return;
-		};
-		let surface = view.surface.clone();
-		let origin = match &view.popup {
-			Some(popup) => PopupKind::Xdg(popup.surface.clone()).geometry().loc,
-			None => match self.window(&surface) {
-				Some(window) => window.geometry().loc,
-				None => return,
-			},
-		};
-		let at = at + origin.to_f64();
-		let under = under_from_surface_tree(&surface, at, (0, 0), WindowSurfaceType::ALL)
-			.map(|(surface, offset)| (surface, offset.to_f64()));
-		self.move_pointer(under, at);
-	}
-
-	fn move_pointer(
-		&mut self,
-		under: Option<(WlSurface, Point<f64, Logical>)>,
-		location: Point<f64, Logical>,
-	) {
-		let Some(pointer) = self.seat.get_pointer() else {
-			return;
-		};
-		let event = MotionEvent {
-			location,
-			serial: SERIAL_COUNTER.next_serial(),
-			time: self.time(),
-		};
-		pointer.motion(self, under, &event);
-		pointer.frame(self);
-	}
-
-	fn button(&mut self, button: u32, down: bool) {
-		let (Some(pointer), Some(windows)) = (self.seat.get_pointer(), &mut self.windows) else {
-			return;
-		};
-		let changed = if down {
-			windows.buttons.insert(button)
-		} else {
-			windows.buttons.remove(&button)
-		};
-		if !changed {
-			return;
-		}
-		let event = ButtonEvent {
-			button,
-			state: if down {
-				ButtonState::Pressed
-			} else {
-				ButtonState::Released
-			},
-			serial: SERIAL_COUNTER.next_serial(),
-			time: self.time(),
-		};
-		pointer.button(self, &event);
-		pointer.frame(self);
-	}
-
-	fn release_buttons(&mut self) {
-		let held = self.windows.as_ref().map(|w| w.buttons.clone());
-		for button in held.into_iter().flatten() {
-			self.button(button, false);
-		}
-	}
-
-	fn leave_keyboard(&mut self) {
-		let held = self.windows.as_mut().map(|w| std::mem::take(&mut w.keys));
-		for key in held.into_iter().flatten() {
-			self.key(key, false);
-		}
-		if let Some(keyboard) = self.seat.get_keyboard() {
-			keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+		if self.output.current_scale().fractional_scale() != scale {
+			self.output.change_current_state(
+				None,
+				None,
+				Some(OutputScale::Fractional(scale)),
+				None,
+			);
 		}
 	}
 }
 
 impl Windows {
-	fn popup_committed(&mut self, surface: &WlSurface) -> bool {
-		let watched = self.watched();
-		let Some(view) = self.view(surface) else {
-			return false;
-		};
-		let Some(popup) = &view.popup else {
-			return false;
-		};
-		let (id, grab, popup) = (view.id, popup.grab, popup.surface.clone());
-		if view.announced {
-			return popup.is_initial_configure_sent();
-		}
-		if watched {
-			if let Some(description) = self.describe_popup(id, &popup, grab) {
-				if let Some(view) = self.view(surface) {
-					view.announced = true;
-				}
-				self.event(Event::Popup(description));
-			}
-		} else if !popup.is_initial_configure_sent()
-			&& let Err(e) = popup.send_configure()
-		{
-			debug!("configuring a popup failed: {e}");
-		}
-		popup.is_initial_configure_sent()
+	pub fn drawn_size(&self, id: u32) -> Option<Size<f64, Logical>> {
+		let WireSize { width, height } = self.view(id)?.drawn.as_ref()?.size;
+		Some((f64::from(width.max(1)), f64::from(height.max(1))).into())
+	}
+
+	fn popups_of(&self, id: u32) -> Vec<u32> {
+		self.views
+			.iter()
+			.filter(|v| v.popup.is_some())
+			.filter(|v| self.toplevel_of(&v.surface).is_some_and(|t| t.id == id))
+			.map(|v| v.id)
+			.collect()
 	}
 }
 

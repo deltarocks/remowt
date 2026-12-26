@@ -1,11 +1,11 @@
 use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState, Keycode};
 use smithay::desktop::WindowSurfaceType;
 use smithay::input::keyboard::{FilterResult, Keysym};
-use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
+use smithay::input::pointer::{AxisFrame, ButtonEvent};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 
-use crate::rfb::{FromViewer, Rect, ViewerId};
+use crate::rfb::{FromViewer, Rect, ToViewer, ViewerId, relative};
 use crate::state::{State, Viewer};
 
 const BUTTONS: [(u8, u32); 3] = [(1 << 0, 0x110), (1 << 1, 0x112), (1 << 2, 0x111)];
@@ -29,6 +29,8 @@ impl State {
 						wants_frame: false,
 						damage: vec![Rect::all(self.size)],
 						cursor_changed: true,
+						knows_relative: false,
+						at: None,
 					},
 				);
 			}
@@ -53,6 +55,13 @@ impl State {
 					self.schedule();
 				}
 			}
+			FromViewer::KnowsRelative => {
+				let relative = self.relative;
+				if let Some(viewer) = self.viewers.get_mut(&id) {
+					viewer.knows_relative = true;
+					let _ = viewer.to.send(ToViewer::Relative(relative));
+				}
+			}
 			FromViewer::Key { key, down } => self.key(key, down),
 			FromViewer::Pointer {
 				x,
@@ -60,7 +69,7 @@ impl State {
 				before,
 				buttons,
 			} => {
-				self.motion((f64::from(x), f64::from(y)).into());
+				self.viewer_moved(id, x, y);
 				self.buttons(before, buttons);
 			}
 		}
@@ -106,17 +115,52 @@ impl State {
 	}
 
 	fn motion(&mut self, location: Point<f64, Logical>) {
+		let under = self.under(location);
+		self.move_pointer(under, location);
+	}
+
+	fn viewer_moved(&mut self, id: ViewerId, x: u16, y: u16) {
+		let Some(viewer) = self.viewers.get_mut(&id) else {
+			return;
+		};
+		if viewer.knows_relative
+			&& let Some(delta) = relative(x, y)
+		{
+			self.moved_by(delta.into());
+			return;
+		}
+		let before = viewer.at.replace((x, y));
+		let follows = !viewer.knows_relative;
+		let place = |(x, y): (u16, u16)| Point::<f64, Logical>::from((x.into(), y.into()));
+		if !self.pointer_is_locked() {
+			self.motion(place((x, y)));
+		} else if let Some(before) = before.filter(|before| follows && *before != (x, y)) {
+			self.move_relative(place((x, y)) - place(before));
+		}
+	}
+
+	fn moved_by(&mut self, delta: Point<f64, Logical>) {
+		if self.pointer_is_locked() {
+			self.move_relative(delta);
+			return;
+		}
 		let Some(pointer) = self.seat.get_pointer() else {
 			return;
 		};
-		let event = MotionEvent {
-			location,
-			serial: SERIAL_COUNTER.next_serial(),
-			time: self.time(),
-		};
-		let under = self.under(location);
-		pointer.motion(self, under, &event);
-		pointer.frame(self);
+		let to = pointer.current_location() + delta;
+		let (width, height) = (f64::from(self.size.0), f64::from(self.size.1));
+		let to = (to.x.clamp(0.0, width - 1.0), to.y.clamp(0.0, height - 1.0));
+		self.motion(to.into());
+	}
+
+	pub fn set_relative(&mut self, relative: bool) {
+		if self.relative == relative {
+			return;
+		}
+		self.relative = relative;
+		for viewer in self.viewers.values().filter(|v| v.knows_relative) {
+			let _ = viewer.to.send(ToViewer::Relative(relative));
+		}
 	}
 
 	fn buttons(&mut self, before: u8, now: u8) {

@@ -64,6 +64,7 @@ pub struct Viewer {
 	zlib: Decompress,
 	pub pixels: Vec<u32>,
 	pub cursors: usize,
+	pub relative: Option<bool>,
 }
 
 impl Viewer {
@@ -94,9 +95,25 @@ impl Viewer {
 			zlib: Decompress::new(true),
 			pixels: vec![0; WIDTH * HEIGHT],
 			cursors: 0,
+			relative: None,
 		};
 		assert_eq!(viewer.update(), 0);
 		viewer
+	}
+
+	pub fn know_relative(&mut self) {
+		let mut encodings = vec![2, 0, 0, 3];
+		for encoding in [16i32, -239, -257] {
+			encodings.extend(encoding.to_be_bytes());
+		}
+		self.stream.write_all(&encodings).expect("write");
+		self.wait_relative(false);
+	}
+
+	pub fn wait_relative(&mut self, relative: bool) {
+		while self.relative != Some(relative) {
+			self.update();
+		}
 	}
 
 	pub fn request(&mut self, incremental: bool) {
@@ -119,11 +136,15 @@ impl Viewer {
 
 	pub fn click(&mut self, x: u16, y: u16) {
 		for buttons in [0u8, 1, 0] {
-			let mut message = vec![5, buttons];
-			message.extend(x.to_be_bytes());
-			message.extend(y.to_be_bytes());
-			self.stream.write_all(&message).expect("write");
+			self.point(buttons, x, y);
 		}
+	}
+
+	pub fn point(&mut self, buttons: u8, x: u16, y: u16) {
+		let mut message = vec![5, buttons];
+		message.extend(x.to_be_bytes());
+		message.extend(y.to_be_bytes());
+		self.stream.write_all(&message).expect("write");
 	}
 
 	fn read<const N: usize>(&mut self) -> [u8; N] {
@@ -153,6 +174,7 @@ impl Viewer {
 					self.cursors += 1;
 				}
 				-258 => {}
+				-257 => self.relative = Some(x == 0),
 				encoding => panic!("unexpected encoding {encoding}"),
 			}
 		}

@@ -7,8 +7,9 @@ use crate::pds::{Input, Output};
 /// only sent to a peer that knows the version it came with.
 pub const VERSIONS: Versions = Versions {
 	oldest: 4,
-	newest: 4,
+	newest: 5,
 };
+pub const SHARED_SINCE: u16 = 5;
 /// How many videos a viewer has to decode at once.
 pub const MAX_VIDEOS: usize = 8;
 pub const SCALE_UNIT: f64 = 120.0;

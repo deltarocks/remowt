@@ -41,7 +41,8 @@ A client can have the agent run a compositor, with `remowt::compositor`:
 |Request |What it does
 
 |`ensure` |Starts the session with this name, or returns the one that runs already
-|`attach` |Connects a pipe to the session's VNC stream. Every viewer attaches a pipe of its own, and leaves by closing it
+|`attach` |Connects a pipe to the VNC stream of a session with the mode `vnc`. Every viewer attaches a pipe of its own, and leaves by closing it
+|`attach_windows` |The same for the xref:windows.adoc#_protocol[windows] of a session with the mode `windows`, with the viewer's xref:windows.adoc#_several_viewers[role]
 |`status` |Returns the session, or nothing when it doesn't run
 |`stop` |Ends the session, and answers when it is gone. Without a session it does nothing
 |`list` |Returns all sessions of the user
@@ -68,7 +69,7 @@ The name has up to 64 of the characters `a-z`, `A-Z`, `0-9`, `-`, `_` and `.`. T
 keyboard fields are the `XKB_DEFAULT_` variables; those of the agent's own
 environment are not used.
 
-`session.spec` is what the session runs with. A second `ensure` with another size
+`session.spec` is what the session runs with. A second `ensure` with another mode, size
 or keyboard doesn't change it: `stop` the session first, which closes its
 applications.
 
@@ -165,6 +166,17 @@ An application may draw with another card than the one chosen, as with `DRI_PRIM
 |Keyboard |Scan codes, as QEMU's extended key events. A viewer that only sends key symbols can't type
 |Mouse |Three buttons and the wheel. The viewer draws the cursor
 |===
+
+=== Pointer Lock
+
+Applications can lock the pointer or keep it in their window, as games do. The lock
+lasts while the window has the keyboard and the application wants it.
+
+While it is locked, viewers have to send how far the mouse moved in place of where it
+is. The compositor asks for that with QEMU's pointer motion change (encoding -257),
+of viewers that know it. From others it takes the differences between positions, so
+the mouse stops working for the application at the edge of the viewer's screen. Clicks
+arrive from every viewer, and don't move the locked pointer.
 
 The keyboard layout is the one of the compositor, not of the viewer. Set it with
 `XKB_DEFAULT_LAYOUT` and the other `XKB_DEFAULT_` variables of libxkbcommon.
