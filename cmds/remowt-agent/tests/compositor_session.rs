@@ -2,9 +2,13 @@
 
 use std::path::Path;
 
+use nix::mount::{MsFlags, mount};
+use nix::sched::{CloneFlags, unshare};
+use nix::unistd::{getgid, getuid};
 use remowt_link_shared::generated::remowt::compositor::service::Error;
 use remowt_link_shared::generated::remowt::compositor::{Gpu, Session};
 use session::{Agent, Runtime, STEP, kill, spec};
+use tokio::process::Command;
 use tokio::time::timeout;
 
 #[allow(dead_code)]
@@ -143,6 +147,67 @@ async fn the_bus_is_private() {
 	assert!(!bus.iter().any(|var| var.starts_with("DISPLAY=")));
 }
 
+fn only_in_etc(passwd: Option<String>) -> Command {
+	let (uid, gid) = (getuid(), getgid());
+	let mut command = Command::new(env!("CARGO_BIN_EXE_remowt-agent"));
+	command.env("XDG_DATA_HOME", "/nonexistent");
+	unsafe {
+		command.pre_exec(move || {
+			unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS)?;
+			std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"))?;
+			std::fs::write("/proc/self/setgroups", "deny")?;
+			std::fs::write("/proc/self/gid_map", format!("{gid} {gid} 1"))?;
+			for dir in ["/etc", "/run/nscd"] {
+				if Path::new(dir).is_dir() {
+					let tmpfs = Some("tmpfs");
+					mount(tmpfs, dir, tmpfs, MsFlags::empty(), None::<&str>)?;
+				}
+			}
+			if let Some(passwd) = &passwd {
+				std::fs::write("/etc/passwd", passwd)?;
+			}
+			Ok(())
+		});
+	}
+	command
+}
+
+#[tokio::test]
+async fn a_session_needs_only_its_user_in_etc() {
+	let runtime = Runtime::new();
+	let passwd = format!("someone:x:{}:0::/:/bin/sh\n", getuid());
+	let agent = Agent::start_by(only_in_etc(Some(passwd)), runtime.path()).await;
+	let session = agent.ensure(spec("one", SIZE)).await;
+	let bus = running(&runtime, "dbus-daemon");
+	let etc: Vec<_> = std::fs::read_dir(format!("/proc/{bus}/root/etc"))
+		.expect("etc")
+		.map(|entry| entry.expect("entry").file_name())
+		.collect();
+	assert_eq!(etc, ["passwd"]);
+
+	let address = env(&session, "DBUS_SESSION_BUS_ADDRESS");
+	let connection = zbus::connection::Builder::address(address)
+		.expect("address")
+		.build()
+		.await
+		.expect("connected");
+	let name = "rocks.delta.Test";
+	connection.request_name(name).await.expect("owned");
+}
+
+#[tokio::test]
+async fn a_bus_that_refuses_its_user_fails_the_start() {
+	let runtime = Runtime::new();
+	let agent = Agent::start_by(only_in_etc(None), runtime.path()).await;
+	match agent.compositor().ensure(spec("one", SIZE)).await {
+		Err(Error::StartFailed(e)) => {
+			assert!(e.message.contains("password database"), "{}", e.message);
+		}
+		other => panic!("{other:?}"),
+	}
+	assert!(runtime.emptied().await);
+}
+
 #[tokio::test]
 async fn the_keyboard_comes_from_the_spec() {
 	let runtime = Runtime::new();
@@ -199,6 +264,8 @@ async fn a_session_that_can_not_start_says_why() {
 	match agent.compositor().ensure(wanted).await {
 		Err(Error::StartFailed(e)) => {
 			assert!(e.message.contains("no-such-node"), "{}", e.message);
+			assert!(e.message.contains("INFO"), "{}", e.message);
+			assert!(!e.message.contains(char::is_control), "{:?}", e.message);
 		}
 		other => panic!("{other:?}"),
 	}

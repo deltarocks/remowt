@@ -39,6 +39,37 @@ const NOT_PASSED: [&str; 14] = [
 	"VISUAL",
 	gateway::SOCKET_ENV,
 ];
+const BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <keep_umask/>
+  <listen>@address@</listen>
+  <auth>EXTERNAL</auth>
+  <standard_session_servicedirs/>
+  <servicedir>/run/current-system/sw/share/dbus-1/services</servicedir>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+  <limit name="max_incoming_bytes">1000000000</limit>
+  <limit name="max_incoming_unix_fds">250000000</limit>
+  <limit name="max_outgoing_bytes">1000000000</limit>
+  <limit name="max_outgoing_unix_fds">250000000</limit>
+  <limit name="max_message_size">1000000000</limit>
+  <limit name="service_start_timeout">120000</limit>
+  <limit name="auth_timeout">240000</limit>
+  <limit name="pending_fd_timeout">150000</limit>
+  <limit name="max_completed_connections">100000</limit>
+  <limit name="max_incomplete_connections">10000</limit>
+  <limit name="max_connections_per_user">100000</limit>
+  <limit name="max_pending_service_starts">10000</limit>
+  <limit name="max_names_per_connection">50000</limit>
+  <limit name="max_match_rules_per_connection">50000</limit>
+  <limit name="max_replies_per_connection">50000</limit>
+</busconfig>
+"#;
 const SYSTEM_PATHS: [&str; 3] = ["/run/current-system/sw/bin", "/usr/bin", "/bin"];
 
 #[derive(Serialize, Deserialize)]
@@ -139,13 +170,27 @@ async fn start(place: &Place, spec: Spec, unit: Option<String>) -> anyhow::Resul
 		spec,
 		unit,
 	};
+	let config = place.dir().join("bus.conf");
+	std::fs::write(&config, BUS_CONFIG.replace("@address@", &running.bus))?;
 	let mut command = child(&dbus_daemon()?);
 	command
-		.args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
-		.arg(format!("--address={}", running.bus))
+		.args(["--nofork", "--nopidfile", "--print-address=1"])
+		.arg("--config-file")
+		.arg(config)
 		.envs(running.env());
 	let (bus, address) = first_line(command, place, "dbus-daemon").await?;
 	running.bus = address;
+	let accepted = timeout(STEP, connection(&running.bus))
+		.await
+		.map_err(anyhow::Error::from)
+		.flatten()
+		.with_context(|| {
+			format!(
+				"the bus refuses uid {}, is it in the machine's password database",
+				getuid()
+			)
+		})?;
+	drop(accepted);
 	Ok(Session {
 		compositor,
 		bus,
@@ -224,15 +269,18 @@ fn escaped(path: &Path) -> String {
 		.collect()
 }
 
+async fn connection(address: &str) -> anyhow::Result<Connection> {
+	let bus = zbus::connection::Builder::address(address)?.build().await?;
+	Ok(bus)
+}
+
 async fn user_systemd(
 	method: &str,
 	body: &(impl Serialize + zbus::zvariant::DynamicType),
 ) -> anyhow::Result<()> {
 	let address = format!("unix:path=/run/user/{}/bus", getuid());
 	let call = async {
-		let bus: Connection = zbus::connection::Builder::address(address.as_str())?
-			.build()
-			.await?;
+		let bus = connection(&address).await?;
 		let answer = bus
 			.call_method(
 				Some("org.freedesktop.systemd1"),

@@ -2,6 +2,12 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.2.3] 2026-12-26
+
+### Bugfixes
+
+- Session bus without /etc/dbus-1
+
 ## [v0.2.2] 2026-12-26
 
 ### Added features

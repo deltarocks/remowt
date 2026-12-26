@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, IsTerminal as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -251,6 +251,7 @@ fn main() -> anyhow::Result<()> {
 		}
 		None => tracing_subscriber::fmt()
 			.with_writer(io::stderr)
+			.with_ansi(io::stderr().is_terminal())
 			.without_time()
 			.log_internal_errors(false)
 			.init(),

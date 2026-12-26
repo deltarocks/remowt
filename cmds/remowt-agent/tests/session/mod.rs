@@ -21,8 +21,13 @@ pub struct Agent {
 
 impl Agent {
 	pub async fn start(runtime: &Path) -> Self {
+		let command = Command::new(env!("CARGO_BIN_EXE_remowt-agent"));
+		Self::start_by(command, runtime).await
+	}
+
+	pub async fn start_by(mut command: Command, runtime: &Path) -> Self {
 		let id = ConnId::generate();
-		let mut process = Command::new(env!("CARGO_BIN_EXE_remowt-agent"))
+		let mut process = command
 			.args(["real-agent", "--local", "--id", &id.to_string()])
 			.env("XDG_RUNTIME_DIR", runtime)
 			.stdin(Stdio::piped())
