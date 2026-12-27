@@ -7,7 +7,7 @@ use wayland_client::protocol::{
 	wl_data_device_manager::WlDataDeviceManager,
 	wl_data_offer::{self, WlDataOffer},
 	wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard},
-	wl_pointer::{self, ButtonState, WlPointer},
+	wl_pointer::{self, Axis, ButtonState, WlPointer},
 	wl_registry::WlRegistry,
 	wl_seat::{self, Capability, WlSeat},
 	wl_shm::WlShm,
@@ -40,9 +40,9 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 	zwlr_layer_surface_v1::{self, ZwlrLayerSurfaceV1},
 };
 
-use super::{Offer, State, WINDOW};
-use crate::Input;
+use super::{Offer, State};
 use crate::paint::Size;
+use crate::{Flow, Input, Span};
 
 const BTN_LEFT: u32 = 0x110;
 
@@ -71,17 +71,18 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
 	}
 }
 
-impl Dispatch<WlCallback, ()> for State {
+impl Dispatch<WlCallback, Span> for State {
 	fn event(
 		state: &mut Self,
 		_: &WlCallback,
 		event: wl_callback::Event,
-		_: &(),
+		span: &Span,
 		_: &Connection,
 		_: &QueueHandle<Self>,
 	) {
 		if let wl_callback::Event::Done { .. } = event {
-			state.redraw = true;
+			state.redraw |= state.app.presented(*span) == Flow::Redraw;
+			state.redraw |= state.app.animating();
 		}
 	}
 }
@@ -187,7 +188,7 @@ impl Dispatch<XdgSurface, ()> for State {
 	) {
 		if let xdg_surface::Event::Configure { serial } = event {
 			surface.ack_configure(serial);
-			state.configured(WINDOW);
+			state.configured(state.bounds);
 		}
 	}
 }
@@ -201,8 +202,13 @@ impl Dispatch<XdgToplevel, ()> for State {
 		_: &Connection,
 		_: &QueueHandle<Self>,
 	) {
-		if let xdg_toplevel::Event::Close = event {
-			state.input(Input::Escape);
+		match event {
+			xdg_toplevel::Event::Close => state.input(Input::Escape),
+			xdg_toplevel::Event::Configure { width, height, .. }
+			| xdg_toplevel::Event::ConfigureBounds { width, height } => {
+				state.bounded(width, height);
+			}
+			_ => {}
 		}
 	}
 }
@@ -320,6 +326,11 @@ impl Dispatch<WlPointer, ()> for State {
 					state.input(Input::Clicked { x, y });
 				}
 			}
+			wl_pointer::Event::Axis {
+				axis: WEnum::Value(Axis::VerticalScroll),
+				value,
+				..
+			} => state.input(Input::Scrolled(value as f32)),
 			_ => {}
 		}
 	}

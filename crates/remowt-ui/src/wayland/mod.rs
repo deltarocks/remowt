@@ -71,6 +71,7 @@ struct State {
 	scale: f32,
 	fractional: bool,
 	redraw: bool,
+	bounds: Size,
 	backdrop_drawn: bool,
 
 	has_keyboard: bool,
@@ -237,6 +238,7 @@ impl State {
 			scale: 1.0,
 			fractional,
 			redraw: false,
+			bounds: WINDOW,
 			backdrop_drawn: false,
 			has_keyboard: false,
 			has_pointer: false,
@@ -248,6 +250,15 @@ impl State {
 			done: false,
 			closed: false,
 		})
+	}
+
+	fn bounded(&mut self, width: i32, height: i32) {
+		if width > 0 && height > 0 {
+			self.bounds = Size {
+				width: WINDOW.width.min(width as f32 + MARGIN * 2.0),
+				height: WINDOW.height.min(height as f32 + MARGIN * 2.0),
+			};
+		}
 	}
 
 	fn configured(&mut self, size: Size) {
@@ -295,7 +306,10 @@ impl State {
 			width: (screen.width - MARGIN * 2.0).max(1.0),
 			height: (screen.height - MARGIN * 2.0).max(1.0),
 		};
-		let size = self.app.layout(fonts, max);
+		let size = self.app.layout(fonts, max).ok_or(Error::TooLarge)?;
+		if size.width > max.width + 0.5 || size.height > max.height + 0.5 {
+			return Err(Error::TooLarge);
+		}
 		let size = Size {
 			width: size.width.min(max.width).ceil(),
 			height: size.height.min(max.height).ceil(),
@@ -311,9 +325,7 @@ impl State {
 		}
 		self.dialog.attach(Some(&buffer), 0, 0);
 		self.dialog.damage_buffer(0, 0, i32::MAX, i32::MAX);
-		if self.app.animating() {
-			self.dialog.frame(&self.qh, ());
-		}
+		self.dialog.frame(&self.qh, self.app.span());
 		self.dialog.commit();
 
 		let position = match &self.shell {

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use remowt_link_shared::generated::remowt::prompt::{Cancelled, InputFailed};
 use tokio::sync::{Mutex, oneshot};
 
-use crate::dialog::{Answer, Dialog, Question};
+use crate::dialog::{Answer, Dialog, Question, too_long};
 use crate::{Error, Prompt, Prompter, Result};
 
 #[derive(Clone, Default)]
@@ -20,6 +20,9 @@ fn failed(message: impl ToString) -> Error {
 
 impl DesktopPrompter {
 	async fn ask(&self, prompt: &Prompt, question: Question) -> Result<Answer> {
+		if let Some(reason) = too_long(prompt, &question) {
+			return Err(failed(reason));
+		}
 		let _guard = self.one_at_a_time.lock().await;
 		let title = prompt.title.clone();
 		let (answer, answered) = oneshot::channel();

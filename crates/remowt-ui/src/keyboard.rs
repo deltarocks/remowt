@@ -169,6 +169,8 @@ fn pressed(
 		syms::Escape => Input::Escape,
 		syms::Up | syms::KP_Up => Input::Up,
 		syms::Down | syms::KP_Down => Input::Down,
+		syms::Page_Up | syms::KP_Page_Up => Input::PageUp,
+		syms::Page_Down | syms::KP_Page_Down => Input::PageDown,
 		syms::ISO_Left_Tab => Input::Previous,
 		syms::Tab if shift => Input::Previous,
 		syms::Tab => Input::Next,

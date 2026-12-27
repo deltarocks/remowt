@@ -63,6 +63,7 @@ pub struct Style {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overflow {
+	Full,
 	Wrap { lines: usize },
 	KeepEnd,
 }
@@ -99,6 +100,7 @@ impl Fonts {
 	pub fn text(&mut self, text: &str, style: Style, width: f32, overflow: Overflow) -> Text {
 		let mut buffer = Buffer::new(&mut self.system, Metrics::relative(style.size, 1.4));
 		match overflow {
+			Overflow::Full => buffer.set_wrap(Wrap::WordOrGlyph),
 			Overflow::Wrap { lines } => {
 				buffer.set_wrap(Wrap::WordOrGlyph);
 				buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(lines)));
@@ -147,6 +149,7 @@ pub struct Canvas {
 	height: usize,
 	scale: f32,
 	pixels: Vec<u32>,
+	clip: [i32; 4],
 }
 
 impl Canvas {
@@ -158,7 +161,21 @@ impl Canvas {
 			height,
 			scale,
 			pixels: vec![0; width * height],
+			clip: [0, 0, width as i32, height as i32],
 		}
+	}
+
+	pub fn clip(&mut self, to: Option<Rect>) {
+		let (width, height) = (self.width as i32, self.height as i32);
+		self.clip = match to {
+			Some(rect) => [
+				((rect.x * self.scale).round() as i32).clamp(0, width),
+				((rect.y * self.scale).round() as i32).clamp(0, height),
+				(((rect.x + rect.width) * self.scale).round() as i32).clamp(0, width),
+				(((rect.y + rect.height) * self.scale).round() as i32).clamp(0, height),
+			],
+			None => [0, 0, width, height],
+		};
 	}
 
 	pub fn width(&self) -> usize {
@@ -173,8 +190,17 @@ impl Canvas {
 		&self.pixels
 	}
 
+	fn columns(&self, from: f32, to: f32) -> std::ops::Range<i32> {
+		(from.floor() as i32).max(self.clip[0])..(to.ceil() as i32).min(self.clip[2])
+	}
+
+	fn rows(&self, from: f32, to: f32) -> std::ops::Range<i32> {
+		(from.floor() as i32).max(self.clip[1])..(to.ceil() as i32).min(self.clip[3])
+	}
+
 	fn blend(&mut self, x: i32, y: i32, color: Color, coverage: u32) {
-		if x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height {
+		let [left, top, right, bottom] = self.clip;
+		if x < left || y < top || x >= right || y >= bottom {
 			return;
 		}
 		let source = color.premultiplied(coverage);
@@ -195,8 +221,8 @@ impl Canvas {
 		let (half_w, half_h) = (rect.width * s / 2.0, rect.height * s / 2.0);
 		let (cx, cy) = (x0 + half_w, y0 + half_h);
 		let radius = (radius * s).min(half_w).min(half_h);
-		for y in y0.floor() as i32..(y0 + half_h * 2.0).ceil() as i32 {
-			for x in x0.floor() as i32..(x0 + half_w * 2.0).ceil() as i32 {
+		for y in self.rows(y0, y0 + half_h * 2.0) {
+			for x in self.columns(x0, x0 + half_w * 2.0) {
 				let dx = (x as f32 + 0.5 - cx).abs() - half_w + radius;
 				let dy = (y as f32 + 0.5 - cy).abs() - half_h + radius;
 				let distance = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
@@ -213,8 +239,8 @@ impl Canvas {
 		let (cx, cy) = (x0 + half_w, y0 + half_h);
 		let radius = (radius * s).min(half_w).min(half_h);
 		let stroke_w = (width * s).max(1.0);
-		for y in y0.floor() as i32..(y0 + half_h * 2.0).ceil() as i32 {
-			for x in x0.floor() as i32..(x0 + half_w * 2.0).ceil() as i32 {
+		for y in self.rows(y0, y0 + half_h * 2.0) {
+			for x in self.columns(x0, x0 + half_w * 2.0) {
 				let dx = (x as f32 + 0.5 - cx).abs() - half_w + radius;
 				let dy = (y as f32 + 0.5 - cy).abs() - half_h + radius;
 				let outer = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
@@ -231,7 +257,13 @@ impl Canvas {
 		let scale = self.scale;
 		let [_, r, g, b] = text.color.channels();
 		let color = cosmic_text::Color::rgb(r as u8, g as u8, b as u8);
+		let [_, top, _, bottom] = self.clip;
 		for run in text.buffer.layout_runs() {
+			let run_top = (y + run.line_top - run.line_height) * scale;
+			let run_bottom = (y + run.line_top + run.line_height * 2.0) * scale;
+			if run_bottom < top as f32 || run_top > bottom as f32 {
+				continue;
+			}
 			for glyph in run.glyphs {
 				let physical = glyph.physical((x * scale, (y + run.line_y) * scale), scale);
 				fonts.glyphs.with_pixels(

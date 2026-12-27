@@ -79,6 +79,20 @@ socket.
 Questions with yes and no, such as about an unknown host key, are choices, and names of
 users are shown while they are typed. Everything else is hidden.
 
+== Shown Whole
+
+Nothing of a prompt is cut. When the title, the message and the details don't fit, they
+scroll, and the prompt can't be confirmed until the compositor has shown all of them down
+to their end. Until then the button says `More`, and Enter does nothing. Cancelling always
+works.
+
+A prompt that can't be shown whole isn't asked, and fails with `InputFailed`: when it has
+more than 100,000 characters, or when who asks, the choices and the buttons leave no room
+on the screen.
+
+A program that draws prompts itself has to do the same, as the end of a command can be the
+part that matters.
+
 == The Field
 
 The title of a prompt for text is the label of its field, as in delta-docs' forms: it is
@@ -97,6 +111,7 @@ Nothing moves when the desktop's settings portal says `reduced-motion` or turns 
 |Up, Down, Tab, Shift+Tab |Select a variant
 |Enter |Accept
 |Escape |Cancel, or close a message
+|Page Up, Page Down, mouse wheel |Scroll
 |Ctrl+V, Shift+Insert |Paste the first line of the clipboard
 |Ctrl+U |Clear the text
 |===

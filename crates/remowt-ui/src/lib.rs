@@ -24,6 +24,8 @@ pub enum Error {
 	Wayland(#[from] wayland_client::backend::WaylandError),
 	#[error("{0}")]
 	Io(#[from] io::Error),
+	#[error("the prompt does not fit on the screen, so it can not be shown whole")]
+	TooLarge,
 	#[error("no fonts are installed")]
 	NoFonts,
 	#[error("the compositor closed the surface")]
@@ -43,6 +45,9 @@ pub enum Input {
 	Previous,
 	Backspace,
 	Clear,
+	PageUp,
+	PageDown,
+	Scrolled(f32),
 	Focused(bool),
 	PointerMoved { x: f32, y: f32 },
 	Clicked { x: f32, y: f32 },
@@ -55,11 +60,28 @@ pub enum Flow {
 	Done,
 }
 
+/// The part of some content that a frame shows.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Span {
+	pub content: u64,
+	pub top: f32,
+	pub bottom: f32,
+}
+
 pub trait App: Send {
-	fn layout(&mut self, fonts: &mut Fonts, max: Size) -> Size;
+	/// Nothing when the app doesn't fit.
+	fn layout(&mut self, fonts: &mut Fonts, max: Size) -> Option<Size>;
 	fn draw(&self, fonts: &mut Fonts, canvas: &mut Canvas);
 	fn input(&mut self, input: Input) -> Flow;
 	fn animating(&self) -> bool {
 		false
+	}
+	/// What the frame that is drawn now shows.
+	fn span(&self) -> Span {
+		Span::default()
+	}
+	/// The compositor showed a frame.
+	fn presented(&mut self, _: Span) -> Flow {
+		Flow::Idle
 	}
 }

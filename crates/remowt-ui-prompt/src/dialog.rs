@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use remowt_ui::motion::Transition;
 use remowt_ui::paint::{Canvas, Color, Fonts, Overflow, Rect, Size, Style, Text};
-use remowt_ui::{App, Flow, Input};
+use remowt_ui::{App, Flow, Input, Span};
 use tokio::sync::oneshot;
 
 use crate::Prompt;
@@ -41,10 +41,11 @@ const BTN_PAD_X: f32 = 13.0;
 const BTN_PAD_Y: f32 = 6.0;
 const BTN_GAP: f32 = 8.0;
 
-const MAX_DETAILS: usize = 8;
-const MAX_ROWS: usize = 8;
-const MAX_CHARS: usize = 2000;
-const MESSAGE_LINES: [usize; 4] = [12, 6, 3, 1];
+const ROWS: [usize; 4] = [8, 4, 2, 1];
+const MAX_CHARS: usize = 100_000;
+const MIN_VIEW: f32 = 60.0;
+const WHEEL: f32 = 3.0;
+const BAR_WIDTH: f32 = 3.0;
 
 const TITLE_STYLE: Style = Style {
 	size: 17.0,
@@ -135,6 +136,7 @@ enum Hit {
 	Choice(usize),
 	Accept,
 	Cancel,
+	More,
 }
 
 #[derive(Clone, Copy)]
@@ -151,6 +153,14 @@ struct Button<'a> {
 	hit: Hit,
 }
 
+const MORE: Button<'static> = Button {
+	label: "More",
+	key: "PgDn",
+	kind: ButtonKind::Secondary,
+	hit: Hit::More,
+};
+
+#[derive(Clone, Copy)]
 enum Shape {
 	Fill {
 		rect: Rect,
@@ -163,6 +173,35 @@ enum Shape {
 		width: f32,
 		color: Color,
 	},
+}
+
+impl Shape {
+	fn draw(self, canvas: &mut Canvas, dy: f32) {
+		let moved = |rect: Rect| Rect {
+			y: rect.y + dy,
+			..rect
+		};
+		match self {
+			Shape::Fill {
+				rect,
+				radius,
+				color,
+			} => canvas.fill(moved(rect), radius, color),
+			Shape::Stroke {
+				rect,
+				radius,
+				width,
+				color,
+			} => canvas.stroke(moved(rect), radius, width, color),
+		}
+	}
+}
+
+struct Body {
+	width: f32,
+	height: f32,
+	shapes: Vec<Shape>,
+	texts: Vec<(Text, f32, f32)>,
 }
 
 pub(crate) struct Dialog {
@@ -182,6 +221,11 @@ pub(crate) struct Dialog {
 	answer: Option<oneshot::Sender<Answer>>,
 
 	size: Size,
+	body: Option<Body>,
+	view: Rect,
+	content: u64,
+	offset: f32,
+	read: f32,
 	shapes: Vec<Shape>,
 	texts: Vec<(Text, f32, f32)>,
 	hits: Vec<(Rect, Hit)>,
@@ -192,9 +236,8 @@ fn changes_direction(c: char) -> bool {
 }
 
 fn clean(text: &str, keep_lines: bool) -> String {
-	let mut out: String = text
+	let out: String = text
 		.chars()
-		.take(MAX_CHARS)
 		.map(|c| match c {
 			'\n' | '\u{2028}' | '\u{2029}' if keep_lines => '\n',
 			'\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => ' ',
@@ -202,10 +245,27 @@ fn clean(text: &str, keep_lines: bool) -> String {
 			c => c,
 		})
 		.collect();
-	if text.chars().nth(MAX_CHARS).is_some() {
-		out.push_str("...");
-	}
 	out.trim().to_owned()
+}
+
+/// A prompt that is shown is shown whole, so one that is too long isn't asked at all.
+pub(crate) fn too_long(prompt: &Prompt, question: &Question) -> Option<String> {
+	let texts = [&prompt.title, &prompt.message].into_iter();
+	let details = prompt.details.iter().flat_map(|d| [&d.label, &d.value]);
+	let variants = match question {
+		Question::Choice(variants) => variants.as_slice(),
+		_ => &[],
+	};
+	let length: usize = texts
+		.chain(details)
+		.chain(variants)
+		.map(String::as_str)
+		.chain(prompt.source.iter().map(|source| &*source.0))
+		.map(|text| text.chars().count() + 1)
+		.sum();
+	(length > MAX_CHARS).then(|| {
+		format!("the prompt has {length} characters, and more than {MAX_CHARS} are not shown")
+	})
 }
 
 impl Dialog {
@@ -220,18 +280,11 @@ impl Dialog {
 			.map(|s| clean(&s.0, false))
 			.filter(|s| !s.is_empty())
 			.collect();
-		let mut details: Vec<(String, String)> = prompt
+		let details: Vec<(String, String)> = prompt
 			.details
 			.iter()
-			.take(MAX_DETAILS)
 			.map(|d| (clean(&d.label, false), clean(&d.value, false)))
 			.collect();
-		if prompt.details.len() > MAX_DETAILS {
-			details.push((
-				String::new(),
-				format!("+{} more not shown", prompt.details.len() - MAX_DETAILS),
-			));
-		}
 		let title = clean(&prompt.title, false);
 		let question = match question {
 			Question::Choice(variants) => {
@@ -258,6 +311,16 @@ impl Dialog {
 				width: 0.0,
 				height: 0.0,
 			},
+			body: None,
+			view: Rect {
+				x: 0.0,
+				y: 0.0,
+				width: 0.0,
+				height: 0.0,
+			},
+			content: 0,
+			offset: 0.0,
+			read: 0.0,
 			shapes: Vec::new(),
 			texts: Vec::new(),
 			hits: Vec::new(),
@@ -307,7 +370,39 @@ impl Dialog {
 		Flow::Done
 	}
 
+	fn overflows(&self) -> bool {
+		self.body
+			.as_ref()
+			.is_some_and(|body| body.height > self.view.height + 0.5)
+	}
+
+	fn unread(&self) -> bool {
+		self.body
+			.as_ref()
+			.is_none_or(|body| self.read + 0.5 < body.height)
+	}
+
+	fn scroll(&mut self, by: f32) -> Flow {
+		let Some(body) = &self.body else {
+			return Flow::Idle;
+		};
+		let last = (body.height - self.view.height).max(0.0).min(self.read);
+		let offset = (self.offset + by).clamp(0.0, last);
+		if offset == self.offset {
+			return Flow::Idle;
+		}
+		self.offset = offset;
+		Flow::Redraw
+	}
+
+	fn page(&self) -> f32 {
+		(self.view.height - BODY_STYLE.size * 1.4).max(BODY_STYLE.size)
+	}
+
 	fn accept(&mut self) -> Flow {
+		if self.unread() && !matches!(self.question, Question::Message { .. }) {
+			return Flow::Idle;
+		}
 		let answer = match &self.question {
 			Question::Choice(variants) if variants.is_empty() => None,
 			Question::Choice(_) => Some(Answer::Chosen(self.selected as u32)),
@@ -475,7 +570,135 @@ impl Dialog {
 		(x, height)
 	}
 
-	fn arrange(&mut self, fonts: &mut Fonts, width: f32, message_lines: usize) -> f32 {
+	fn arrange_body(&mut self, fonts: &mut Fonts, width: f32) {
+		if self.body.as_ref().is_some_and(|body| body.width == width) {
+			return;
+		}
+		self.shapes.clear();
+		self.texts.clear();
+		let inner = width - PAD_X * 2.0;
+		let input_inner = (inner - ROW_PAD_X * 2.0 - 4.0).max(20.0);
+		let labelled = self.title_in_field(fonts, input_inner);
+		let mut y = PAD_Y;
+
+		// Heading (.dd-modal .heading)
+		if !self.title.is_empty() && !labelled {
+			let title_style = Style {
+				color: if self.is_error() { ACCENT_RED } else { FG_0 },
+				..TITLE_STYLE
+			};
+			let text = fonts.text(&self.title, title_style, inner, Overflow::Full);
+			let after = if !self.message.is_empty() && !self.is_error() {
+				6.0
+			} else {
+				GAP
+			};
+			y += self.place(text, PAD_X, y) + after;
+		}
+
+		// Message body (with .form-error callout box on error messages)
+		if !self.message.is_empty() {
+			let overflow = Overflow::Full;
+			if self.is_error() {
+				let style = Style {
+					color: ACCENT_RED,
+					..BODY_STYLE
+				};
+				let callout_pad_x = 14.0;
+				let callout_pad_y = 11.0;
+				let text = fonts.text(&self.message, style, inner - callout_pad_x * 2.0, overflow);
+				let rect = Rect {
+					x: PAD_X,
+					y,
+					width: inner,
+					height: text.size().height + callout_pad_y * 2.0,
+				};
+				self.fill(rect, 0.0, ERROR_TINT);
+				self.stroke(rect, 0.0, 1.0, ACCENT_RED);
+				self.place(text, PAD_X + callout_pad_x, y + callout_pad_y);
+				y += rect.height + GAP;
+			} else {
+				let text = fonts.text(&self.message, BODY_STYLE, inner, overflow);
+				y += self.place(text, PAD_X, y) + GAP;
+			}
+		}
+
+		// Details table (.dd-list-table inside a recessed BG_0 panel)
+		if !self.details.is_empty() {
+			let table_top = y;
+			let table_shape_idx = self.shapes.len();
+			// Placeholder filled once we know total height
+			self.fill(
+				Rect {
+					x: PAD_X,
+					y: table_top,
+					width: inner,
+					height: 0.0,
+				},
+				0.0,
+				BG_0,
+			);
+			let details = self.details.clone();
+			let count = details.len();
+			let value_x = PAD_X + DETAIL_PAD_X + LABEL_WIDTH;
+			let value_w = (inner - DETAIL_PAD_X * 2.0 - LABEL_WIDTH).max(40.0);
+			let label_w = (LABEL_WIDTH - 10.0).max(20.0);
+
+			for (i, (label, value)) in details.into_iter().enumerate() {
+				let lines = Overflow::Full;
+				let row_y = y + DETAIL_PAD_Y;
+				let row_h = if label.is_empty() {
+					let val = fonts.text(&value, HINT_STYLE, inner - DETAIL_PAD_X * 2.0, lines);
+					self.place(val, PAD_X + DETAIL_PAD_X, row_y)
+				} else {
+					let lbl = fonts.text(&label, DETAIL_LABEL_STYLE, label_w, lines);
+					let val = fonts.text(&value, DETAIL_VALUE_STYLE, value_w, lines);
+					let lh = self.place(lbl, PAD_X + DETAIL_PAD_X, row_y);
+					let vh = self.place(val, value_x, row_y);
+					lh.max(vh)
+				};
+				y += DETAIL_PAD_Y * 2.0 + row_h;
+				if i + 1 < count {
+					self.fill(
+						Rect {
+							x: PAD_X + 1.0,
+							y,
+							width: inner - 2.0,
+							height: 1.0,
+						},
+						0.0,
+						BG_2,
+					);
+					y += 1.0;
+				}
+			}
+
+			let table_rect = Rect {
+				x: PAD_X,
+				y: table_top,
+				width: inner,
+				height: y - table_top,
+			};
+			self.shapes[table_shape_idx] = Shape::Fill {
+				rect: table_rect,
+				radius: 0.0,
+				color: BG_0,
+			};
+			self.stroke(table_rect, 0.0, 1.0, BG_2);
+			y += GAP;
+		}
+		self.content += 1;
+		self.offset = 0.0;
+		self.read = 0.0;
+		self.body = Some(Body {
+			width,
+			height: y,
+			shapes: std::mem::take(&mut self.shapes),
+			texts: std::mem::take(&mut self.texts),
+		});
+	}
+
+	fn arrange(&mut self, fonts: &mut Fonts, width: f32, rows: usize, cut: f32) -> f32 {
 		self.shapes.clear();
 		self.texts.clear();
 		self.hits.clear();
@@ -492,7 +715,7 @@ impl Dialog {
 				&self.source,
 				SOURCE_STYLE,
 				inner - badge_w - badge_gap,
-				Overflow::Wrap { lines: 2 },
+				Overflow::Full,
 			);
 			let th = text.size().height;
 			let strip_h = HEADER_PAD_Y * 2.0 + th;
@@ -542,118 +765,27 @@ impl Dialog {
 				0.0,
 				BG_2,
 			);
-			strip_h + 1.0 + PAD_Y
+			strip_h + 1.0
 		} else {
-			PAD_Y
+			1.0
 		};
 
-		// Heading (.dd-modal .heading)
-		if !self.title.is_empty() && !labelled {
-			let title_style = Style {
-				color: if self.is_error() { ACCENT_RED } else { FG_0 },
-				..TITLE_STYLE
+		let whole = self.body.as_ref().map_or(0.0, |body| body.height);
+		self.view = Rect {
+			x: 1.0,
+			y,
+			width: width - 2.0,
+			height: whole - cut,
+		};
+		y += self.view.height;
+		if self.overflows() {
+			let line = Rect {
+				height: 1.0,
+				y,
+				..self.view
 			};
-			let text = fonts.text(&self.title, title_style, inner, Overflow::Wrap { lines: 2 });
-			let after = if !self.message.is_empty() && !self.is_error() {
-				6.0
-			} else {
-				GAP
-			};
-			y += self.place(text, PAD_X, y) + after;
-		}
-
-		// Message body (with .form-error callout box on error messages)
-		if !self.message.is_empty() {
-			let overflow = Overflow::Wrap {
-				lines: message_lines,
-			};
-			if self.is_error() {
-				let style = Style {
-					color: ACCENT_RED,
-					..BODY_STYLE
-				};
-				let callout_pad_x = 14.0;
-				let callout_pad_y = 11.0;
-				let text = fonts.text(&self.message, style, inner - callout_pad_x * 2.0, overflow);
-				let rect = Rect {
-					x: PAD_X,
-					y,
-					width: inner,
-					height: text.size().height + callout_pad_y * 2.0,
-				};
-				self.fill(rect, 0.0, ERROR_TINT);
-				self.stroke(rect, 0.0, 1.0, ACCENT_RED);
-				self.place(text, PAD_X + callout_pad_x, y + callout_pad_y);
-				y += rect.height + GAP;
-			} else {
-				let text = fonts.text(&self.message, BODY_STYLE, inner, overflow);
-				y += self.place(text, PAD_X, y) + GAP;
-			}
-		}
-
-		// Details table (.dd-list-table inside a recessed BG_0 panel)
-		if !self.details.is_empty() {
-			let table_top = y;
-			let table_shape_idx = self.shapes.len();
-			// Placeholder filled once we know total height
-			self.fill(
-				Rect {
-					x: PAD_X,
-					y: table_top,
-					width: inner,
-					height: 0.0,
-				},
-				0.0,
-				BG_0,
-			);
-			let details = self.details.clone();
-			let count = details.len();
-			let value_x = PAD_X + DETAIL_PAD_X + LABEL_WIDTH;
-			let value_w = (inner - DETAIL_PAD_X * 2.0 - LABEL_WIDTH).max(40.0);
-			let label_w = (LABEL_WIDTH - 10.0).max(20.0);
-
-			for (i, (label, value)) in details.into_iter().enumerate() {
-				let lines = Overflow::Wrap { lines: 3 };
-				let row_y = y + DETAIL_PAD_Y;
-				let row_h = if label.is_empty() {
-					let val = fonts.text(&value, HINT_STYLE, inner - DETAIL_PAD_X * 2.0, lines);
-					self.place(val, PAD_X + DETAIL_PAD_X, row_y)
-				} else {
-					let lbl = fonts.text(&label, DETAIL_LABEL_STYLE, label_w, lines);
-					let val = fonts.text(&value, DETAIL_VALUE_STYLE, value_w, lines);
-					let lh = self.place(lbl, PAD_X + DETAIL_PAD_X, row_y);
-					let vh = self.place(val, value_x, row_y);
-					lh.max(vh)
-				};
-				y += DETAIL_PAD_Y * 2.0 + row_h;
-				if i + 1 < count {
-					self.fill(
-						Rect {
-							x: PAD_X + 1.0,
-							y,
-							width: inner - 2.0,
-							height: 1.0,
-						},
-						0.0,
-						BG_2,
-					);
-					y += 1.0;
-				}
-			}
-
-			let table_rect = Rect {
-				x: PAD_X,
-				y: table_top,
-				width: inner,
-				height: y - table_top,
-			};
-			self.shapes[table_shape_idx] = Shape::Fill {
-				rect: table_rect,
-				radius: 0.0,
-				color: BG_0,
-			};
-			self.stroke(table_rect, 0.0, 1.0, BG_2);
-			y += GAP;
+			self.fill(line, 0.0, BG_3);
+			y += 1.0 + GAP;
 		}
 
 		// Interactive control + footer actions
@@ -663,19 +795,19 @@ impl Dialog {
 				let total = variants.len();
 				let first = self
 					.selected
-					.saturating_sub(MAX_ROWS / 2)
-					.min(total.saturating_sub(MAX_ROWS));
+					.saturating_sub(rows / 2)
+					.min(total.saturating_sub(rows));
 				let check_w = 18.0;
 				let text_w = (inner - ROW_PAD_X * 2.0 - check_w).max(40.0);
 
-				for (index, variant) in variants.iter().enumerate().skip(first).take(MAX_ROWS) {
+				for (index, variant) in variants.iter().enumerate().skip(first).take(rows) {
 					let selected = index == self.selected;
 					let style = if selected {
 						CHOICE_ACTIVE_STYLE
 					} else {
 						CHOICE_STYLE
 					};
-					let text = fonts.text(variant, style, text_w, Overflow::Wrap { lines: 2 });
+					let text = fonts.text(variant, style, text_w, Overflow::Full);
 					let th = text.size().height;
 					let rect = Rect {
 						x: PAD_X,
@@ -722,7 +854,7 @@ impl Dialog {
 				if total > 0 {
 					y -= ROW_GAP;
 				}
-				let hint_label = if total > MAX_ROWS {
+				let hint_label = if total > rows {
 					format!("select  \u{00b7}  {}/{total}", self.selected + 1)
 				} else {
 					"select".to_owned()
@@ -810,16 +942,25 @@ impl Dialog {
 			y += 2.0;
 		}
 
+		let more = self.overflows() && self.unread();
+		if more {
+			left_hint = Some(("PgDn", "scroll to the end first".to_owned()));
+		}
+
 		let right_edge = PAD_X + inner;
 		let footer_h = match self.question {
 			Question::Choice(_) => {
 				let (accept_x, h1) = self.layout_button(
 					fonts,
-					Button {
-						label: "Confirm",
-						key: "\u{21b5}",
-						kind: ButtonKind::Primary,
-						hit: Hit::Accept,
+					if more {
+						MORE
+					} else {
+						Button {
+							label: "Confirm",
+							key: "\u{21b5}",
+							kind: ButtonKind::Primary,
+							hit: Hit::Accept,
+						}
 					},
 					right_edge,
 					y,
@@ -840,11 +981,15 @@ impl Dialog {
 			Question::Text { .. } => {
 				let (accept_x, h1) = self.layout_button(
 					fonts,
-					Button {
-						label: "OK",
-						key: "\u{21b5}",
-						kind: ButtonKind::Primary,
-						hit: Hit::Accept,
+					if more {
+						MORE
+					} else {
+						Button {
+							label: "OK",
+							key: "\u{21b5}",
+							kind: ButtonKind::Primary,
+							hit: Hit::Accept,
+						}
 					},
 					right_edge,
 					y,
@@ -906,20 +1051,27 @@ impl Dialog {
 }
 
 impl App for Dialog {
-	fn layout(&mut self, fonts: &mut Fonts, max: Size) -> Size {
+	fn layout(&mut self, fonts: &mut Fonts, max: Size) -> Option<Size> {
 		self.now = Instant::now();
 		self.label.turn(self.floats(), self.now);
 		self.border.turn(self.focused, self.now);
 		let width = WIDTH.min(max.width);
-		let mut height = 0.0;
-		for lines in MESSAGE_LINES {
-			height = self.arrange(fonts, width, lines);
-			if height <= max.height {
-				break;
+		self.arrange_body(fonts, width);
+		let whole = self.body.as_ref()?.height;
+		for rows in ROWS {
+			let mut height = self.arrange(fonts, width, rows, 0.0);
+			if height > max.height {
+				let cut = height + 1.0 + GAP - max.height;
+				if whole - cut < MIN_VIEW {
+					continue;
+				}
+				height = self.arrange(fonts, width, rows, cut);
 			}
+			self.offset = self.offset.min((whole - self.view.height).max(0.0));
+			self.size = Size { width, height };
+			return Some(self.size);
 		}
-		self.size = Size { width, height };
-		self.size
+		None
 	}
 
 	fn draw(&self, fonts: &mut Fonts, canvas: &mut Canvas) {
@@ -930,20 +1082,29 @@ impl App for Dialog {
 			height: self.size.height,
 		};
 		canvas.fill(outer, OUTER_RADIUS, BG_1);
-		for shape in &self.shapes {
-			match *shape {
-				Shape::Fill {
-					rect,
-					radius,
-					color,
-				} => canvas.fill(rect, radius, color),
-				Shape::Stroke {
-					rect,
-					radius,
-					width,
-					color,
-				} => canvas.stroke(rect, radius, width, color),
+		if let Some(body) = &self.body {
+			canvas.clip(Some(self.view));
+			let dy = self.view.y - self.offset;
+			for shape in &body.shapes {
+				shape.draw(canvas, dy);
 			}
+			for (text, x, y) in &body.texts {
+				canvas.text(fonts, text, *x, y + dy);
+			}
+			if self.overflows() {
+				let share = |length: f32| length / body.height * self.view.height;
+				let bar = Rect {
+					x: self.view.x + self.view.width - BAR_WIDTH * 2.0,
+					y: self.view.y + share(self.offset),
+					width: BAR_WIDTH,
+					height: share(self.view.height).max(BAR_WIDTH * 4.0),
+				};
+				canvas.fill(bar, BAR_WIDTH / 2.0, FG_3);
+			}
+			canvas.clip(None);
+		}
+		for shape in &self.shapes {
+			shape.draw(canvas, 0.0);
 		}
 		for (text, x, y) in &self.texts {
 			canvas.text(fonts, text, *x, *y);
@@ -954,6 +1115,26 @@ impl App for Dialog {
 
 	fn animating(&self) -> bool {
 		!self.still && (self.label.runs(self.now) || self.border.runs(self.now))
+	}
+
+	fn span(&self) -> Span {
+		Span {
+			content: self.content,
+			top: self.offset,
+			bottom: self.offset + self.view.height,
+		}
+	}
+
+	fn presented(&mut self, span: Span) -> Flow {
+		let unread = self.unread();
+		if span.content == self.content && span.top <= self.read {
+			self.read = self.read.max(span.bottom);
+		}
+		if unread != self.unread() && self.overflows() {
+			Flow::Redraw
+		} else {
+			Flow::Idle
+		}
 	}
 
 	fn input(&mut self, input: Input) -> Flow {
@@ -967,13 +1148,20 @@ impl App for Dialog {
 				Question::Message { .. } => self.accept(),
 				_ => self.finish(None),
 			},
+			Input::PageUp => self.scroll(-self.page()),
+			Input::PageDown => self.scroll(self.page()),
+			Input::Scrolled(by) => self.scroll(by * WHEEL),
 			Input::Up | Input::Previous => self.select(-1),
 			Input::Down | Input::Next => self.select(1),
 			Input::Clicked { x, y } => match self.hit_at(x, y) {
 				Some(Hit::Choice(index)) => {
 					self.selected = index;
-					self.accept()
+					match self.accept() {
+						Flow::Idle => Flow::Redraw,
+						flow => flow,
+					}
 				}
+				Some(Hit::More) => self.scroll(self.page()),
 				Some(Hit::Accept) => self.accept(),
 				Some(Hit::Cancel) => self.finish(None),
 				None => Flow::Idle,
@@ -1017,7 +1205,7 @@ mod tests {
 	use tokio::sync::oneshot;
 	use tokio::sync::oneshot::error::TryRecvError;
 
-	use super::{Answer, Dialog, Hit, Question, clean};
+	use super::{Answer, Dialog, Hit, MAX_CHARS, Question, clean, too_long};
 	use crate::{Prompt, Source};
 
 	fn dialog(question: Question) -> (Dialog, oneshot::Receiver<Answer>) {
@@ -1026,6 +1214,12 @@ mod tests {
 			.source(Source(Cow::Borrowed("sudo")));
 		let (answer, answered) = oneshot::channel();
 		(Dialog::new(&prompt, question, answer), answered)
+	}
+
+	fn show(dialog: &mut Dialog, max: Size) {
+		let mut fonts = Fonts::load().expect("fonts");
+		dialog.layout(&mut fonts, max).expect("it fits");
+		dialog.presented(dialog.span());
 	}
 
 	fn choice() -> Question {
@@ -1038,6 +1232,8 @@ mod tests {
 		assert_eq!(dialog.title, "Password");
 		assert_eq!(dialog.source, "ssh host: a  \u{203a}  sudo");
 		assert_eq!(dialog.input(Input::Text("y".to_owned())), Flow::Idle);
+		assert_eq!(dialog.input(Input::Enter), Flow::Idle, "not shown yet");
+		show(&mut dialog, MAX);
 		assert_eq!(dialog.input(Input::Enter), Flow::Done);
 		assert_eq!(answered.try_recv(), Ok(Answer::Chosen(0)));
 	}
@@ -1045,6 +1241,7 @@ mod tests {
 	#[test]
 	fn selection_wraps_around() {
 		let (mut dialog, mut answered) = dialog(choice());
+		show(&mut dialog, MAX);
 		dialog.input(Input::Up);
 		dialog.input(Input::Enter);
 		assert_eq!(answered.try_recv(), Ok(Answer::Chosen(1)));
@@ -1063,6 +1260,7 @@ mod tests {
 		dialog.input(Input::Text("pass\u{43f}x".to_owned()));
 		dialog.input(Input::Backspace);
 		dialog.input(Input::Text("word\nsecond\n".to_owned()));
+		show(&mut dialog, MAX);
 		dialog.input(Input::Enter);
 		assert_eq!(
 			answered.try_recv(),
@@ -1075,7 +1273,7 @@ mod tests {
 		assert_eq!(clean("a\u{202e}b\x1bc", false), "a\u{fffd}b\u{fffd}c");
 		assert_eq!(clean("host\nKey: x", false), "host Key: x");
 		assert_eq!(clean("one\ntwo", true), "one\ntwo");
-		assert!(clean(&"x".repeat(5000), true).ends_with("x..."));
+		assert_eq!(clean(&"x".repeat(5000), true).len(), 5000);
 	}
 
 	const MAX: Size = Size {
@@ -1139,6 +1337,7 @@ mod tests {
 		let (mut dlg, mut answered) = dialog(Question::Text { echo: true });
 		dlg.input(Input::Text("secret".to_owned()));
 		dlg.layout(&mut fonts, max);
+		dlg.presented(dlg.span());
 		let accept = dlg
 			.hits
 			.iter()
@@ -1173,5 +1372,99 @@ mod tests {
 			Flow::Done
 		);
 		assert_eq!(answered.try_recv(), Err(TryRecvError::Closed));
+	}
+
+	fn dangerous() -> (Prompt, String) {
+		let command = format!("run {}&& rm -rf /LAST", "argument ".repeat(400));
+		assert!(command.len() > 3000);
+		(
+			Prompt::new("Run").detail("Command", command.clone()),
+			command,
+		)
+	}
+
+	fn asked(prompt: &Prompt, question: Question) -> (Dialog, oneshot::Receiver<Answer>) {
+		assert_eq!(too_long(prompt, &question), None);
+		let (answer, answered) = oneshot::channel();
+		(Dialog::new(prompt, question, answer), answered)
+	}
+
+	#[test]
+	fn a_long_command_is_confirmed_only_after_its_end_was_shown() {
+		let (prompt, command) = dangerous();
+		let mut fonts = Fonts::load().expect("fonts");
+		for question in [choice(), Question::Text { echo: false }] {
+			let (mut dlg, mut answered) = asked(&prompt, question);
+			assert_eq!(dlg.details[0].1, command);
+			show(&mut dlg, MAX);
+			assert!(dlg.overflows() && dlg.unread());
+			assert!(!dlg.hits.iter().any(|(_, hit)| *hit == Hit::Accept));
+			for _ in 0..30 {
+				assert_eq!(dlg.input(Input::Enter), Flow::Idle);
+			}
+			if let Some((row, _)) = dlg.hits.iter().find(|(_, hit)| *hit == Hit::Choice(1)) {
+				let (x, y) = (row.x + 2.0, row.y + 2.0);
+				assert_eq!(dlg.input(Input::Clicked { x, y }), Flow::Redraw);
+			}
+
+			for _ in 0..30 {
+				dlg.input(Input::PageDown);
+				dlg.input(Input::Scrolled(1000.0));
+			}
+			assert!(dlg.offset <= dlg.view.height, "a part was passed unseen");
+			assert_eq!(dlg.input(Input::Enter), Flow::Idle);
+
+			let mut pages = 0;
+			while dlg.unread() {
+				dlg.input(Input::PageDown);
+				dlg.layout(&mut fonts, MAX).expect("it fits");
+				assert!(dlg.unread(), "drawn, but not yet presented");
+				assert_eq!(dlg.input(Input::Enter), Flow::Idle);
+				dlg.presented(dlg.span());
+				pages += 1;
+				assert!(pages < 50);
+			}
+			let end = dlg.body.as_ref().expect("a body").height;
+			assert!(dlg.offset + dlg.view.height + 0.5 >= end);
+			assert_eq!(answered.try_recv(), Err(TryRecvError::Empty));
+			dlg.layout(&mut fonts, MAX).expect("it fits");
+			assert!(dlg.hits.iter().any(|(_, hit)| *hit == Hit::Accept));
+			assert_eq!(dlg.input(Input::Enter), Flow::Done);
+			assert!(answered.try_recv().is_ok());
+		}
+	}
+
+	#[test]
+	fn nothing_is_left_out() {
+		let mut prompt = Prompt::new("Run").message("line\n".repeat(40) + "last");
+		for index in 0..20 {
+			prompt = prompt.detail(format!("Detail {index}"), "value");
+			prompt = prompt.source(Source(Cow::Owned(format!("part {index}"))));
+		}
+		let (mut dlg, _answered) = asked(&prompt, choice());
+		assert_eq!(dlg.details.len(), 20);
+		assert!(dlg.message.ends_with("last"));
+		assert!(dlg.source.ends_with("part 19"));
+		show(&mut dlg, MAX);
+		assert!(dlg.unread());
+		assert_eq!(dlg.input(Input::Escape), Flow::Done);
+	}
+
+	#[test]
+	fn what_can_not_be_shown_is_not_asked() {
+		let (prompt, _) = dangerous();
+		let mut fonts = Fonts::load().expect("fonts");
+		let (mut dlg, _answered) = asked(&prompt, choice());
+		let small = Size {
+			width: 480.0,
+			height: 120.0,
+		};
+		assert_eq!(dlg.layout(&mut fonts, small), None);
+
+		let prompt = Prompt::new("Run").detail("Command", "x".repeat(MAX_CHARS));
+		let reason = too_long(&prompt, &choice()).expect("refused");
+		assert!(reason.contains("characters"), "{reason}");
+		let variants = Question::Choice(vec!["x".repeat(MAX_CHARS)]);
+		assert!(too_long(&Prompt::new("Run"), &variants).is_some());
 	}
 }
