@@ -25,11 +25,10 @@ pub use remowt_link_shared::pipe::{
 use remowt_link_shared::plugin::PluginEndpointsClient;
 use remowt_link_shared::port::{child_port, watched_port};
 use remowt_link_shared::{Address, BifConfig, ConnId};
+use remowt_ui_prompt::Prompter;
 use russh::Channel;
 use russh::client::{ChannelOpenHandle, Config, Handle, Handler, Msg, Session, connect};
-use russh::keys::agent::AgentIdentity;
-use russh::keys::agent::client::AgentClient;
-use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
+use russh::keys::PublicKeyOrCertificate;
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
@@ -47,6 +46,7 @@ mod expose;
 mod forwarded;
 mod gpg;
 mod known_hosts;
+mod login;
 mod outage;
 #[cfg(all(test, target_os = "linux"))]
 mod reconnect_tests;
@@ -60,6 +60,7 @@ mod testing;
 mod windows;
 mod write;
 
+use self::login::{Asker, Login, Unlocked};
 use self::ssh_exec::SshExecChild;
 pub use self::subprocess::{
 	DetachedOptions, RemowtChild, RemowtDetached, SpawnOptions, StderrMode, StdioMode,
@@ -82,6 +83,7 @@ fn sh_quote(s: impl AsRef<str>) -> String {
 const ESCALATORS: [(&str, &[&str]); 2] = [("run0", &["--background=", "--pipe"]), ("sudo", &[])];
 
 const IROH_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+const LOGIN_REDIALS: usize = 2;
 const SSH_WINDOW: u32 = 16 << 20;
 const AGENT_START_TIMEOUT: Duration = Duration::from_secs(15);
 const PRIVILEGED_POLL: Duration = Duration::from_millis(150);
@@ -308,7 +310,7 @@ pub struct SshOptions {
 struct SshTarget {
 	hostname: String,
 	port: u16,
-	user: String,
+	login: Login,
 	options: SshOptions,
 }
 
@@ -362,6 +364,24 @@ struct StartedPrivileged {
 }
 
 async fn dial_ssh(target: &SshTarget, subs: Subs) -> Result<Handle<SshHandler>> {
+	let mut again = LOGIN_REDIALS;
+	loop {
+		let mut sess = reach_ssh(target, subs.clone()).await?;
+		let Err(e) = target.login.log_in(&mut sess).await else {
+			return Ok(sess);
+		};
+		if again == 0 || !sess.is_closed() || !target.login.has_answers() {
+			return Err(e);
+		}
+		debug!(
+			"{} didn't wait for the login, connecting again",
+			target.hostname
+		);
+		again -= 1;
+	}
+}
+
+async fn reach_ssh(target: &SshTarget, subs: Subs) -> Result<Handle<SshHandler>> {
 	let config = Config {
 		nodelay: true,
 		window_size: SSH_WINDOW,
@@ -379,43 +399,9 @@ async fn dial_ssh(target: &SshTarget, subs: Subs) -> Result<Handle<SshHandler>> 
 			known_hosts: target.options.known_hosts.clone(),
 		},
 	);
-	let mut sess = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
+	let sess = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
 		.await
 		.with_context(|| format!("{} doesn't answer", target.hostname))??;
-
-	let rsa_hash = sess.best_supported_rsa_hash().await?.flatten();
-	if let Some(identity) = &target.options.identity {
-		let key = load_secret_key(identity, None)
-			.with_context(|| format!("loading ssh key {}", identity.display()))?;
-		let auth = sess
-			.authenticate_publickey(
-				target.user.clone(),
-				PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash),
-			)
-			.await?;
-		ensure!(
-			auth.success(),
-			"ssh authentication with {} failed",
-			identity.display()
-		);
-		return Ok(sess);
-	}
-	let mut agent = AgentClient::connect_env().await?;
-	let mut authenticated = false;
-	for ident in agent.request_identities().await? {
-		let AgentIdentity::PublicKey { key, .. } = ident else {
-			continue;
-		};
-		if sess
-			.authenticate_publickey_with(target.user.clone(), key, rsa_hash, &mut agent)
-			.await?
-			.success()
-		{
-			authenticated = true;
-			break;
-		}
-	}
-	ensure!(authenticated, "ssh authentication failed");
 	Ok(sess)
 }
 
@@ -532,6 +518,8 @@ struct NetworkInner {
 	datagrams: Arc<DatagramHub>,
 	carriers: Arc<pipe::IrohCarriers>,
 	peered: Mutex<HashMap<(ConnId, ConnId), Peering>>,
+	asker: Option<Arc<dyn Asker>>,
+	unlocked: Arc<Unlocked>,
 }
 
 /// The user side of one bifrostlink network. Connections opened in the same network share its
@@ -542,6 +530,15 @@ pub struct Network(Arc<NetworkInner>);
 
 impl Network {
 	pub fn new() -> Self {
+		Self::build(None)
+	}
+
+	/// Like [`Network::new`], with `prompter` asked for the passphrases and passwords of ssh logins.
+	pub fn with_prompter(prompter: impl Prompter + 'static) -> Self {
+		Self::build(Some(Arc::new(prompter)))
+	}
+
+	fn build(asker: Option<Arc<dyn Asker>>) -> Self {
 		let rpc = Rpc::<BifConfig>::new(Address::User);
 		let datagrams = DatagramHub::new(&rpc);
 		let carriers = Arc::new(pipe::IrohCarriers::default());
@@ -551,6 +548,8 @@ impl Network {
 			datagrams,
 			carriers,
 			peered: Mutex::new(HashMap::new()),
+			asker,
+			unlocked: Arc::default(),
 		}))
 	}
 
@@ -650,10 +649,18 @@ impl Remowt {
 			.or_else(|| conf.host_config.user.clone())
 			.or_else(|| conf.user.clone())
 			.unwrap_or_else(|| env::var("USER").unwrap_or_else(|_| "root".to_owned()));
+		let login = Login::new(
+			user,
+			named.clone(),
+			options.identity.clone(),
+			conf.host_config.identity_file.clone(),
+			net.0.asker.clone(),
+			net.0.unlocked.clone(),
+		);
 		let target = SshTarget {
 			hostname,
 			port,
-			user,
+			login,
 			options,
 		};
 

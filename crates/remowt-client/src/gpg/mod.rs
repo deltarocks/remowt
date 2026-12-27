@@ -18,6 +18,7 @@ use crate::{ExposedUnix, RemoteDir, Remowt, WriteOptions, sh_quote};
 
 mod filter;
 mod keys;
+pub(crate) mod ssh;
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 

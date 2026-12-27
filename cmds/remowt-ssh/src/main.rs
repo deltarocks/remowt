@@ -140,7 +140,7 @@ async fn connect_agent(
 async fn run_rsync(bundle: &AgentBundle, src: &str, dst: &str) -> anyhow::Result<()> {
 	let src_spec = parse_endpoint(src)?;
 	let dst_spec = parse_endpoint(dst)?;
-	let net = Network::new();
+	let net = Network::with_prompter(AutoPrompter::new().await);
 
 	match (src_spec, dst_spec) {
 		(
@@ -225,17 +225,14 @@ async fn run() -> anyhow::Result<()> {
 	if let Opts::Rsync { src, dst } = &opts {
 		return run_rsync(&bundle, src, dst).await;
 	}
-	let (conn, escalate) = match &opts {
-		Opts::Ssh { host, escalate, .. } => (
-			Remowt::connect(host, &bundle, "remowt-ssh".to_owned()).await?,
-			*escalate,
-		),
-		Opts::Local { escalate, .. } => (
-			Remowt::connect_local(&bundle, "remowt-ssh".to_owned()).await?,
-			*escalate,
-		),
+	let prompter = AutoPrompter::new().await;
+	let net = Network::with_prompter(prompter.clone());
+	let (target, escalate) = match &opts {
+		Opts::Ssh { host, escalate, .. } => (AgentTarget::Ssh(host.clone()), *escalate),
+		Opts::Local { escalate, .. } => (AgentTarget::Local, *escalate),
 		Opts::Rsync { .. } => unreachable!(),
 	};
+	let conn = connect_agent(&net, &target, &bundle).await?;
 	let forward_gpg = !escalate && matches!(opts, Opts::Ssh { no_gpg: false, .. });
 	let host = match &opts {
 		Opts::Ssh { host, .. } => host.clone(),
@@ -261,7 +258,7 @@ async fn run() -> anyhow::Result<()> {
 	let rpc = conn.rpc();
 
 	let prompter = PrependSourcePrompter {
-		prompter: AutoPrompter::new().await,
+		prompter,
 		source: match opts {
 			Opts::Ssh { host, .. } => vec![Source(Cow::Owned(format!("ssh host: {}", host)))],
 			Opts::Local { .. } => vec![],

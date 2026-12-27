@@ -1,0 +1,43 @@
+= Logging In
+:order: 0
+:description: Which ssh keys and passwords a connection tries, what it asks the user for, and what is remembered
+
+Connections read `HostName`, `Port`, `User` and `IdentityFile` from
+`~/.ssh/config`. They try, in this order:
+
+. The keys of the ssh agent, when `SSH_AUTH_SOCK` is set.
+. The files of `IdentityFile`, or else `id_ed25519`, `id_ecdsa` and `id_rsa` in
+  `~/.ssh`.
+. What the host asks for, such as a password or a code.
+
+What only the user knows is asked with the xref:../display/prompts.adoc[prompts]
+of remowt, three times at most. The passphrase of a key is asked only when the host
+takes that key. A cancelled prompt ends the login.
+
+== In a Program
+
+[source,rust]
+----
+let net = Network::with_prompter(AutoPrompter::new().await);
+let conn = Remowt::connect_in(&net, "host", &bundle, name, options).await?;
+----
+
+A connection of `Network::new()` or `Remowt::connect` never asks. It skips locked
+keys and passwords.
+
+== What Is Remembered
+
+Unlocked keys stay in the memory of the process for all connections of its `Network`,
+and a password for its own connection. Neither is written anywhere. A host that didn't
+wait for the answer, and a connection that was lost, are dialled again without asking.
+
+== gpg-agent
+
+When gpg-agent is the ssh agent, remowt signs with its locked keys over its own socket,
+next to the one for ssh, and passes on the passphrase or the PIN of a smart card. The
+window of pinentry isn't opened, and `gpg-agent.conf` needs no change. gpg-agent
+remembers the passphrase as long as it is set to.
+
+pinentry still opens for keys with `confirm` in `sshcontrol`, with
+`no-allow-loopback-pinentry` in `gpg-agent.conf`, and when the socket is not named
+`S.gpg-agent.ssh`, as with a forwarded agent.
