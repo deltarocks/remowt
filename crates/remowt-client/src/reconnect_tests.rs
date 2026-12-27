@@ -2,12 +2,15 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Result;
+use remowt_endpoints::subprocess::ExitStatus;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::fmt::MakeWriter;
 
-use crate::{Remowt, spawn_reconnect_supervisor, testing};
+use crate::{DetachedOptions, Remowt, spawn_reconnect_supervisor, testing};
 
 const STEP: Duration = Duration::from_secs(20);
 
@@ -86,5 +89,44 @@ async fn a_lost_link_is_reported_with_its_host_until_the_caller_closes_it() {
 	drop(remowt);
 	let before = log.text();
 	sleep(Duration::from_millis(1500)).await;
+	assert_eq!(log.text(), before);
+}
+
+async fn waited() -> (Remowt, JoinHandle<Result<ExitStatus>>, tempfile::TempDir) {
+	let (remowt, dir) = testing::local().await;
+	let child = remowt
+		.spawn_detached(DetachedOptions {
+			program: "sleep".to_owned(),
+			args: vec!["2".to_owned()],
+			..Default::default()
+		})
+		.await
+		.expect("spawned");
+	let wait = tokio::spawn(async move { child.wait().await });
+	sleep(Duration::from_millis(100)).await;
+	(remowt, wait, dir)
+}
+
+#[tokio::test]
+async fn waiting_for_a_process_ends_quietly_when_the_caller_closes_the_link() {
+	let (log, _guard) = Log::start();
+	let (remowt, wait, _dir) = waited().await;
+	drop(remowt);
+	let status = timeout(STEP, wait).await.expect("in time").expect("joined");
+	assert!(status.is_err(), "{status:?}");
+	assert_eq!(log.text(), "");
+}
+
+#[tokio::test]
+async fn waiting_for_a_process_names_the_host_of_a_lost_link() {
+	let (log, _guard) = Log::start();
+	let (remowt, wait, _dir) = waited().await;
+	remowt.rpc().remove_direct(remowt.agent());
+	log.has("lost the link to this machine while waiting for a detached process")
+		.await;
+	let before = log.text();
+	drop(remowt);
+	let status = timeout(STEP, wait).await.expect("in time").expect("joined");
+	assert!(status.is_err(), "{status:?}");
 	assert_eq!(log.text(), before);
 }

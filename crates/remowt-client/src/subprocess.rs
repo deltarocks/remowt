@@ -1,4 +1,5 @@
 use std::pin::pin;
+use std::sync::{Arc, Weak};
 
 use anyhow::{Result, anyhow, bail};
 use camino::Utf8PathBuf;
@@ -13,11 +14,12 @@ use remowt_link_shared::pipe::{PipeAccept, PipeStream};
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncWriteExt as _;
 use tokio::select;
+use tokio::sync::watch;
 use tokio_util::codec::{BytesCodec, FramedRead, LinesCodec};
 use tracing::{debug, info, warn};
 
 use crate::outage::Outage;
-use crate::{Remowt, drain_to_tracing};
+use crate::{Remowt, RemowtInner, drain_to_tracing, lost};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StdioMode {
@@ -109,19 +111,36 @@ pub struct DetachedOptions {
 	pub stderr: Option<Utf8PathBuf>,
 }
 
+const CLOSED: &str = "the link to the agent was closed";
+
 pub struct RemowtDetached {
 	id: ProcId,
 	client: DetachedClient<BifConfig>,
+	remowt: Weak<RemowtInner>,
+	epoch: watch::Receiver<u64>,
 }
 
 impl RemowtDetached {
+	/// Fails once the [`Remowt`] that started the process is dropped.
 	pub async fn wait(&self) -> Result<ExitStatus> {
+		let mut epoch = self.epoch.clone();
+		let closed = async { while epoch.changed().await.is_ok() {} };
+		select! {
+			status = self.wait_linked() => status,
+			() = closed => bail!(CLOSED),
+		}
+	}
+
+	async fn wait_linked(&self) -> Result<ExitStatus> {
 		loop {
 			match self.client.wait(self.id).await {
 				Err(detached::Error::Rpc(bifrostlink::RpcError::Disconnected)) => {
+					let Some(host) = lost(&self.remowt) else {
+						bail!(CLOSED);
+					};
 					warn!(
 						id = self.id,
-						"lost the agent link while waiting for a detached process, asking again"
+						"lost the link to {host} while waiting for a detached process, asking again"
 					);
 				}
 				Err(e) => return Err(anyhow!("agent wait failed: {e}")),
@@ -263,7 +282,12 @@ impl Remowt {
 			})
 			.await
 			.map_err(|e| anyhow!("agent spawn failed: {e}"))?;
-		Ok(RemowtDetached { id, client })
+		Ok(RemowtDetached {
+			id,
+			client,
+			remowt: Arc::downgrade(&self.0),
+			epoch: self.0.epoch.subscribe(),
+		})
 	}
 
 	pub fn cmd(&self, program: impl AsRef<str>) -> RemowtCommand {
