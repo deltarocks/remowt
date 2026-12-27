@@ -1,17 +1,10 @@
-use std::fmt::Display;
 use std::io::Write as _;
 
-use remowt_link_shared::generated::remowt::prompt::{Cancelled, InputFailed};
+use remowt_link_shared::generated::remowt::prompt::Cancelled;
 use remowt_link_shared::{Address, BifConfig, gateway};
 
 use crate::bifrost::PromptEndpointsClient;
-use crate::{Error, Prompt, Prompter, Result};
-
-fn failed(message: impl Display) -> Error {
-	Error::InputFailed(InputFailed {
-		message: format!("{message:#}"),
-	})
-}
+use crate::{Error, Prompt, Prompter, Result, failed};
 
 /// The askpass helper of ssh, sudo and git. Asks through the agent gateway for what the program
 /// wants, with its text as the message, and prints the answer. An error has to fail the helper.

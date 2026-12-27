@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::fmt::Display;
 use std::future::Future;
 use std::result;
 
@@ -12,12 +14,23 @@ pub mod desktop;
 mod dialog;
 #[cfg(unix)]
 mod motion;
+#[cfg(unix)]
+pub mod terminal;
 
 pub use remowt_link_shared::Source;
+#[cfg(unix)]
+use remowt_link_shared::generated::remowt::prompt::InputFailed;
 pub use remowt_link_shared::generated::remowt::prompt::service::Error;
 pub use remowt_link_shared::prompt::{Detail, Prompt};
 
 pub type Result<T, E = Error> = result::Result<T, E>;
+
+#[cfg(unix)]
+fn failed(message: impl Display) -> Error {
+	Error::InputFailed(InputFailed {
+		message: format!("{message:#}"),
+	})
+}
 
 pub trait Prompter: Send + Sync {
 	fn prompt_radio(&self, prompt: &Prompt) -> impl Future<Output = Result<bool>> + Send {

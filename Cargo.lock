@@ -1899,6 +1899,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "goodlog-prompt"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfacc05848c1030271eac6bcdfbdf1f9b717b7dea781d9c68b3db5475fc02f2"
+dependencies = [
+ "goodlog-terminal",
+ "thiserror 2.0.24",
+ "tokio",
+]
+
+[[package]]
+name = "goodlog-terminal"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a035988ccd3ab74a65ee0366eb7979ce20fea22111eadeb67b72fdb0729eeb4"
+dependencies = [
+ "nix",
+ "unicode-width",
+]
+
+[[package]]
 name = "group"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4589,8 +4610,11 @@ name = "remowt-ui-prompt"
 version = "0.2.4"
 dependencies = [
  "bifrostlink",
+ "goodlog-prompt",
+ "nix",
  "remowt-link-shared",
  "remowt-ui",
+ "tempfile",
  "tokio",
  "tracing",
  "zbus",

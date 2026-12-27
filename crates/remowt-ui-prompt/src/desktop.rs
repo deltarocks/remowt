@@ -1,21 +1,15 @@
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
-use remowt_link_shared::generated::remowt::prompt::{Cancelled, InputFailed};
+use remowt_link_shared::generated::remowt::prompt::Cancelled;
 use tokio::sync::{Mutex, oneshot};
 
 use crate::dialog::{Answer, Dialog, Question, too_long};
-use crate::{Error, Prompt, Prompter, Result};
+use crate::{Error, Prompt, Prompter, Result, failed};
 
 #[derive(Clone, Default)]
 pub struct DesktopPrompter {
 	one_at_a_time: Arc<Mutex<()>>,
-}
-
-fn failed(message: impl ToString) -> Error {
-	Error::InputFailed(InputFailed {
-		message: message.to_string(),
-	})
 }
 
 impl DesktopPrompter {

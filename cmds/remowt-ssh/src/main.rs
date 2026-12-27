@@ -4,6 +4,8 @@ use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -19,7 +21,7 @@ use remowt_link_shared::generated::remowt::pty::ShellSpec;
 use remowt_link_shared::generated::remowt::subprocess::EnvVar;
 use remowt_ui_prompt::auto::AutoPrompter;
 use remowt_ui_prompt::bifrost::serve_prompts;
-use remowt_ui_prompt::{PrependSourcePrompter, Prompter, Source};
+use remowt_ui_prompt::{PrependSourcePrompter, Prompt, Prompter, Result as PromptResult, Source};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::signal::unix::{SignalKind, signal};
@@ -117,6 +119,36 @@ fn parse_endpoint(raw: &str) -> anyhow::Result<EndpointSpec> {
 	Ok(EndpointSpec::LocalFs(utf8))
 }
 
+struct LoginPrompter {
+	before_shell: AutoPrompter,
+	in_shell: AutoPrompter,
+	shell_open: Arc<AtomicBool>,
+}
+
+impl LoginPrompter {
+	fn current(&self) -> &AutoPrompter {
+		if self.shell_open.load(Ordering::Relaxed) {
+			&self.in_shell
+		} else {
+			&self.before_shell
+		}
+	}
+}
+
+impl Prompter for LoginPrompter {
+	async fn prompt_enum(&self, prompt: &Prompt, variants: &[&str]) -> PromptResult<u32> {
+		self.current().prompt_enum(prompt, variants).await
+	}
+
+	async fn prompt_text(&self, prompt: &Prompt, echo: bool) -> PromptResult<String> {
+		self.current().prompt_text(prompt, echo).await
+	}
+
+	async fn display_text(&self, prompt: &Prompt, error: bool) -> PromptResult<()> {
+		self.current().display_text(prompt, error).await
+	}
+}
+
 async fn connect_agent(
 	net: &Network,
 	target: &AgentTarget,
@@ -140,7 +172,7 @@ async fn connect_agent(
 async fn run_rsync(bundle: &AgentBundle, src: &str, dst: &str) -> anyhow::Result<()> {
 	let src_spec = parse_endpoint(src)?;
 	let dst_spec = parse_endpoint(dst)?;
-	let net = Network::with_prompter(AutoPrompter::new().await);
+	let net = Network::with_prompter(AutoPrompter::with_terminal().await);
 
 	match (src_spec, dst_spec) {
 		(
@@ -226,13 +258,20 @@ async fn run() -> anyhow::Result<()> {
 		return run_rsync(&bundle, src, dst).await;
 	}
 	let prompter = AutoPrompter::new().await;
-	let net = Network::with_prompter(prompter.clone());
+	let login = LoginPrompter {
+		before_shell: AutoPrompter::with_terminal().await,
+		in_shell: prompter.clone(),
+		shell_open: Arc::default(),
+	};
+	let shell_open = login.shell_open.clone();
+	let net = Network::with_prompter(login);
 	let (target, escalate) = match &opts {
 		Opts::Ssh { host, escalate, .. } => (AgentTarget::Ssh(host.clone()), *escalate),
 		Opts::Local { escalate, .. } => (AgentTarget::Local, *escalate),
 		Opts::Rsync { .. } => unreachable!(),
 	};
 	let conn = connect_agent(&net, &target, &bundle).await?;
+	shell_open.store(true, Ordering::Relaxed);
 	let forward_gpg = !escalate && matches!(opts, Opts::Ssh { no_gpg: false, .. });
 	let host = match &opts {
 		Opts::Ssh { host, .. } => host.clone(),

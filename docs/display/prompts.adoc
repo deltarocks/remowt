@@ -58,12 +58,33 @@ closes.
 
 == Where A Prompt Is Drawn
 
-`remowt-ssh` hands a prompt to the local prompt daemon, `remowt-agent local-agent`,
-when that runs, and otherwise draws it itself. The daemon also answers polkit on
-the local machine.
+`AutoPrompter` looks for the user once, when it is made. These are the ways it can
+ask, and a way that can't show a prompt leaves it to the next one. When the user
+cancels, no other way is tried.
+
+[cols="1,2,2"]
+|===
+|Way |Used when |Drawn by
+
+|`agent` |`REMOWT_AGENT_SOCKET` is set, as in the shells and processes of an agent |The agent's client
+|`desktop` |`WAYLAND_DISPLAY` is set and there is no agent |The prompt daemon, `remowt-agent local-agent`, or else the process itself
+|`terminal` |The program allows it with `AutoPrompter::with_terminal`. It is the last way |The process itself, in its terminal
+|===
+
+A program that doesn't allow the terminal asks on the desktop also without
+`WAYLAND_DISPLAY`, since the daemon may run. `remowt-ssh` is one once its shell is open:
+the shell reads the keys of the terminal, and would get a part of what is typed into a
+prompt. The login comes before that, and may use the terminal.
+
+`REMOWT_PROMPT` names one of the ways, which is then the only one.
 
 Prompts are drawn one at a time by each process. The next one waits until the
-current one is closed.
+current one is closed. The daemon also answers polkit on the local machine.
+
+In a terminal, https://github.com/deltarocks/goodlog[goodlog] draws the prompt below
+the logs and progress bars of the process, which go on meanwhile. What else the process
+prints has to go through goodlog too. Without a terminal, in the background, or with
+`TERM=dumb`, the prompt fails at once.
 
 A program that shows prompts in its own way, as a web page does, implements the
 `Prompter` trait or serves `remowt::prompt::Service`.
@@ -90,6 +111,9 @@ A prompt that can't be shown whole isn't asked, and fails with `InputFailed`: wh
 more than 100,000 characters, or when who asks, the choices and the buttons leave no room
 on the screen.
 
+In a terminal only the details scroll, with Page Up and Page Down. When the rest doesn't fit,
+the prompt says to enlarge the terminal, and can only be cancelled until then.
+
 A program that draws prompts itself has to do the same, as the end of a command can be the
 part that matters.
 
@@ -114,10 +138,12 @@ Nothing moves when the desktop's settings portal says `reduced-motion` or turns 
 |Page Up, Page Down, mouse wheel |Scroll
 |Ctrl+V, Shift+Insert |Paste the first line of the clipboard
 |Ctrl+U |Clear the text
+|Ctrl+C |Interrupt the process, only in a terminal
 |===
 
 Variants can also be clicked. Dead keys, compose sequences and input methods
-don't work.
+don't work. In a terminal, pasting, the mouse and input methods are those of the
+terminal.
 
 == Trust
 
@@ -129,7 +155,8 @@ of the source. It doesn't control:
 * *Everything outside the dialog.* The rest of the screen is dimmed and the
   keyboard belongs to the prompt. A window of a remote application can do
   neither. Without layer-shell the prompt is a normal window and this doesn't
-  hold.
+  hold. It doesn't hold in a terminal either, where output of a remote machine can
+  look like a prompt.
 * *Characters that change the text around them.* Control characters and
   characters that change the text direction are drawn as a replacement
   character.
