@@ -34,6 +34,7 @@ fn main() -> anyhow::Result<()> {
 		source: vec![Source(Cow::Owned(opts.host.clone()))],
 		message: String::new(),
 		details: vec![],
+		request: None,
 	};
 	let decoder = remowt_viewer::decoder::command();
 	remowt_viewer::show(stream, &opts.host, prompter, decoder)

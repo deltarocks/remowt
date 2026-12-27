@@ -25,6 +25,7 @@ use tokio::net::UnixListener;
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use tracing::{debug, trace, warn};
+use uuid::Uuid;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Str};
 use zbus::{Connection, interface};
 use zbus_polkit::policykit1::Subject;
@@ -209,6 +210,7 @@ where
 					source,
 					message,
 					details: shown,
+					request: Some(Uuid::new_v4().to_string()),
 					prompter,
 				};
 
@@ -678,8 +680,8 @@ mod tests {
 		}
 	}
 
-	async fn begin(
-		agent: &Agent<AskingHelper, Person>,
+	async fn begin<P: Prompter + Clone + Send + Sync + 'static>(
+		agent: &Agent<AskingHelper, P>,
 		identities: Vec<Identity>,
 	) -> Result<(), AuthError> {
 		agent
@@ -709,6 +711,41 @@ mod tests {
 			matches!(cancelled, Err(AuthError::Cancelled(_))),
 			"{cancelled:?}"
 		);
+	}
+
+	#[derive(Clone, Default)]
+	struct Records(Arc<Mutex<Vec<Option<String>>>>);
+	impl Prompter for Records {
+		async fn prompt_enum(&self, prompt: &Prompt, _: &[&str]) -> remowt_ui_prompt::Result<u32> {
+			self.0.lock().expect("lock").push(prompt.request.clone());
+			Ok(1)
+		}
+
+		async fn prompt_text(&self, prompt: &Prompt, _: bool) -> remowt_ui_prompt::Result<String> {
+			self.0.lock().expect("lock").push(prompt.request.clone());
+			Ok("right".to_owned())
+		}
+
+		async fn display_text(&self, _: &Prompt, _: bool) -> remowt_ui_prompt::Result<()> {
+			Ok(())
+		}
+	}
+
+	#[tokio::test]
+	async fn the_prompts_of_one_request_share_its_id() {
+		let records = Records::default();
+		let agent = Agent::new(AskingHelper, records.clone(), None);
+		for _ in 0..2 {
+			let result = begin(&agent, vec![identity(), identity()]).await;
+			assert!(result.is_ok(), "{result:?}");
+		}
+		let asked = records.0.lock().expect("lock").clone();
+		assert_eq!(asked.len(), 4);
+		assert!(asked[0].is_some());
+		assert_eq!(asked[0], asked[1]);
+		assert_eq!(asked[2], asked[3]);
+		assert_ne!(asked[0], asked[2]);
+		assert!(!asked.contains(&Some("cookie".to_owned())));
 	}
 
 	#[tokio::test]

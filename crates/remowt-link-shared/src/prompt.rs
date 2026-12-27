@@ -8,6 +8,7 @@ impl Prompt {
 			message: String::new(),
 			details: Vec::new(),
 			source: Vec::new(),
+			request: None,
 		}
 	}
 

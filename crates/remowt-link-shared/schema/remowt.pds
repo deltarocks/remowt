@@ -218,6 +218,7 @@ namespace(remowt) {
 			field(message) => text;
 			field(details) => array(Count: varu64) => Detail;
 			field(source) => Sources;
+			field(request) => option => text;
 		};
 
 		service(Service) {

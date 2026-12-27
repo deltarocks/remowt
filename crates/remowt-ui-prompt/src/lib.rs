@@ -72,6 +72,7 @@ pub struct PrependSourcePrompter<P> {
 	pub source: Vec<Source>,
 	pub message: String,
 	pub details: Vec<Detail>,
+	pub request: Option<String>,
 }
 impl<P> PrependSourcePrompter<P> {
 	fn extend(&self, input: &Prompt) -> Prompt {
@@ -84,6 +85,9 @@ impl<P> PrependSourcePrompter<P> {
 			out.message.push_str(&self.message);
 		}
 		out.details.extend(self.details.iter().cloned());
+		if self.request.is_some() {
+			out.request.clone_from(&self.request);
+		}
 		out
 	}
 }

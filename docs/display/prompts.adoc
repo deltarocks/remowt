@@ -27,6 +27,7 @@ prompt can't be shown. Cancelling the request closes the prompt.
 |`message` |Plain text, may have several lines
 |`details` |Labelled values, as `Fingerprint` and the fingerprint
 |`source` |Who asks, from the machine to the program
+|`request` |An id that all prompts of one polkit request share. Nothing for other prompts
 |===
 
 All of it is plain text. There is no markup, and a value stays next to its

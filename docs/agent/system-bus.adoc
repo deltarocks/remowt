@@ -51,6 +51,19 @@ with the name of the session, and the detail `Subject` is the program that asked
 While no agent is linked, the bus goes on and the desktop's agent is asked about
 the session too. The next agent that calls `ensure` takes over.
 
+=== Several Prompts
+
+One request of polkit can ask more than once: which user to authenticate as, the
+password, and the password again or a message from PAM. All its prompts have the same
+`request`, a random id, and no other request has it. Use it to give them one dialog
+and one time limit.
+
+When polkit cancels the request, or the time of the agent is over, the open prompt is
+cancelled: the handler of the prompt with that `request` gets the cancellation, as an
+aborted `AbortSignal` in TypeScript. No more prompts with it follow. Between two prompts
+none is open, so the client isn't told, and has to drop what it keeps for a `request`
+once its own time limit is over.
+
 == pkexec
 
 A setuid program ignores the variable. The `pkexec` of `session.programs`

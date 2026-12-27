@@ -269,6 +269,7 @@ async fn run() -> anyhow::Result<()> {
 		},
 		message: String::new(),
 		details: vec![],
+		request: None,
 	};
 	serve_prompts(&rpc, prompter.clone());
 	if conn.ssh().is_some() {

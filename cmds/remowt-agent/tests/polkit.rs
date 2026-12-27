@@ -547,3 +547,63 @@ async fn answering_polkit_does_not_keep_the_processes_of_a_closed_link() {
 	});
 	ended.await.expect("the child ended");
 }
+
+struct Holds {
+	opened: mpsc::UnboundedSender<Option<String>>,
+	closed: mpsc::UnboundedSender<Option<String>>,
+}
+
+struct Open(mpsc::UnboundedSender<Option<String>>, Option<String>);
+impl Drop for Open {
+	fn drop(&mut self) {
+		let _ = self.0.send(self.1.take());
+	}
+}
+
+impl Prompter for Holds {
+	async fn prompt_enum(&self, prompt: &Prompt, _: &[&str]) -> PromptResult<u32> {
+		let _open = Open(self.closed.clone(), prompt.request.clone());
+		let _ = self.opened.send(prompt.request.clone());
+		std::future::pending().await
+	}
+
+	async fn prompt_text(&self, _: &Prompt, _: bool) -> PromptResult<String> {
+		unreachable!("no identity was chosen")
+	}
+
+	async fn display_text(&self, _: &Prompt, _: bool) -> PromptResult<()> {
+		Ok(())
+	}
+}
+
+#[tokio::test]
+async fn a_cancelled_request_closes_the_prompt_with_its_id() {
+	let mut machine = Machine::start(None).await;
+	let agent = machine.agent(&[]).await;
+	let (opened, mut opens) = mpsc::unbounded_channel();
+	let (closed, mut closes) = mpsc::unbounded_channel();
+	serve_prompts(&agent.rpc, Holds { opened, closed });
+	let registration = machine.registration().await;
+	let cancel = async {
+		let request = opens.recv().await.expect("a prompt");
+		assert!(request.is_some());
+		machine
+			.connection
+			.call_method(
+				Some(registration.sender.as_str()),
+				registration.path.as_str(),
+				Some("org.freedesktop.PolicyKit1.AuthenticationAgent"),
+				"CancelAuthentication",
+				&"cookie",
+			)
+			.await
+			.expect("cancelled");
+		let closed = timeout(STEP, closes.recv()).await.expect("in time");
+		assert_eq!(closed.expect("closed"), request);
+	};
+	let (result, ()) = tokio::join!(machine.begin(&registration), cancel);
+	assert_eq!(
+		error_name(result),
+		"org.freedesktop.PolicyKit1.Error.Cancelled"
+	);
+}
