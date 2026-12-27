@@ -2,6 +2,8 @@ use std::future::Future;
 use std::result;
 
 #[cfg(unix)]
+pub mod askpass;
+#[cfg(unix)]
 pub mod auto;
 pub mod bifrost;
 #[cfg(unix)]

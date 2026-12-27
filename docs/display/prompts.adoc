@@ -68,6 +68,17 @@ current one is closed.
 A program that shows prompts in its own way, as a web page does, implements the
 `Prompter` trait or serves `remowt::prompt::Service`.
 
+=== Askpass
+
+ssh, sudo and git run a helper to ask, a process of its own. `askpass::run` is that
+helper: it asks through `REMOWT_AGENT_SOCKET` and prints the answer. An agent sets
+`SSH_ASKPASS` and `SUDO_ASKPASS` for everything that it starts. Another program
+serves its prompter on a socket with `gateway::serve`, and has its helper use that
+socket.
+
+Questions with yes and no, such as about an unknown host key, are choices, and names of
+users are shown while they are typed. Everything else is hidden.
+
 == The Field
 
 The title of a prompt for text is the label of its field, as in delta-docs' forms: it is
