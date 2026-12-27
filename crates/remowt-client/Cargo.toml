@@ -27,3 +27,6 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 tokio-util = { workspace = true, features = ["codec"] }
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+tracing-subscriber.workspace = true

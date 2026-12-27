@@ -3,7 +3,7 @@ use std::env;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -48,6 +48,8 @@ mod forwarded;
 mod gpg;
 mod known_hosts;
 mod outage;
+#[cfg(all(test, target_os = "linux"))]
+mod reconnect_tests;
 mod rsync;
 mod shell;
 mod sound;
@@ -512,6 +514,7 @@ struct RemowtInner {
 	children: Mutex<Vec<tokio::process::Child>>,
 	_runtime_tmp: Option<TempDir>,
 	user: String,
+	host: String,
 	iroh: IrohState,
 	reconnect: Option<ReconnectCtx>,
 }
@@ -631,6 +634,7 @@ impl Remowt {
 		options: SshOptions,
 	) -> Result<Self> {
 		let disable_iroh = options.disable_iroh;
+		let named = host.to_owned();
 		let (user_override, host) = match host.split_once('@') {
 			Some((user, host)) => (Some(user.to_owned()), host),
 			None => (None, host),
@@ -721,6 +725,7 @@ impl Remowt {
 			children: Mutex::new(Vec::new()),
 			_runtime_tmp: None,
 			user: remowt_user,
+			host: named,
 			iroh,
 			reconnect,
 		}));
@@ -777,6 +782,7 @@ impl Remowt {
 			children: Mutex::new(vec![child]),
 			_runtime_tmp: runtime_tmp,
 			user,
+			host: "this machine".to_owned(),
 			iroh,
 			reconnect: None,
 		}));
@@ -1241,7 +1247,7 @@ impl Remowt {
 		}
 		sess.set(new_sess);
 		self.0.rpc.replace_link(link, Rtt(0))?;
-		info!(respawned, "agent link reconnected");
+		info!(respawned, "linked to {} again", self.0.host);
 		self.0.epoch.send_modify(|epoch| *epoch += 1);
 
 		if !ctx.target.options.disable_iroh {
@@ -1259,13 +1265,26 @@ impl Remowt {
 	}
 }
 
+/// The host of a link that ended although it is still in use, and nothing once the caller let go of
+/// it.
+fn lost(remowt: &Weak<RemowtInner>) -> Option<String> {
+	let host = remowt.upgrade().map(|remowt| remowt.host.clone());
+	if host.is_none() {
+		debug!("the link was closed");
+	}
+	host
+}
+
 fn spawn_reconnect_supervisor(remowt: &Remowt, closed: oneshot::Receiver<()>) {
 	let weak = Arc::downgrade(&remowt.0);
 	tokio::spawn(async move {
 		let mut closed = closed;
 		loop {
 			let _ = closed.await;
-			warn!("agent link lost, reconnecting");
+			let Some(host) = lost(&weak) else {
+				return;
+			};
+			warn!("lost the link to {host}, reconnecting");
 			let mut delay = Duration::from_secs(1);
 			closed = loop {
 				let Some(inner) = weak.upgrade() else {
@@ -1275,10 +1294,13 @@ fn spawn_reconnect_supervisor(remowt: &Remowt, closed: oneshot::Receiver<()>) {
 				match remowt.reconnect_once().await {
 					Ok(closed) => break closed,
 					Err(e) => {
-						warn!("reconnect failed: {e:#}, retrying in {delay:?}");
+						drop(remowt);
+						if lost(&weak).is_none() {
+							return;
+						}
+						warn!("reconnecting to {host} failed: {e:#}, retrying in {delay:?}");
 					}
 				}
-				drop(remowt);
 				tokio::time::sleep(delay).await;
 				delay = (delay * 2).min(RECONNECT_MAX_BACKOFF);
 			};
@@ -1293,7 +1315,10 @@ fn spawn_privileged_supervisor(remowt: &Remowt, started: StartedPrivileged) {
 		let mut started = started;
 		loop {
 			let _ = (&mut started.closed).await;
-			warn!("privileged agent link lost, reconnecting");
+			let Some(host) = lost(&weak) else {
+				return;
+			};
+			warn!("lost the link to the privileged agent on {host}, reconnecting");
 			let mut delay = Duration::from_secs(1);
 			loop {
 				let Some(inner) = weak.upgrade() else {
@@ -1302,24 +1327,26 @@ fn spawn_privileged_supervisor(remowt: &Remowt, started: StartedPrivileged) {
 				let remowt = Remowt(inner);
 				let gone = started.exit.gone();
 				if gone {
-					warn!("privileged agent is gone, starting a new one");
+					warn!("the privileged agent on {host} is gone, starting a new one");
 					match remowt.start_privileged().await {
 						Ok(fresh) => {
 							*remowt.0.elevated.lock().await = Some(fresh.link.clone());
 							started = fresh;
-							info!("privileged agent restarted");
+							info!("restarted the privileged agent on {host}");
 							break;
 						}
-						Err(e) => warn!("restarting the privileged agent failed: {e:#}"),
+						Err(e) => warn!("restarting the privileged agent on {host} failed: {e:#}"),
 					}
 				} else {
 					match remowt.link_privileged(&started.link).await {
 						Ok(closed) => {
 							started.closed = closed;
-							info!("privileged agent link reconnected");
+							info!("linked to the privileged agent on {host} again");
 							break;
 						}
-						Err(e) => debug!("privileged agent link reconnect failed: {e:#}"),
+						Err(e) => {
+							debug!("reconnecting to the privileged agent on {host} failed: {e:#}")
+						}
 					}
 				}
 				drop(remowt);

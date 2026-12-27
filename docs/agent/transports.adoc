@@ -81,6 +81,9 @@ checks in a row were not answered. It then connects again, trying at least every
 is typed meanwhile is sent afterwards. While the iroh
 link still works, losing the ssh connection isn't noticeable.
 
+A lost link is logged as a warning with the host as the client named it. Closing one on
+purpose, by dropping the `Remowt`, logs nothing.
+
 When `remowt-ssh` ends normally, everything it started ends at once. When it is
 killed, that takes until the time is over.
 
