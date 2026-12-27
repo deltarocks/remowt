@@ -55,7 +55,7 @@ remowt-guestfs.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-nix = { workspace = true, features = ["mount", "sched"] }
+nix = { workspace = true, features = ["mount", "poll", "sched"] }
 remowt-video.workspace = true
 remowt-viewer.workspace = true
 wayland-client.workspace = true

@@ -23,12 +23,14 @@ impl DesktopPrompter {
 		let _guard = self.one_at_a_time.lock().await;
 		let title = prompt.title.clone();
 		let (answer, answered) = oneshot::channel();
-		let dialog = Dialog::new(prompt, question, answer);
+		let animated = matches!(question, Question::Text { .. });
+		let mut dialog = Dialog::new(prompt, question, answer);
 		let (_cancel, cancelled) = UnixStream::pair().map_err(failed)?;
 		let (ended, end) = oneshot::channel();
 		std::thread::Builder::new()
 			.name("remowt-prompt".to_owned())
 			.spawn(move || {
+				dialog.still = !animated || crate::motion::is_reduced();
 				let result = remowt_ui::show_prompt(Box::new(dialog), &title, cancelled.into());
 				let _ = ended.send(result);
 			})

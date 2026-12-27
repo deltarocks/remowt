@@ -36,6 +36,15 @@ impl Color {
 		[v >> 24, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff]
 	}
 
+	pub fn mix(self, other: Self, share: f32) -> Self {
+		let (from, to) = (self.channels(), other.channels());
+		let mixed = std::array::from_fn::<u32, 4, _>(|i| {
+			(from[i] as f32 + (to[i] as f32 - from[i] as f32) * share).round() as u32
+		});
+		let [a, r, g, b] = mixed;
+		Self((a << 24) | (r << 16) | (g << 8) | b)
+	}
+
 	pub(crate) fn premultiplied(self, coverage: u32) -> u32 {
 		let [a, r, g, b] = self.channels();
 		let a = a * coverage / 255;

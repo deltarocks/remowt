@@ -8,6 +8,8 @@ pub mod bifrost;
 pub mod desktop;
 #[cfg(unix)]
 mod dialog;
+#[cfg(unix)]
+mod motion;
 
 pub use remowt_link_shared::Source;
 pub use remowt_link_shared::generated::remowt::prompt::service::Error;

@@ -1,6 +1,7 @@
 use std::io;
 
 pub mod keyboard;
+pub mod motion;
 pub mod paint;
 pub mod shm;
 mod wayland;
@@ -42,6 +43,7 @@ pub enum Input {
 	Previous,
 	Backspace,
 	Clear,
+	Focused(bool),
 	PointerMoved { x: f32, y: f32 },
 	Clicked { x: f32, y: f32 },
 }
@@ -57,4 +59,7 @@ pub trait App: Send {
 	fn layout(&mut self, fonts: &mut Fonts, max: Size) -> Size;
 	fn draw(&self, fonts: &mut Fonts, canvas: &mut Canvas);
 	fn input(&mut self, input: Input) -> Flow;
+	fn animating(&self) -> bool {
+		false
+	}
 }

@@ -4592,6 +4592,7 @@ dependencies = [
  "remowt-ui",
  "tokio",
  "tracing",
+ "zbus",
 ]
 
 [[package]]

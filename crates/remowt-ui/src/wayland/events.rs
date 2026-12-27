@@ -1,6 +1,7 @@
 use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::{
 	wl_buffer::{self, WlBuffer},
+	wl_callback::{self, WlCallback},
 	wl_compositor::WlCompositor,
 	wl_data_device::{self, WlDataDevice},
 	wl_data_device_manager::WlDataDeviceManager,
@@ -67,6 +68,21 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
 		_: &Connection,
 		_: &QueueHandle<Self>,
 	) {
+	}
+}
+
+impl Dispatch<WlCallback, ()> for State {
+	fn event(
+		state: &mut Self,
+		_: &WlCallback,
+		event: wl_callback::Event,
+		_: &(),
+		_: &Connection,
+		_: &QueueHandle<Self>,
+	) {
+		if let wl_callback::Event::Done { .. } = event {
+			state.redraw = true;
+		}
 	}
 }
 
@@ -232,7 +248,11 @@ impl Dispatch<WlKeyboard, ()> for State {
 				fd,
 				size,
 			} => state.keyboard.keymap(fd, size),
-			wl_keyboard::Event::Leave { .. } => state.keyboard.leave(),
+			wl_keyboard::Event::Enter { .. } => state.input(Input::Focused(true)),
+			wl_keyboard::Event::Leave { .. } => {
+				state.keyboard.leave();
+				state.input(Input::Focused(false));
+			}
 			wl_keyboard::Event::Key {
 				key,
 				state: WEnum::Value(KeyState::Pressed),

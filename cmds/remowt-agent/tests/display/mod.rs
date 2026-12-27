@@ -1,10 +1,12 @@
 use std::io::{Read as _, Write as _};
+use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use flate2::{Decompress, FlushDecompress};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use remowt_ui_prompt::desktop::DesktopPrompter;
 use remowt_ui_prompt::{Prompt, Prompter as _};
 use tokio::time::timeout;
@@ -114,6 +116,12 @@ impl Viewer {
 		while self.relative != Some(relative) {
 			self.update();
 		}
+	}
+
+	pub fn is_quiet(&self, time: Duration) -> bool {
+		let mut fds = [PollFd::new(self.stream.as_fd(), PollFlags::POLLIN)];
+		let time = PollTimeout::try_from(time).expect("a short time");
+		poll(&mut fds, time).expect("polled") == 0
 	}
 
 	pub fn request(&mut self, incremental: bool) {

@@ -311,6 +311,9 @@ impl State {
 		}
 		self.dialog.attach(Some(&buffer), 0, 0);
 		self.dialog.damage_buffer(0, 0, i32::MAX, i32::MAX);
+		if self.app.animating() {
+			self.dialog.frame(&self.qh, ());
+		}
 		self.dialog.commit();
 
 		let position = match &self.shell {

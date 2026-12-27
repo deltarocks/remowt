@@ -68,6 +68,15 @@ current one is closed.
 A program that shows prompts in its own way, as a web page does, implements the
 `Prompter` trait or serves `remowt::prompt::Service`.
 
+== The Field
+
+The title of a prompt for text is the label of its field, as in delta-docs' forms: it is
+in the empty field, and moves above it in 250 ms once the field has the keyboard or a
+text. A title too long for the field stays a heading.
+
+Nothing moves when the desktop's settings portal says `reduced-motion` or turns off
+`enable-animations`.
+
 == Keys
 
 [cols="1,3"]

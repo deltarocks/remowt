@@ -1,3 +1,6 @@
+use std::time::{Duration, Instant};
+
+use remowt_ui::motion::Transition;
 use remowt_ui::paint::{Canvas, Color, Fonts, Overflow, Rect, Size, Style, Text};
 use remowt_ui::{App, Flow, Input};
 use tokio::sync::oneshot;
@@ -98,6 +101,16 @@ const HINT_STYLE: Style = Style {
 	color: FG_3,
 };
 const KBD_SIZE: f32 = 11.0;
+const LABEL_STYLE: Style = Style {
+	color: FG_2,
+	..INPUT_STYLE
+};
+
+// delta-docs .dd-input-field (packages/chrome/forms.css)
+const FIELD_MOTION: Duration = Duration::from_millis(250);
+const LABEL_MARGIN: f32 = 1.6;
+const LABEL_SCALE: f32 = 0.7;
+const LABEL_RISE: f32 = 1.2;
 
 const fn with_alpha(color: Color, alpha: u8) -> Color {
 	Color((color.0 & 0x00ff_ffff) | ((alpha as u32) << 24))
@@ -161,6 +174,11 @@ pub(crate) struct Dialog {
 	selected: usize,
 	hovered: Option<Hit>,
 	entered: String,
+	focused: bool,
+	pub(crate) still: bool,
+	label: Transition,
+	border: Transition,
+	now: Instant,
 	answer: Option<oneshot::Sender<Answer>>,
 
 	size: Size,
@@ -230,6 +248,11 @@ impl Dialog {
 			selected: 0,
 			hovered: None,
 			entered: String::new(),
+			focused: false,
+			still: false,
+			label: Transition::new(FIELD_MOTION),
+			border: Transition::new(FIELD_MOTION),
+			now: Instant::now(),
 			answer: Some(answer),
 			size: Size {
 				width: 0.0,
@@ -250,6 +273,30 @@ impl Dialog {
 
 	fn is_error(&self) -> bool {
 		matches!(self.question, Question::Message { error: true })
+	}
+
+	fn motion(&self, transition: Transition, on: bool) -> f32 {
+		if self.still {
+			f32::from(u8::from(on))
+		} else {
+			transition.value(self.now)
+		}
+	}
+
+	fn floats(&self) -> bool {
+		self.focused || !self.entered.is_empty()
+	}
+
+	fn title_in_field(&self, fonts: &mut Fonts, width: f32) -> bool {
+		if !matches!(self.question, Question::Text { .. }) || self.title.is_empty() {
+			return false;
+		}
+		let lines = Overflow::Wrap { lines: 2 };
+		let one = fonts.text(" ", LABEL_STYLE, width, lines).size().height;
+		fonts
+			.text(&self.title, LABEL_STYLE, width, lines)
+			.size()
+			.height <= one
 	}
 
 	fn finish(&mut self, answer: Option<Answer>) -> Flow {
@@ -434,6 +481,8 @@ impl Dialog {
 		self.hits.clear();
 
 		let inner = width - PAD_X * 2.0;
+		let input_inner = (inner - ROW_PAD_X * 2.0 - 4.0).max(20.0);
+		let labelled = self.title_in_field(fonts, input_inner);
 
 		// Top provenance strip (recessed BG_0 band like .dd-header)
 		let mut y = if !self.source.is_empty() {
@@ -499,7 +548,7 @@ impl Dialog {
 		};
 
 		// Heading (.dd-modal .heading)
-		if !self.title.is_empty() {
+		if !self.title.is_empty() && !labelled {
 			let title_style = Style {
 				color: if self.is_error() { ACCENT_RED } else { FG_0 },
 				..TITLE_STYLE
@@ -691,12 +740,14 @@ impl Dialog {
 					monospace: !echo,
 					..INPUT_STYLE
 				};
-				let input_inner = (inner - ROW_PAD_X * 2.0 - 4.0).max(20.0);
 				let text = fonts.text(line, style, input_inner, Overflow::KeepEnd);
 				let Size {
 					width: text_width,
 					height,
 				} = text.size();
+				if labelled {
+					y += LABEL_STYLE.size * LABEL_MARGIN - GAP;
+				}
 				let field = Rect {
 					x: PAD_X,
 					y,
@@ -704,7 +755,8 @@ impl Dialog {
 					height: height + ROW_PAD_Y * 2.0,
 				};
 				self.fill(field, 0.0, BG_0);
-				self.stroke(field, 0.0, 1.0, ACCENT_BRIGHT);
+				let border = self.motion(self.border, self.focused);
+				self.stroke(field, 0.0, 1.0, BG_3.mix(ACCENT_BRIGHT, border));
 				let end = if shown.is_empty() {
 					0.0
 				} else {
@@ -716,8 +768,24 @@ impl Dialog {
 					width: 2.0,
 					height: (height - 3.0).max(8.0),
 				};
-				self.fill(caret, 0.0, ACCENT_BRIGHT);
+				if self.focused {
+					self.fill(caret, 0.0, ACCENT_BRIGHT);
+				}
 				self.place(text, PAD_X + ROW_PAD_X, y + ROW_PAD_Y);
+				if labelled {
+					let raised = self.motion(self.label, self.floats());
+					let between = |from: f32, to: f32| from + (to - from) * raised;
+					let size = LABEL_STYLE.size * between(1.0, LABEL_SCALE);
+					let style = Style {
+						size,
+						..LABEL_STYLE
+					};
+					let lines = Overflow::Wrap { lines: 1 };
+					let label = fonts.text(&self.title, style, inner, lines);
+					let up = -LABEL_RISE * LABEL_STYLE.size * LABEL_SCALE;
+					let (x, top) = (between(ROW_PAD_X, 0.0), between(ROW_PAD_Y, up));
+					self.place(label, PAD_X + x, y + top);
+				}
 				y += field.height;
 				left_hint = Some(("^U", "clear".to_owned()));
 			}
@@ -839,6 +907,9 @@ impl Dialog {
 
 impl App for Dialog {
 	fn layout(&mut self, fonts: &mut Fonts, max: Size) -> Size {
+		self.now = Instant::now();
+		self.label.turn(self.floats(), self.now);
+		self.border.turn(self.focused, self.now);
 		let width = WIDTH.min(max.width);
 		let mut height = 0.0;
 		for lines in MESSAGE_LINES {
@@ -881,8 +952,16 @@ impl App for Dialog {
 		canvas.stroke(outer, OUTER_RADIUS, 1.0, BG_3);
 	}
 
+	fn animating(&self) -> bool {
+		!self.still && (self.label.runs(self.now) || self.border.runs(self.now))
+	}
+
 	fn input(&mut self, input: Input) -> Flow {
 		match input {
+			Input::Focused(focused) => {
+				self.focused = focused;
+				Flow::Redraw
+			}
 			Input::Enter => self.accept(),
 			Input::Escape => match self.question {
 				Question::Message { .. } => self.accept(),
@@ -997,6 +1076,54 @@ mod tests {
 		assert_eq!(clean("host\nKey: x", false), "host Key: x");
 		assert_eq!(clean("one\ntwo", true), "one\ntwo");
 		assert!(clean(&"x".repeat(5000), true).ends_with("x..."));
+	}
+
+	const MAX: Size = Size {
+		width: 800.0,
+		height: 600.0,
+	};
+
+	#[test]
+	fn the_label_rises_with_the_focus_and_stays_over_text() {
+		let Ok(mut fonts) = Fonts::load() else {
+			return;
+		};
+		let (mut dlg, _answered) = dialog(Question::Text { echo: false });
+		let raised = |dlg: &Dialog| dlg.motion(dlg.label, dlg.floats());
+		dlg.layout(&mut fonts, MAX);
+		assert!(!dlg.animating());
+		assert_eq!(dlg.input(Input::Focused(true)), Flow::Redraw);
+		dlg.layout(&mut fonts, MAX);
+		assert!(dlg.animating());
+		assert_eq!(raised(&dlg), 0.0);
+		std::thread::sleep(super::FIELD_MOTION);
+		dlg.layout(&mut fonts, MAX);
+		assert!(!dlg.animating());
+		assert_eq!(raised(&dlg), 1.0);
+
+		dlg.input(Input::Text("a".to_owned()));
+		dlg.input(Input::Focused(false));
+		dlg.layout(&mut fonts, MAX);
+		assert_eq!(raised(&dlg), 1.0);
+
+		dlg.input(Input::Clear);
+		dlg.still = true;
+		dlg.layout(&mut fonts, MAX);
+		assert!(!dlg.animating());
+		assert_eq!(raised(&dlg), 0.0);
+	}
+
+	#[test]
+	fn a_long_title_stays_a_heading() {
+		let Ok(mut fonts) = Fonts::load() else {
+			return;
+		};
+		let (mut dlg, _answered) = dialog(Question::Text { echo: true });
+		assert!(dlg.title_in_field(&mut fonts, 400.0));
+		dlg.title = "Verification code ".repeat(20);
+		assert!(!dlg.title_in_field(&mut fonts, 400.0));
+		let (dlg, _answered) = dialog(choice());
+		assert!(!dlg.title_in_field(&mut fonts, 400.0));
 	}
 
 	#[test]
