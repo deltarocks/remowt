@@ -73,8 +73,8 @@ const BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bu
 const SYSTEM_PATHS: [&str; 3] = ["/run/current-system/sw/bin", "/usr/bin", "/bin"];
 
 #[derive(Serialize, Deserialize)]
-pub enum Report {
-	Ready(Box<Running>),
+pub enum Report<T = Running> {
+	Ready(Box<T>),
 	Taken,
 	Failed(String),
 }
@@ -87,7 +87,7 @@ struct Session {
 
 pub async fn supervise(base: PathBuf, spec: &str) -> anyhow::Result<()> {
 	if let Err(e) = hold(base, spec).await {
-		report(&Report::Failed(format!("{e:#}")));
+		report(&Report::<Running>::Failed(format!("{e:#}")));
 		return Err(e);
 	}
 	Ok(())
@@ -98,13 +98,13 @@ async fn hold(base: PathBuf, spec: &str) -> anyhow::Result<()> {
 	let spec: Spec = serde_json::from_str(spec)?;
 	let place = Place::new(base, &spec.name).map_err(|e| anyhow!(e))?;
 	let Some(lock) = place.take().context("locking the session")? else {
-		report(&Report::Taken);
+		report(&Report::<Running>::Taken);
 		return Ok(());
 	};
 	let mut stop = signal(SignalKind::terminate())?;
 	place.fresh_dir()?;
 	dup2_stderr(File::create(place.log())?)?;
-	let unit = own_scope(&spec.name).await;
+	let unit = own_scope("compositor", &spec.name).await;
 
 	let started = tokio::select! {
 		started = start(&place, spec, unit.clone()) => started,
@@ -132,7 +132,7 @@ async fn hold(base: PathBuf, spec: &str) -> anyhow::Result<()> {
 	result
 }
 
-fn report(report: &Report) {
+pub fn report(report: &Report<impl Serialize>) {
 	let line = serde_json::to_string(report).expect("a report is plain data");
 	let mut out = io::stdout();
 	let _ = writeln!(out, "{line}").and_then(|()| out.flush());
@@ -201,7 +201,7 @@ async fn start(place: &Place, spec: Spec, unit: Option<String>) -> anyhow::Resul
 	})
 }
 
-fn child(program: &Path) -> Command {
+pub fn child(program: &Path) -> Command {
 	let mut command = Command::new(program);
 	command
 		.stdin(Stdio::null())
@@ -259,7 +259,7 @@ fn dbus_daemon() -> anyhow::Result<PathBuf> {
 		.context("dbus-daemon is not installed")
 }
 
-fn escaped(path: &Path) -> String {
+pub fn escaped(path: &Path) -> String {
 	path.as_os_str()
 		.as_bytes()
 		.iter()
@@ -299,13 +299,13 @@ async fn user_systemd(
 	timeout(STEP, call).await?
 }
 
-async fn own_scope(name: &str) -> Option<String> {
+pub async fn own_scope(kind: &str, name: &str) -> Option<String> {
 	if !Path::new("/run/systemd/system").is_dir() {
 		return None;
 	}
 	let pid = std::process::id();
-	let unit = format!("remowt-compositor-{name}-{pid}.scope");
-	match enter_scope(&unit, pid).await {
+	let unit = format!("remowt-{kind}-{name}-{pid}.scope");
+	match enter_scope(kind, &unit, pid).await {
 		Ok(()) => Some(unit),
 		Err(e) => {
 			warn!("no scope of its own, the session ends with the agent's unit: {e:#}");
@@ -314,10 +314,10 @@ async fn own_scope(name: &str) -> Option<String> {
 	}
 }
 
-async fn enter_scope(unit: &str, pid: u32) -> anyhow::Result<()> {
+async fn enter_scope(kind: &str, unit: &str, pid: u32) -> anyhow::Result<()> {
 	let properties = vec![
 		("PIDs", Value::from(vec![pid])),
-		("Description", Value::from("remowt compositor session")),
+		("Description", Value::from(format!("remowt {kind} session"))),
 		("CollectMode", Value::from("inactive-or-failed")),
 	];
 	let others: Vec<(&str, Vec<(&str, Value<'_>)>)> = Vec::new();
@@ -334,7 +334,7 @@ async fn enter_scope(unit: &str, pid: u32) -> anyhow::Result<()> {
 	.context("waiting for the scope")?
 }
 
-async fn end_leftovers(unit: Option<&str>) {
+pub async fn end_leftovers(unit: Option<&str>) {
 	let _ = killpg(getpgrp(), Signal::SIGTERM);
 	if let Some(unit) = unit
 		&& let Err(e) = user_systemd("StopUnit", &(unit, "replace")).await

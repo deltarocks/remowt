@@ -21,6 +21,9 @@ link runs over:
 sockets. With the other transports it is optional and random by default,
 since the host learns the agent's address from the hello below.
 
+`--login-session` says that the login session the agent runs in was opened for it. It
+then answers xref:../display/prompts.adoc#_polkit[polkit] for all of that session.
+
 == Hello
 
 Every link starts with the hello of bifrostlink. The client or host connects, and

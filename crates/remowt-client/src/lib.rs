@@ -428,7 +428,7 @@ async fn spawn_listen_agent(
 	ch.exec(
 		true,
 		format!(
-			"setsid {} real-agent --id {id} --listen {} --client-key {}",
+			"setsid {} real-agent --login-session --id {id} --listen {} --client-key {}",
 			sh_quote(agent_path),
 			sh_quote(sock),
 			key_to_hex(&key.public())
@@ -688,7 +688,10 @@ impl Remowt {
 			cmd_chan
 				.exec(
 					true,
-					format!("{} real-agent --id {id}", sh_quote(&agent_path)),
+					format!(
+						"{} real-agent --login-session --id {id}",
+						sh_quote(&agent_path)
+					),
 				)
 				.await?;
 

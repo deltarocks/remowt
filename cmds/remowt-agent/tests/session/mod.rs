@@ -25,10 +25,16 @@ impl Agent {
 		Self::start_by(command, runtime).await
 	}
 
-	pub async fn start_by(mut command: Command, runtime: &Path) -> Self {
+	pub async fn start_by(command: Command, runtime: &Path) -> Self {
+		Self::start_as(command, &["--local"], runtime).await
+	}
+
+	pub async fn start_as(mut command: Command, role: &[&str], runtime: &Path) -> Self {
 		let id = ConnId::generate();
 		let mut process = command
-			.args(["real-agent", "--local", "--id", &id.to_string()])
+			.arg("real-agent")
+			.args(role)
+			.args(["--id", &id.to_string()])
 			.env("XDG_RUNTIME_DIR", runtime)
 			.stdin(Stdio::piped())
 			.stdout(Stdio::piped())

@@ -322,7 +322,7 @@ fn serve_until_stopped(args: ServiceArgs, stop: Arc<Notify>, stopping: impl Fn()
 		};
 		info!("the service started");
 		tokio::select! {
-			served = crate::main_real_agent(ConnId::generate(), transport, true, false, share.clone()) => served,
+			served = crate::main_real_agent(ConnId::generate(), transport, true, false, false, share.clone()) => served,
 			_ = stop.notified() => {
 				info!("the service is stopping");
 				stopping();

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
+use anyhow::{bail, ensure};
 use camino::Utf8PathBuf;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -20,18 +21,20 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::time::{Instant, sleep, timeout};
 
-mod place;
-mod supervisor;
+pub mod place;
+pub mod supervisor;
 
 use place::{Place, Running, Spec};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use supervisor::Report;
 pub use supervisor::supervise;
 
 pub const SUPERVISOR: &str = "compositor-session";
 
-const START: Duration = Duration::from_secs(45);
+pub const START: Duration = Duration::from_secs(45);
 const STOP: Duration = Duration::from_secs(20);
-const POLL: Duration = Duration::from_millis(20);
+pub const POLL: Duration = Duration::from_millis(20);
 const AUTO: &str = "auto";
 const NONE: &str = "none";
 
@@ -70,7 +73,7 @@ fn io_failed(e: io::Error) -> Error {
 }
 
 fn base() -> Result<PathBuf, Error> {
-	place::base().map_err(io_failed)
+	place::base("gui").map_err(io_failed)
 }
 
 fn place(name: &str) -> Result<Place, Error> {
@@ -162,35 +165,57 @@ fn session(running: Running) -> Result<Session, Error> {
 	})
 }
 
-async fn start(base: PathBuf, spec: &Spec) -> Result<Report, Error> {
-	let spec = serde_json::to_string(spec).map_err(start_failed)?;
+pub async fn start<T: DeserializeOwned>(
+	supervisor: &str,
+	base: PathBuf,
+	spec: &impl Serialize,
+) -> anyhow::Result<Report<T>> {
+	let spec = serde_json::to_string(spec)?;
+	let command = supervisor;
 	let mut supervisor = Command::new("/proc/self/exe")
 		.arg0("remowt-agent")
-		.arg(SUPERVISOR)
+		.arg(command)
 		.arg(base)
 		.arg(spec)
 		.current_dir("/")
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
-		.spawn()
-		.map_err(start_failed)?;
+		.spawn()?;
 	let pid = supervisor.id();
 	let mut out = BufReader::new(supervisor.stdout.take().expect("piped"));
 	tokio::spawn(async move { supervisor.wait().await });
 	let mut line = String::new();
 	match timeout(START, out.read_line(&mut line)).await {
-		Ok(read) => read.map_err(start_failed)?,
+		Ok(read) => read?,
 		Err(_) => {
 			if let Some(pid) = pid {
 				let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
 			}
-			return Err(start_failed(format!("it is not ready after {START:?}")));
+			bail!("it is not ready after {START:?}");
 		}
 	};
 	if line.is_empty() {
-		return Err(start_failed("its supervisor ended without a word"));
+		bail!("its supervisor ended without a word");
 	}
-	serde_json::from_str(&line).map_err(start_failed)
+	Ok(serde_json::from_str(&line)?)
+}
+
+pub async fn end(place: &Place) -> anyhow::Result<()> {
+	let Some(holder) = place.holder()? else {
+		return Ok(());
+	};
+	ensure!(holder.as_raw() > 0, "it runs in another pid namespace");
+	for signal in [Signal::SIGTERM, Signal::SIGKILL] {
+		let _ = kill(holder, signal);
+		let deadline = Instant::now() + STOP;
+		while Instant::now() < deadline {
+			if place.holder()? != Some(holder) {
+				return Ok(());
+			}
+			sleep(POLL).await;
+		}
+	}
+	bail!("process {holder} does not end")
 }
 
 impl Compositor {
@@ -203,7 +228,10 @@ impl Compositor {
 				return session(running);
 			}
 			if place.holder().map_err(io_failed)?.is_none() {
-				match start(base()?, &spec).await? {
+				match start(SUPERVISOR, base()?, &spec)
+					.await
+					.map_err(start_failed)?
+				{
 					Report::Ready(running) => return session(*running),
 					Report::Taken => {}
 					Report::Failed(message) => return Err(start_failed(message)),
@@ -224,7 +252,7 @@ impl Compositor {
 		tunnel: Pipe,
 	) -> Result<(), Error> {
 		let place = place(&name)?;
-		let Some(running) = place.running().map_err(io_failed)? else {
+		let Some(running) = place.running::<Running>().map_err(io_failed)? else {
 			return Err(NotRunning { name }.into());
 		};
 		if running.spec.mode != mode {
@@ -249,23 +277,7 @@ impl Compositor {
 
 	async fn stop(&self, name: String) -> Result<(), Error> {
 		let place = place(&name)?;
-		let Some(holder) = place.holder().map_err(io_failed)? else {
-			return Ok(());
-		};
-		if holder.as_raw() <= 0 {
-			return Err(stop_failed("it runs in another pid namespace"));
-		}
-		for signal in [Signal::SIGTERM, Signal::SIGKILL] {
-			let _ = kill(holder, signal);
-			let deadline = Instant::now() + STOP;
-			while Instant::now() < deadline {
-				if place.holder().map_err(io_failed)? != Some(holder) {
-					return Ok(());
-				}
-				sleep(POLL).await;
-			}
-		}
-		Err(stop_failed(format!("process {holder} does not end")))
+		end(&place).await.map_err(stop_failed)
 	}
 }
 

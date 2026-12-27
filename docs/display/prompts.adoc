@@ -32,6 +32,29 @@ prompt can't be shown. Cancelling the request closes the prompt.
 All of it is plain text. There is no markup, and a value stays next to its
 label: line breaks in it are drawn as spaces.
 
+== Polkit
+
+An agent answers polkit only for what is its own:
+
+[cols="1,3"]
+|===
+|Agent |Answers polkit for
+
+|Started by `remowt-ssh`, with `--login-session` |The login session that ssh opened for it. When logind knows of none, or it has a seat as a desktop has, only for the agent itself
+|Without `--login-session` |The agent's own process only. What it starts, and everything else of the user, stays with the agent of the user's desktop
+|With `--local` or `--privileged` |Nothing
+|Any that a client asked for a xref:../agent/system-bus.adoc[session with a system bus] |The programs that use that bus
+|`local-agent` |The user's desktop session, as it is that desktop's agent
+|===
+
+`XDG_SESSION_ID` isn't used, except by `local-agent`: a program started on a desktop
+inherits the one of that desktop.
+
+A request always ends. It fails when no client is connected within 5 seconds, when the
+client refuses or can't show the prompt, and when all its prompts together take longer
+than 5 minutes. When the user cancels, or polkit does, it is cancelled and the prompt
+closes.
+
 == Where A Prompt Is Drawn
 
 `remowt-ssh` hands a prompt to the local prompt daemon, `remowt-agent local-agent`,

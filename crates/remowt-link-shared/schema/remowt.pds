@@ -665,6 +665,33 @@ namespace(remowt) {
 		};
 	};
 
+	namespace(system_bus) {
+		@display("the system bus of the session failed: {message}")
+		error(BusFailed) {
+			field(message) => text;
+		};
+
+		throws(BusFailed);
+
+		def(Session) {
+			export;
+		} => container {
+			field(env) => array(Count: varu64) => subprocess::EnvVar;
+			field(programs) => path;
+			field(unit) => option => text;
+		};
+
+		service(Service) {
+			request(ensure, id: 1) {
+				field(name) => text;
+			} => Session;
+
+			request(stop, id: 2) {
+				field(name) => text;
+			};
+		};
+	};
+
 	namespace(compositor) {
 		@display("invalid session: {message}")
 		error(BadSpec) {

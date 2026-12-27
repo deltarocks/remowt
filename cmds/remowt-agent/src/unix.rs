@@ -6,7 +6,7 @@ use std::io;
 use std::io::Write as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -23,13 +23,91 @@ use tempfile::TempDir;
 use tokio::fs;
 use tokio::net::UnixListener;
 use tokio::task::AbortHandle;
+use tokio::time::timeout;
 use tracing::{debug, trace, warn};
-use zbus::fdo;
-use zbus::zvariant::{OwnedValue, Str};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Str};
 use zbus::{Connection, interface};
 use zbus_polkit::policykit1::Subject;
 
 use crate::helper::{Helper, SocketHelper, SuidHelper};
+
+const ANSWER_LIMIT: Duration = Duration::from_secs(5 * 60);
+const CLIENT_LIMIT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.PolicyKit1.Error")]
+enum AuthError {
+	#[zbus(error)]
+	ZBus(zbus::Error),
+	Failed(String),
+	Cancelled(String),
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) struct Program {
+	pub client: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+type Programs = Arc<Mutex<HashMap<u32, Program>>>;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct BusSession {
+	name: String,
+	programs: Programs,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct ProcessAgents {
+	authority: zbus_polkit::policykit1::AuthorityProxy<'static>,
+	subjects: tokio::sync::Mutex<HashMap<u32, Subject>>,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcessAgents {
+	pub async fn new(
+		conn: Connection,
+		rpc: Rpc<BifConfig>,
+		name: String,
+		programs: Programs,
+	) -> anyhow::Result<Self> {
+		let helper = SocketHelper {
+			fallback: SuidHelper,
+		};
+		let prompter = PromptEndpointsClient::new(rpc.remote(Address::User));
+		let mut agent = Agent::new(helper, prompter, Some(rpc));
+		agent.session = Some(BusSession { name, programs });
+		conn.object_server().at(OBJ_PATH, agent).await?;
+		Ok(Self {
+			authority: zbus_polkit::policykit1::AuthorityProxy::new(&conn).await?,
+			subjects: tokio::sync::Mutex::default(),
+		})
+	}
+
+	pub async fn register(&self, pid: u32) -> anyhow::Result<()> {
+		let subject = Subject::new_for_owner(pid, None, None)?;
+		self.authority
+			.register_authentication_agent(&subject, "C", OBJ_PATH)
+			.await?;
+		self.subjects.lock().await.insert(pid, subject);
+		Ok(())
+	}
+
+	pub async fn unregister(&self, pid: u32) {
+		let Some(subject) = self.subjects.lock().await.remove(&pid) else {
+			return;
+		};
+		if let Err(e) = self
+			.authority
+			.unregister_authentication_agent(&subject, OBJ_PATH)
+			.await
+		{
+			debug!("polkit keeps the agent of process {pid}: {e}");
+		}
+	}
+}
 
 struct CancelTaskOnDrop {
 	tasks: Arc<Mutex<HashMap<String, AbortHandle>>>,
@@ -37,7 +115,6 @@ struct CancelTaskOnDrop {
 }
 impl Drop for CancelTaskOnDrop {
 	fn drop(&mut self) {
-		debug!("cancel on drop");
 		if let Some(task) = self
 			.tasks
 			.lock()
@@ -53,13 +130,21 @@ struct Agent<H, P> {
 	tasks: Arc<Mutex<HashMap<String, AbortHandle>>>,
 	helper: H,
 	prompter: P,
+	client: Option<Rpc<BifConfig>>,
+	limit: Duration,
+	#[cfg(target_os = "linux")]
+	session: Option<BusSession>,
 }
 impl<H, P> Agent<H, P> {
-	fn new(helper: H, prompter: P) -> Self {
+	fn new(helper: H, prompter: P, client: Option<Rpc<BifConfig>>) -> Self {
 		Agent {
 			tasks: Arc::new(Mutex::new(HashMap::new())),
 			helper,
 			prompter,
+			client,
+			limit: ANSWER_LIMIT,
+			#[cfg(target_os = "linux")]
+			session: None,
 		}
 	}
 }
@@ -80,16 +165,32 @@ where
 		mut details: BTreeMap<String, String>,
 		cookie: String,
 		identities: Vec<Identity>,
-	) -> zbus::fdo::Result<()> {
+	) -> Result<(), AuthError> {
 		debug!("begin auth");
-		let _cancel_guard = Arc::new(OnceLock::new());
-		let task = {
+		if let Some(client) = &self.client {
+			let reached = timeout(CLIENT_LIMIT, client.wait_for_connection_to(Address::User)).await;
+			if !matches!(reached, Ok(Ok(()))) {
+				warn!("no client to answer polkit");
+				return Err(AuthError::Failed("no client is connected".to_owned()));
+			}
+		}
+		let mut task = {
 			let helper = self.helper.clone();
 			let prompter = self.prompter.clone();
 			let cookie = cookie.clone();
-			let _cancel_guard = _cancel_guard.clone();
+			let mut source = vec![Source(Cow::Borrowed("polkit agent"))];
+			#[cfg(target_os = "linux")]
+			if let Some(session) = &self.session {
+				source.insert(0, Source(Cow::Owned(session.name.clone())));
+				if let Some(subject) = details.get_mut("polkit.subject-pid") {
+					let programs = session.programs.lock().expect("not poisoned");
+					let relayed = subject.parse().ok().and_then(|pid| programs.get(&pid));
+					if let Some(Program { client }) = relayed {
+						*subject = client.map(|pid| pid.to_string()).unwrap_or_default();
+					}
+				}
+			}
 			tokio::task::spawn(async move {
-				let _cancel_guard = _cancel_guard.clone();
 				trace!("conversation task");
 				let mut shown = vec![detail("Action", action_id)];
 				for (label, key) in [
@@ -105,7 +206,7 @@ where
 					}
 				}
 				let mut prompter = PrependSourcePrompter {
-					source: vec![Source(Cow::Borrowed("polkit agent"))],
+					source,
 					message,
 					details: shown,
 					prompter,
@@ -118,7 +219,7 @@ where
 				debug!("choose identity");
 				let choosen_identity = match identity_displays.len() {
 					0 => {
-						return Err(fdo::Error::AuthFailed(
+						return Err(AuthError::Failed(
 							"no identity to authenticate as".to_owned(),
 						));
 					}
@@ -133,22 +234,23 @@ where
 						.map_err(prompt_err)?,
 				};
 				debug!("identity chosen");
+				let Some(identity) = identities.get(choosen_identity as usize) else {
+					return Err(AuthError::Failed("no such identity".to_owned()));
+				};
 
-				prompter.details.push(detail(
-					"Identity",
-					identities[choosen_identity as usize].to_string(),
-				));
+				prompter
+					.details
+					.push(detail("Identity", identity.to_string()));
 
 				prompter.source.push(Source(Cow::Borrowed("polkit daemon")));
 
 				helper
-					.help_me(
-						&cookie,
-						prompter,
-						identities[choosen_identity as usize].clone(),
-					)
+					.help_me(&cookie, prompter, identity.clone())
 					.await
-					.map_err(|e| fdo::Error::Failed(e.to_string()))?;
+					.map_err(|e| match e.downcast::<remowt_ui_prompt::Error>() {
+						Ok(e) => prompt_err(e),
+						Err(e) => AuthError::Failed(e.to_string()),
+					})?;
 				// let connection = Connection::system().await?;
 				// let helper = PolkitHelperProxy::new(&connection).await?;
 
@@ -160,14 +262,23 @@ where
 			.unwrap()
 			.insert(cookie.clone(), task.abort_handle());
 		debug!("abort handle stored");
-		let _ = _cancel_guard.set(CancelTaskOnDrop {
+		let _cancel_guard = CancelTaskOnDrop {
 			tasks: self.tasks.clone(),
-			handle: cookie.clone(),
-		});
+			handle: cookie,
+		};
 
-		let _ = task.await;
-
-		Ok(())
+		let result = match timeout(self.limit, &mut task).await {
+			Ok(Ok(result)) => result,
+			Ok(Err(_)) => Err(AuthError::Cancelled("polkit cancelled it".to_owned())),
+			Err(_) => Err(AuthError::Failed(format!(
+				"no answer after {:?}",
+				self.limit
+			))),
+		};
+		if let Err(e) = &result {
+			warn!("polkit authentication failed: {e}");
+		}
+		result
 	}
 
 	/// CancelAuthentication method
@@ -189,13 +300,13 @@ fn detail(label: &str, value: String) -> Detail {
 	}
 }
 
-fn prompt_err(value: remowt_ui_prompt::Error) -> fdo::Error {
+fn prompt_err(value: remowt_ui_prompt::Error) -> AuthError {
 	use remowt_ui_prompt::Error;
 	match value {
-		Error::Cancelled(_) => fdo::Error::NoReply("input was cancelled".to_owned()),
-		Error::Rpc(e) => fdo::Error::NoReply(format!("remote error occured: {e}")),
-		Error::Codec(e) => fdo::Error::NoReply(format!("message could not be coded: {e}")),
-		Error::InputFailed(e) => fdo::Error::Failed(e.message),
+		Error::Cancelled(_) => AuthError::Cancelled("input was cancelled".to_owned()),
+		Error::Rpc(e) => AuthError::Failed(format!("remote error occured: {e}")),
+		Error::Codec(e) => AuthError::Failed(format!("message could not be coded: {e}")),
+		Error::InputFailed(e) => AuthError::Failed(e.message),
 	}
 }
 
@@ -220,7 +331,8 @@ pub(crate) async fn main_real() -> anyhow::Result<()> {
 		fallback: SuidHelper,
 	};
 	let prompter = DesktopPrompter::default();
-	register_auth_agent(&system_conn, Agent::new(helper, prompter.clone())).await?;
+	let agent = Agent::new(helper, prompter.clone(), None);
+	register_auth_agent(&system_conn, agent, &desktop_subject()?).await?;
 
 	let rpc = Rpc::<BifConfig>::new(Address::User);
 	serve_prompts(&rpc, prompter);
@@ -283,6 +395,7 @@ pub(crate) async fn serve_extras(
 	helpers: TempDir,
 	privileged: bool,
 	local: bool,
+	login_session: bool,
 ) -> anyhow::Result<(TempDir, Option<Connection>)> {
 	let user_prompter = PromptEndpointsClient::new(rpc.remote(Address::User));
 	gateway::serve(rpc.clone(), &helpers.path().join(gateway::SOCKET_NAME)).await?;
@@ -293,7 +406,9 @@ pub(crate) async fn serve_extras(
 			let helper = SocketHelper {
 				fallback: SuidHelper,
 			};
-			register_auth_agent(&conn, Agent::new(helper, user_prompter)).await?;
+			let subject = own_subject(&conn, login_session).await?;
+			let agent = Agent::new(helper, user_prompter, Some(rpc.clone()));
+			register_auth_agent(&conn, agent, &subject).await?;
 			anyhow::Ok(conn)
 		}
 		.await;
@@ -355,7 +470,7 @@ async fn client_accept_loop(
 				_ = closed => None,
 				accepted = listener.accept() => Some(accepted),
 			},
-			None => match tokio::time::timeout(CLIENT_IDLE_TIMEOUT, listener.accept()).await {
+			None => match timeout(CLIENT_IDLE_TIMEOUT, listener.accept()).await {
 				Ok(accepted) => Some(accepted),
 				Err(_) => {
 					debug!("no client for {CLIENT_IDLE_TIMEOUT:?}, exiting");
@@ -395,7 +510,11 @@ async fn client_accept_loop(
 	}
 }
 
-async fn register_auth_agent<H, P>(conn: &Connection, agent: Agent<H, P>) -> anyhow::Result<()>
+async fn register_auth_agent<H, P>(
+	conn: &Connection,
+	agent: Agent<H, P>,
+	subject: &Subject,
+) -> anyhow::Result<()>
 where
 	H: Helper + Clone + Send + Sync + 'static,
 	P: Prompter + Clone + Send + Sync + 'static,
@@ -403,30 +522,59 @@ where
 	let proxy = zbus_polkit::policykit1::AuthorityProxy::new(conn).await?;
 	conn.object_server().at(OBJ_PATH, agent).await?;
 
-	let subject = auth_agent_subject()?;
 	proxy
-		.register_authentication_agent(&subject, "C", OBJ_PATH)
+		.register_authentication_agent(subject, "C", OBJ_PATH)
 		.await?;
 	debug!(kind = subject.subject_kind, "registered polkit agent");
 	Ok(())
 }
 
-fn auth_agent_subject() -> anyhow::Result<Subject> {
-	let mut details = HashMap::new();
-	if let Ok(session_id) = std::env::var("XDG_SESSION_ID") {
-		let val: OwnedValue = Str::from(session_id).into();
-		details.insert("session-id".to_string(), val);
-		return Ok(Subject {
-			subject_kind: "unix-session".to_string(),
-			subject_details: details,
-		});
+fn session_subject(id: String) -> Subject {
+	let id: OwnedValue = Str::from(id).into();
+	Subject {
+		subject_kind: "unix-session".to_owned(),
+		subject_details: HashMap::from([("session-id".to_owned(), id)]),
 	}
+}
 
-	details.insert("pid".to_string(), OwnedValue::from(std::process::id()));
-	Ok(Subject {
-		subject_kind: "unix-process".to_string(),
-		subject_details: details,
-	})
+fn process_subject() -> anyhow::Result<Subject> {
+	Ok(Subject::new_for_owner(std::process::id(), None, None)?)
+}
+
+fn desktop_subject() -> anyhow::Result<Subject> {
+	match std::env::var("XDG_SESSION_ID") {
+		Ok(id) => Ok(session_subject(id)),
+		Err(_) => process_subject(),
+	}
+}
+
+async fn own_subject(conn: &Connection, login_session: bool) -> anyhow::Result<Subject> {
+	if login_session {
+		match session_without_seat(conn).await {
+			Ok(Some(id)) => return Ok(session_subject(id)),
+			Ok(None) => warn!("the login session has a seat, answering polkit for the agent only"),
+			Err(e) => warn!("no login session, answering polkit for the agent only: {e}"),
+		}
+	}
+	process_subject()
+}
+
+async fn session_without_seat(conn: &Connection) -> zbus::Result<Option<String>> {
+	const LOGIND: &str = "org.freedesktop.login1";
+	let manager = zbus::Proxy::new(
+		conn,
+		LOGIND,
+		"/org/freedesktop/login1",
+		"org.freedesktop.login1.Manager",
+	)
+	.await?;
+	let path: OwnedObjectPath = manager.call("GetSessionByPID", &std::process::id()).await?;
+	let session = zbus::Proxy::new(conn, LOGIND, path, "org.freedesktop.login1.Session").await?;
+	let (seat, _): (String, OwnedObjectPath) = session.get_property("Seat").await?;
+	if !seat.is_empty() {
+		return Ok(None);
+	}
+	session.get_property("Id").await.map(Some)
 }
 
 fn sh_quote(s: &str) -> String {
@@ -450,5 +598,163 @@ unsafe fn prepend_path(dir: &std::path::Path) {
 	};
 	unsafe {
 		std::env::set_var("PATH", value);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::atomic::{AtomicU8, Ordering};
+
+	use remowt_link_shared::ConnId;
+	use remowt_link_shared::generated::remowt::prompt::Cancelled;
+	use tokio::time::Instant;
+
+	use super::*;
+
+	#[derive(Clone)]
+	struct AskingHelper;
+	impl Helper for AskingHelper {
+		async fn help_me<P: Prompter + Send + Sync + 'static>(
+			&self,
+			_cookie: &str,
+			prompt: P,
+			_identity: Identity,
+		) -> anyhow::Result<()> {
+			let answer = prompt.prompt_text(&Prompt::new("Password"), false).await?;
+			anyhow::ensure!(answer == "right", "helper reported failure");
+			Ok(())
+		}
+	}
+
+	#[derive(Clone)]
+	enum Person {
+		Answers(&'static str),
+		Cancels,
+		Chooses(u32),
+		Away(Arc<AtomicU8>),
+	}
+
+	const WAITING: u8 = 0;
+	const OPEN: u8 = 1;
+	const CLOSED: u8 = 2;
+
+	struct Closed(Arc<AtomicU8>);
+	impl Drop for Closed {
+		fn drop(&mut self) {
+			self.0.store(CLOSED, Ordering::SeqCst);
+		}
+	}
+
+	impl Prompter for Person {
+		async fn prompt_enum(&self, _: &Prompt, _: &[&str]) -> remowt_ui_prompt::Result<u32> {
+			match self {
+				Person::Chooses(index) => Ok(*index),
+				_ => Ok(0),
+			}
+		}
+
+		async fn prompt_text(&self, _: &Prompt, _: bool) -> remowt_ui_prompt::Result<String> {
+			match self {
+				Person::Answers(answer) => Ok((*answer).to_owned()),
+				Person::Cancels => Err(Cancelled {}.into()),
+				Person::Chooses(_) => Ok("right".to_owned()),
+				Person::Away(state) => {
+					state.store(OPEN, Ordering::SeqCst);
+					let _closed = Closed(state.clone());
+					pending().await
+				}
+			}
+		}
+
+		async fn display_text(&self, _: &Prompt, _: bool) -> remowt_ui_prompt::Result<()> {
+			Ok(())
+		}
+	}
+
+	fn identity() -> Identity {
+		Identity {
+			kind: "unix-user".to_owned(),
+			details: HashMap::from([("uid".to_owned(), OwnedValue::from(0u32))]),
+		}
+	}
+
+	async fn begin(
+		agent: &Agent<AskingHelper, Person>,
+		identities: Vec<Identity>,
+	) -> Result<(), AuthError> {
+		agent
+			.begin_authentication(
+				"rocks.delta.test".to_owned(),
+				"Test".to_owned(),
+				String::new(),
+				BTreeMap::new(),
+				"cookie".to_owned(),
+				identities,
+			)
+			.await
+	}
+
+	fn agent(person: Person) -> Agent<AskingHelper, Person> {
+		Agent::new(AskingHelper, person, None)
+	}
+
+	#[tokio::test]
+	async fn the_outcome_reaches_polkit() {
+		let right = begin(&agent(Person::Answers("right")), vec![identity()]).await;
+		assert!(right.is_ok(), "{right:?}");
+		let wrong = begin(&agent(Person::Answers("wrong")), vec![identity()]).await;
+		assert!(matches!(wrong, Err(AuthError::Failed(_))), "{wrong:?}");
+		let cancelled = begin(&agent(Person::Cancels), vec![identity()]).await;
+		assert!(
+			matches!(cancelled, Err(AuthError::Cancelled(_))),
+			"{cancelled:?}"
+		);
+	}
+
+	#[tokio::test]
+	async fn a_choice_that_was_not_offered_fails() {
+		let agent = agent(Person::Chooses(2));
+		let chosen = begin(&agent, vec![identity(), identity()]).await;
+		assert!(matches!(chosen, Err(AuthError::Failed(_))), "{chosen:?}");
+		let nobody = begin(&agent, vec![]).await;
+		assert!(matches!(nobody, Err(AuthError::Failed(_))), "{nobody:?}");
+	}
+
+	#[tokio::test]
+	async fn a_prompt_nobody_answers_ends() {
+		let state = Arc::new(AtomicU8::new(WAITING));
+		let mut agent = agent(Person::Away(state.clone()));
+		agent.limit = Duration::from_millis(50);
+		let result = begin(&agent, vec![identity()]).await;
+		assert!(matches!(result, Err(AuthError::Failed(_))), "{result:?}");
+		assert!(agent.tasks.lock().expect("lock").is_empty());
+		tokio::task::yield_now().await;
+		assert_eq!(state.load(Ordering::SeqCst), CLOSED);
+	}
+
+	#[tokio::test]
+	async fn polkit_can_cancel_a_prompt() {
+		let state = Arc::new(AtomicU8::new(WAITING));
+		let agent = agent(Person::Away(state.clone()));
+		let cancel = async {
+			while state.load(Ordering::SeqCst) != OPEN {
+				tokio::task::yield_now().await;
+			}
+			agent.cancel_authentication("cookie").await
+		};
+		let (result, cancelled) = tokio::join!(begin(&agent, vec![identity()]), cancel);
+		assert!(cancelled.is_ok());
+		assert!(matches!(result, Err(AuthError::Cancelled(_))), "{result:?}");
+		assert_eq!(state.load(Ordering::SeqCst), CLOSED);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn without_a_client_it_fails_soon() {
+		let rpc = Rpc::<BifConfig>::new(Address::Agent(ConnId::generate()));
+		let agent = Agent::new(AskingHelper, Person::Answers("right"), Some(rpc));
+		let started = Instant::now();
+		let result = begin(&agent, vec![identity()]).await;
+		assert!(matches!(result, Err(AuthError::Failed(_))), "{result:?}");
+		assert!(started.elapsed() <= CLIENT_LIMIT + Duration::from_secs(1));
 	}
 }

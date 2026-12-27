@@ -20,6 +20,8 @@ use remowt_endpoints::{nix_daemon::NixDaemon, systemd::Systemd};
 use remowt_link_shared::generated::remowt::compositor::service::Server as _;
 #[cfg(any(target_os = "linux", windows))]
 use remowt_link_shared::generated::remowt::pty::service::Server as _;
+#[cfg(target_os = "linux")]
+use remowt_link_shared::generated::remowt::system_bus::service::Server as _;
 use remowt_link_shared::generated::remowt::{
 	forward::service::Server as _, fs::service::Server as _, guest::service::Server as _,
 	iroh_tunnel::service::Server as _, subprocess::detached::Server as _,
@@ -49,12 +51,16 @@ mod guest;
 mod guestfs;
 #[cfg(unix)]
 pub mod helper;
+#[cfg(target_os = "linux")]
+mod pkexec;
 #[cfg(any(windows, test))]
 mod service;
 mod share;
 mod share_layout;
 #[cfg(any(windows, test))]
 mod share_watch;
+#[cfg(target_os = "linux")]
+mod system_bus;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -117,6 +123,12 @@ enum Opts {
 		privileged: bool,
 		#[arg(long)]
 		local: bool,
+		#[arg(
+			long,
+			conflicts_with_all = ["privileged", "local"],
+			help = "Answer polkit for the whole login session that the agent runs in, which has to be opened for it, as by ssh"
+		)]
+		login_session: bool,
 	},
 	#[cfg(unix)]
 	LocalAgent,
@@ -128,6 +140,12 @@ enum Opts {
 	#[cfg(target_os = "linux")]
 	#[command(name = compositor::SUPERVISOR, hide = true)]
 	CompositorSession { base: PathBuf, spec: String },
+	#[cfg(target_os = "linux")]
+	#[command(name = system_bus::SUPERVISOR, hide = true)]
+	SystemBusSession { base: PathBuf, spec: String },
+	#[cfg(target_os = "linux")]
+	#[command(name = system_bus::RELAY, hide = true)]
+	SystemBusRelay { bus: PathBuf },
 	#[cfg(target_os = "linux")]
 	#[command(name = remowt_endpoints::pty::GUARD, hide = true)]
 	PtyGuard {
@@ -227,6 +245,10 @@ impl Transport {
 }
 
 fn main() -> anyhow::Result<()> {
+	#[cfg(target_os = "linux")]
+	if pkexec::is_asked_for() {
+		std::process::exit(pkexec::run());
+	}
 	let opts = Opts::parse();
 	#[cfg(windows)]
 	let log = match &opts {
@@ -273,6 +295,10 @@ fn main() -> anyhow::Result<()> {
 		Opts::Compositor(opts) => remowt_compositor::run(&opts),
 		#[cfg(target_os = "linux")]
 		Opts::CompositorSession { base, spec } => runtime.block_on(compositor::supervise(base, &spec)),
+		#[cfg(target_os = "linux")]
+		Opts::SystemBusSession { base, spec } => runtime.block_on(system_bus::supervise(base, &spec)),
+		#[cfg(target_os = "linux")]
+		Opts::SystemBusRelay { bus } => system_bus::relay(&bus),
 		#[cfg(target_os = "linux")]
 		Opts::PtyGuard { tty, command } => remowt_endpoints::pty::guard(tty, command),
 		#[cfg(windows)]
@@ -340,6 +366,7 @@ fn main() -> anyhow::Result<()> {
 			pipe,
 			privileged,
 			local,
+			login_session,
 		} => {
 			let transport = match (path, listen, serial, vsock, pipe) {
 				(Some(path), ..) => Transport::Path(path),
@@ -358,6 +385,7 @@ fn main() -> anyhow::Result<()> {
 				transport,
 				privileged,
 				local,
+				login_session,
 				None,
 			))
 		}
@@ -377,6 +405,7 @@ async fn main_real_agent(
 	transport: Transport,
 	privileged: bool,
 	local: bool,
+	login_session: bool,
 	share: Option<Arc<share::ShareState>>,
 ) -> anyhow::Result<()> {
 	let address = if privileged {
@@ -407,6 +436,8 @@ async fn main_real_agent(
 	Pty::new().register_endpoints(&rpc);
 	#[cfg(target_os = "linux")]
 	compositor::Compositor.register_endpoints(&rpc);
+	#[cfg(target_os = "linux")]
+	system_bus::SystemBus::new(&rpc).register_endpoints(&rpc);
 	Linked.register_endpoints(&rpc);
 	Detached::new().register_endpoints(&rpc);
 	#[cfg(unix)]
@@ -437,9 +468,9 @@ async fn main_real_agent(
 	}
 
 	#[cfg(unix)]
-	let _keep_alive = unix::serve_extras(&rpc, helpers, privileged, local).await?;
+	let _keep_alive = unix::serve_extras(&rpc, helpers, privileged, local, login_session).await?;
 	#[cfg(not(unix))]
-	let _ = local;
+	let _ = (local, login_session);
 
 	match transport {
 		Transport::Stdio => {

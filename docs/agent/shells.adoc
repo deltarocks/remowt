@@ -1,5 +1,5 @@
 = Shells
-:order: 3
+:order: 4
 :description: Opening interactive shells with remowt::pty, resizing and waiting for them, and how everything they started ends with them
 
 `remowt::pty` runs a program in a terminal on the agent's machine and connects

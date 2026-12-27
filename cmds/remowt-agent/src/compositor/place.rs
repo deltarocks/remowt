@@ -7,6 +7,7 @@ use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, fcntl};
 use nix::libc;
 use nix::unistd::{Pid, getuid};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 const LOCK: &str = ".lock";
@@ -49,6 +50,16 @@ pub struct Running {
 	pub unit: Option<String>,
 }
 
+pub trait Held: Serialize + DeserializeOwned {
+	fn pid(&self) -> i32;
+}
+
+impl Held for Running {
+	fn pid(&self) -> i32 {
+		self.pid
+	}
+}
+
 impl Running {
 	pub fn env(&self) -> [(&'static str, String); 3] {
 		[
@@ -59,7 +70,7 @@ impl Running {
 	}
 }
 
-pub fn base() -> io::Result<PathBuf> {
+pub fn base(kind: &str) -> io::Result<PathBuf> {
 	let uid = getuid();
 	let runtime = std::env::var_os("XDG_RUNTIME_DIR")
 		.map(PathBuf::from)
@@ -67,8 +78,8 @@ pub fn base() -> io::Result<PathBuf> {
 		.chain([PathBuf::from(format!("/run/user/{uid}"))])
 		.find(|dir| dir.is_absolute() && dir.is_dir());
 	let base = match runtime {
-		Some(dir) => dir.join("remowt-gui"),
-		None => PathBuf::from(format!("/tmp/remowt-gui-{uid}")),
+		Some(dir) => dir.join(format!("remowt-{kind}")),
+		None => PathBuf::from(format!("/tmp/remowt-{kind}-{uid}")),
 	};
 	match private_dir(&base) {
 		Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
@@ -203,7 +214,7 @@ impl Place {
 		Ok(())
 	}
 
-	pub fn running(&self) -> io::Result<Option<Running>> {
+	pub fn running<T: Held>(&self) -> io::Result<Option<T>> {
 		let Some(holder) = self.holder()? else {
 			return Ok(None);
 		};
@@ -212,8 +223,8 @@ impl Place {
 			Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
 			Err(e) => return Err(e),
 		};
-		let running: Running = serde_json::from_slice(&session)?;
-		Ok((running.pid == holder.as_raw()).then_some(running))
+		let running: T = serde_json::from_slice(&session)?;
+		Ok((running.pid() == holder.as_raw()).then_some(running))
 	}
 
 	pub fn fresh_dir(&self) -> io::Result<()> {
@@ -221,7 +232,7 @@ impl Place {
 		private_dir(&self.dir())
 	}
 
-	pub fn announce(&self, running: &Running) -> io::Result<()> {
+	pub fn announce(&self, running: &impl Held) -> io::Result<()> {
 		let written = self.dir().join("session.json.new");
 		std::fs::write(&written, serde_json::to_vec(running)?)?;
 		std::fs::rename(written, self.session())
