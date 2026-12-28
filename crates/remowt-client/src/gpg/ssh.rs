@@ -278,6 +278,14 @@ fn put(out: &mut Vec<u8>, value: &[u8]) -> Result<()> {
 	Ok(())
 }
 
+fn put_padded(out: &mut Vec<u8>, value: &[u8], length: usize) -> Result<()> {
+	let missing = length.checked_sub(value.len());
+	let missing = missing.with_context(|| format!("a part of {} bytes", value.len()))?;
+	out.resize(out.len() + missing, 0);
+	out.extend_from_slice(value);
+	Ok(())
+}
+
 fn number(value: &[u8]) -> &[u8] {
 	let zeros = value.iter().take_while(|b| **b == 0).count();
 	&value[zeros..]
@@ -308,14 +316,18 @@ fn ssh_signature(
 	let algorithm = match public.algorithm() {
 		Algorithm::Ed25519 => {
 			for part in [value(b"r")?, value(b"s")?] {
-				ensure!(part.len() <= 32, "a part of {} bytes", part.len());
-				blob.resize(blob.len() + 32 - part.len(), 0);
-				blob.extend_from_slice(part);
+				put_padded(&mut blob, part, 32)?;
 			}
 			Algorithm::Ed25519
 		}
 		Algorithm::Rsa { .. } => {
-			blob.extend_from_slice(number(value(b"s")?));
+			let modulus = public
+				.key_data()
+				.rsa()
+				.context("not an RSA key")?
+				.n()
+				.as_bytes();
+			put_padded(&mut blob, number(value(b"s")?), number(modulus).len())?;
 			Algorithm::Rsa { hash: rsa_hash }
 		}
 		other => {
@@ -328,4 +340,28 @@ fn ssh_signature(
 	put(&mut out, algorithm.as_str().as_bytes())?;
 	put(&mut out, &blob)?;
 	Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+	use russh::keys::{HashAlg, parse_public_key_base64};
+
+	use super::ssh_signature;
+
+	const RSA_1024: &str = "AAAAB3NzaC1yc2EAAAADAQABAAAAgQDWVAmxbEjprJgPq7Uw/vpwGD8LqXe8UIf26AQ+IHa5+c4j2Dl0G0s8RTN8CjF8DSFIB8HRkv2DkzMmHtqUEsG1NE5yNvceqghT9lsYRImK1Iw/sX02go0pr7QE5yyC+arhox8bl4EbIwTqGug329aYYl1U8xPMwKfPEUdzCC9yUQ==";
+
+	#[test]
+	fn a_signature_that_starts_with_zero_keeps_its_length() {
+		let public = parse_public_key_base64(RSA_1024).expect("a key");
+		let mut expression = b"(7:sig-val(3:rsa(1:s127:".to_vec();
+		expression.extend([7; 127]);
+		expression.extend(b")))");
+
+		let signature = ssh_signature(&public, Some(HashAlg::Sha256), &expression).expect("read");
+
+		let blob = &signature[4 + "rsa-sha2-256".len()..];
+		assert_eq!(blob[..4], 128_u32.to_be_bytes());
+		assert_eq!(blob[4], 0);
+		assert_eq!(blob[5..], [7; 127]);
+	}
 }
