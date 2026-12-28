@@ -2,6 +2,26 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.2.5] 2026-12-29
+
+### Added features
+
+- Own session
+- Ask for ssh passwords and passphrases
+- Ask about an unknown host key
+
+### Bugfixes
+
+- Name the host of a lost link, and close quietly
+- Wait for a detached process quietly on close
+- Keep the length of RSA signatures from gpg-agent
+
+### Dependencies
+
+- Updated `remowt-endpoints` to 0.2.5
+- Updated `remowt-link-shared` to 0.3.0
+- Updated `remowt-ui-prompt` to 0.3.0
+
 ## [v0.2.4] 2026-12-26
 
 ### Dependencies

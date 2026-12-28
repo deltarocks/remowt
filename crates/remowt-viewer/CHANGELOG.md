@@ -2,6 +2,22 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.0] 2026-12-29
+
+### Breaking changes
+
+- Prompt id
+
+### Added features
+
+- Prompt id
+
+### Dependencies
+
+- Updated `remowt-link-shared` to 0.3.0
+- Updated `remowt-ui` to 0.2.5
+- Updated `remowt-ui-prompt` to 0.3.0
+
 ## [v0.2.4] 2026-12-26
 
 ### Added features

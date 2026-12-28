@@ -38,8 +38,10 @@ impl Script {
 }
 
 impl Prompter for Script {
-	async fn prompt_enum(&self, _: &Prompt, _: &[&str]) -> PromptResult<u32> {
-		unreachable!()
+	async fn prompt_enum(&self, prompt: &Prompt, variants: &[&str]) -> PromptResult<u32> {
+		let answer = self.prompt_text(prompt, true).await?;
+		let chosen = variants.iter().position(|v| *v == answer);
+		Ok(chosen.unwrap() as u32)
 	}
 
 	async fn prompt_text(&self, prompt: &Prompt, echo: bool) -> PromptResult<String> {
@@ -199,6 +201,7 @@ impl Rig {
 			"web-1".to_owned(),
 			None,
 			Some(keys),
+			false,
 			script.map(|script| Arc::new(script) as _),
 			Arc::default(),
 		);
@@ -395,6 +398,57 @@ async fn without_anyone_to_ask_the_login_fails() {
 		format!("{e:#}").contains("authentication as op failed"),
 		"{e:#}"
 	);
+}
+
+#[tokio::test]
+async fn an_unknown_host_key_is_saved_when_the_user_takes_it() {
+	let rules = Rules {
+		password: Some("right"),
+		..Rules::default()
+	};
+	let script = Script::new(&[Some("No"), Some("Yes"), Some("right")]);
+	let rig = Rig::new(rules, Some(script.clone()), vec![], None).await;
+	let known_hosts = rig.target.options.known_hosts.clone().unwrap();
+	let host_key = std::fs::read_to_string(&known_hosts).unwrap();
+	std::fs::write(&known_hosts, "").unwrap();
+
+	let e = rig.dial().await.unwrap_err();
+	assert!(format!("{e:#}").contains("refused"), "{e:#}");
+	assert_eq!(std::fs::read_to_string(&known_hosts).unwrap(), "");
+	rig.dial().await.unwrap();
+	rig.dial().await.unwrap();
+
+	assert_eq!(std::fs::read_to_string(&known_hosts).unwrap(), host_key);
+	let title = "Unknown host key";
+	assert_eq!(script.titles(), [title, title, "Password"]);
+}
+
+#[tokio::test]
+async fn a_changed_or_revoked_host_key_and_strict_checking_never_ask() {
+	let rules = Rules {
+		password: Some("right"),
+		..Rules::default()
+	};
+	let script = Script::new(&[]);
+	let mut rig = Rig::new(rules, Some(script.clone()), vec![], None).await;
+	let known_hosts = rig.target.options.known_hosts.clone().unwrap();
+	let host_key = std::fs::read_to_string(&known_hosts).unwrap();
+	let host = host_key.split(' ').next().unwrap();
+	let other = new_key().public_key().public_key_base64();
+
+	for line in [
+		format!("{host} ssh-ed25519 {other}\n"),
+		format!("@revoked {host_key}"),
+	] {
+		std::fs::write(&known_hosts, line).unwrap();
+		let e = rig.dial().await.unwrap_err();
+		assert!(format!("{e:#}").contains("known_hosts"), "{e:#}");
+	}
+	rig.target.login.strict = true;
+	std::fs::write(&known_hosts, "").unwrap();
+	rig.dial().await.unwrap_err();
+
+	assert!(script.titles().is_empty());
 }
 
 struct GpgHome(TempDir);

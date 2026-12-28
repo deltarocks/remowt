@@ -2,6 +2,31 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.0] 2026-12-29
+
+### Breaking changes
+
+- Prompt id
+
+### Added features
+
+- Own session
+- Prompt id
+- Animated prompt field
+- Askpass shows choices and user names
+
+### Bugfixes
+
+- Show prompts whole before they are confirmed
+
+### Dependencies
+
+- Updated `remowt-compositor` to 0.2.5
+- Updated `remowt-endpoints` to 0.2.5
+- Updated `remowt-link-shared` to 0.3.0
+- Updated `remowt-plugin` to 0.2.5
+- Updated `remowt-ui-prompt` to 0.3.0
+
 ## [v0.2.4] 2026-12-26
 
 ### Added features

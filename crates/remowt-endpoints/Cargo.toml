@@ -1,23 +1,36 @@
 [package]
 name = "remowt-endpoints"
 description = "Remote endpoints served by remowt-agent"
-version.workspace = true
+version = "0.2.5"
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 bifrostlink.workspace = true
 camino.workspace = true
-rand.workspace = true
 iroh.workspace = true
+rand.workspace = true
 remowt-link-shared.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "net", "process", "rt"] }
 tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["poll", "process", "resource", "signal", "term"] }
+nix = { workspace = true, features = [
+	"poll",
+	"process",
+	"resource",
+	"signal",
+	"term",
+] }
 zbus.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = [
+	"Win32_Foundation",
+	"Win32_Security",
+	"Win32_System_Console",
+	"Win32_System_JobObjects",
+	"Win32_System_Pipes",
+	"Win32_System_Threading",
+] }

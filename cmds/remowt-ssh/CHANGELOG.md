@@ -2,6 +2,25 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.0] 2026-12-29
+
+### Breaking changes
+
+- Prompt id
+
+### Added features
+
+- Prompt id
+- Ask for ssh passwords and passphrases
+- Prompts in the terminal
+
+### Dependencies
+
+- Updated `remowt-client` to 0.2.5
+- Updated `remowt-link-shared` to 0.3.0
+- Updated `remowt-ui-prompt` to 0.3.0
+- Updated `remowt-viewer` to 0.3.0
+
 ## [v0.2.4] 2026-12-26
 
 ### Dependencies

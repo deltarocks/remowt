@@ -2,6 +2,28 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.0] 2026-12-29
+
+### Breaking changes
+
+- Prompt id
+
+### Added features
+
+- Prompt id
+- Animated prompt field
+- Askpass shows choices and user names
+- Prompts in the terminal
+
+### Bugfixes
+
+- Show prompts whole before they are confirmed
+
+### Dependencies
+
+- Updated `remowt-link-shared` to 0.3.0
+- Updated `remowt-ui` to 0.2.5
+
 ## [v0.2.4] 2026-12-26
 
 ### Dependencies

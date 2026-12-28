@@ -1,7 +1,7 @@
 [package]
 name = "remowt-video"
 description = "Video encoding and decoding for remote windows"
-version.workspace = true
+version = "0.2.4"
 edition.workspace = true
 license.workspace = true
 

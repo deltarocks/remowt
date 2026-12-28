@@ -2,6 +2,17 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.0] 2026-12-29
+
+### Breaking changes
+
+- Prompt id
+
+### Added features
+
+- Own session
+- Prompt id
+
 ## [v0.2.4] 2026-12-26
 
 ### Added features

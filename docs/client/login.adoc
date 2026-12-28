@@ -14,6 +14,13 @@ What only the user knows is asked with the xref:../display/prompts.adoc[prompts]
 of remowt, three times at most. The passphrase of a key is asked only when the host
 takes that key. A cancelled prompt ends the login.
 
+== Unknown Hosts
+
+A host whose key is not in `~/.ssh/known_hosts` is asked about, with the fingerprint of
+its key. Yes saves the key there and connects. Nothing is asked with
+`StrictHostKeyChecking yes`, or about a key that changed or is revoked: such a
+connection fails.
+
 == In a Program
 
 [source,rust]
@@ -23,7 +30,7 @@ let conn = Remowt::connect_in(&net, "host", &bundle, name, options).await?;
 ----
 
 A connection of `Network::new()` or `Remowt::connect` never asks. It skips locked
-keys and passwords.
+keys and passwords, and refuses unknown hosts.
 
 == What Is Remembered
 

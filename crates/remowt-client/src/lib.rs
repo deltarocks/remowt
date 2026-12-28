@@ -60,6 +60,7 @@ mod testing;
 mod windows;
 mod write;
 
+use self::known_hosts::Trust;
 use self::login::{Asker, Login, Unlocked};
 use self::ssh_exec::SshExecChild;
 pub use self::subprocess::{
@@ -249,6 +250,7 @@ pub struct SshHandler {
 	port: u16,
 	subs: Subs,
 	known_hosts: Option<PathBuf>,
+	refused: Arc<Mutex<Option<(Trust, russh::keys::PublicKey)>>>,
 }
 impl Handler for SshHandler {
 	type Error = russh::Error;
@@ -259,10 +261,14 @@ impl Handler for SshHandler {
 		let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key else {
 			return Ok(false);
 		};
-		Ok(match &self.known_hosts {
+		let trust = match &self.known_hosts {
 			Some(path) => known_hosts::check_known_hosts_path(&self.host, self.port, key, path)?,
 			None => known_hosts::check_known_hosts(&self.host, self.port, key)?,
-		})
+		};
+		if trust != Trust::Known {
+			*self.refused.lock().expect("lock") = Some((trust, key.clone()));
+		}
+		Ok(trust == Trust::Known)
 	}
 	async fn server_channel_open_forwarded_streamlocal(
 		&mut self,
@@ -366,7 +372,7 @@ struct StartedPrivileged {
 async fn dial_ssh(target: &SshTarget, subs: Subs) -> Result<Handle<SshHandler>> {
 	let mut again = LOGIN_REDIALS;
 	loop {
-		let mut sess = reach_ssh(target, subs.clone()).await?;
+		let mut sess = meet_ssh(target, &subs).await?;
 		let Err(e) = target.login.log_in(&mut sess).await else {
 			return Ok(sess);
 		};
@@ -381,7 +387,38 @@ async fn dial_ssh(target: &SshTarget, subs: Subs) -> Result<Handle<SshHandler>> 
 	}
 }
 
-async fn reach_ssh(target: &SshTarget, subs: Subs) -> Result<Handle<SshHandler>> {
+/// The user is asked between two connections, since a host doesn't wait for long during a handshake.
+async fn meet_ssh(target: &SshTarget, subs: &Subs) -> Result<Handle<SshHandler>> {
+	let refused = Arc::default();
+	let e = match reach_ssh(target, subs.clone(), Arc::clone(&refused)).await {
+		Ok(sess) => return Ok(sess),
+		Err(e) => e,
+	};
+	let refused = refused.lock().expect("lock").take();
+	let (host, port) = (&target.hostname, target.port);
+	match refused {
+		Some((Trust::Unknown, key)) => {
+			target.login.accept_host(host, port, &key).await?;
+			known_hosts::learn(host, port, &key, target.options.known_hosts.as_deref())
+				.context("saving the host key")?;
+		}
+		Some((Trust::Revoked, _)) => bail!("the key of {host} is revoked in known_hosts"),
+		_ => {
+			if let Some(russh::Error::Keys(russh::keys::Error::KeyChanged { line })) = e.downcast_ref()
+			{
+				bail!("the key of {host} is not the one on line {line} of known_hosts");
+			}
+			return Err(e);
+		}
+	}
+	reach_ssh(target, subs.clone(), Arc::default()).await
+}
+
+async fn reach_ssh(
+	target: &SshTarget,
+	subs: Subs,
+	refused: Arc<Mutex<Option<(Trust, russh::keys::PublicKey)>>>,
+) -> Result<Handle<SshHandler>> {
 	let config = Config {
 		nodelay: true,
 		window_size: SSH_WINDOW,
@@ -397,6 +434,7 @@ async fn reach_ssh(target: &SshTarget, subs: Subs) -> Result<Handle<SshHandler>>
 			port: target.port,
 			subs,
 			known_hosts: target.options.known_hosts.clone(),
+			refused,
 		},
 	);
 	let sess = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
@@ -654,6 +692,7 @@ impl Remowt {
 			named.clone(),
 			options.identity.clone(),
 			conf.host_config.identity_file.clone(),
+			conf.host_config.strict_host_key_checking == Some(true),
 			net.0.asker.clone(),
 			net.0.unlocked.clone(),
 		);

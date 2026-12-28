@@ -30,11 +30,16 @@ const DEFAULT_KEYS: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
 
 pub(crate) trait Asker: Send + Sync {
 	fn ask<'a>(&'a self, prompt: &'a Prompt, echo: bool) -> BoxFuture<'a, PromptResult<String>>;
+	fn confirm<'a>(&'a self, prompt: &'a Prompt) -> BoxFuture<'a, PromptResult<bool>>;
 }
 
 impl<P: Prompter> Asker for P {
 	fn ask<'a>(&'a self, prompt: &'a Prompt, echo: bool) -> BoxFuture<'a, PromptResult<String>> {
 		Box::pin(self.prompt_text(prompt, echo))
+	}
+
+	fn confirm<'a>(&'a self, prompt: &'a Prompt) -> BoxFuture<'a, PromptResult<bool>> {
+		Box::pin(self.prompt_radio(prompt))
 	}
 }
 
@@ -52,6 +57,7 @@ pub(crate) struct Login {
 	unlocked: Arc<Unlocked>,
 	password: Mutex<Option<String>>,
 	answered: AtomicBool,
+	strict: bool,
 }
 
 struct Accepted;
@@ -177,6 +183,7 @@ impl Login {
 		host: String,
 		identity: Option<PathBuf>,
 		configured: Option<Vec<PathBuf>>,
+		strict: bool,
 		asker: Option<Arc<dyn Asker>>,
 		unlocked: Arc<Unlocked>,
 	) -> Self {
@@ -199,11 +206,29 @@ impl Login {
 			unlocked,
 			password: Mutex::default(),
 			answered: AtomicBool::new(false),
+			strict,
 		}
 	}
 
 	pub(crate) fn has_answers(&self) -> bool {
 		self.answered.load(Ordering::Relaxed)
+	}
+
+	pub(crate) async fn accept_host(&self, host: &str, port: u16, key: &PublicKey) -> Result<()> {
+		let unknown = || format!("the host key of {host} is not in known_hosts");
+		let Some(asker) = self.asker.as_ref().filter(|_| !self.strict) else {
+			bail!(unknown());
+		};
+		let prompt = Prompt::new("Unknown host key")
+			.message("Connect to this host, and trust this key from now on?")
+			.detail("Host", format!("{host}, port {port}"))
+			.detail("Key", key.algorithm().to_string())
+			.detail("Fingerprint", key.fingerprint(HashAlg::Sha256).to_string())
+			.source(Source(Cow::Owned(format!("ssh login: {}", self.host))));
+		if !asker.confirm(&prompt).await.with_context(unknown)? {
+			bail!("{}, and was refused", unknown());
+		}
+		Ok(())
 	}
 
 	pub(crate) async fn log_in(&self, sess: &mut Handle<SshHandler>) -> Result<()> {

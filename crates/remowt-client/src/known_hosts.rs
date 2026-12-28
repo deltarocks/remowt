@@ -1,18 +1,26 @@
 use std::borrow::Cow;
 use std::env;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use hmac::{Hmac, KeyInit, Mac};
-use russh::keys::{Error, PublicKey, parse_public_key_base64};
+use russh::keys::{Error, PublicKey, PublicKeyBase64 as _, parse_public_key_base64};
 use sha1::Sha1;
 use tracing::debug;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+	Known,
+	Unknown,
+	Revoked,
+}
+
 /// Check whether `pubkey` is trusted for `host:port` in `~/.ssh/known_hosts`.
-pub fn check_known_hosts(host: &str, port: u16, pubkey: &PublicKey) -> Result<bool, Error> {
+pub fn check_known_hosts(host: &str, port: u16, pubkey: &PublicKey) -> Result<Trust, Error> {
 	check_known_hosts_path(host, port, pubkey, known_hosts_path()?)
 }
 
@@ -32,16 +40,12 @@ pub fn check_known_hosts_path<P: AsRef<Path>>(
 	port: u16,
 	pubkey: &PublicKey,
 	path: P,
-) -> Result<bool, Error> {
+) -> Result<Trust, Error> {
 	let Ok(file) = File::open(path) else {
-		return Ok(false);
+		return Ok(Trust::Unknown);
 	};
 
-	let host_port = if port == 22 {
-		Cow::Borrowed(host)
-	} else {
-		Cow::Owned(format!("[{host}]:{port}"))
-	};
+	let host_port = host_port(host, port);
 	debug!("known_hosts lookup for {host_port:?}");
 
 	let mut matched = false;
@@ -59,7 +63,7 @@ pub fn check_known_hosts_path<P: AsRef<Path>>(
 		}
 		if entry.revoked {
 			if same_key(&entry.public_key, pubkey) {
-				return Ok(false);
+				return Ok(Trust::Revoked);
 			}
 			continue;
 		}
@@ -71,11 +75,53 @@ pub fn check_known_hosts_path<P: AsRef<Path>>(
 	}
 
 	if matched {
-		return Ok(true);
+		return Ok(Trust::Known);
 	}
 	match changed_line {
 		Some(line) => Err(Error::KeyChanged { line }),
-		None => Ok(false),
+		None => Ok(Trust::Unknown),
+	}
+}
+
+/// Adds `pubkey` for `host:port` to `path`, or to `~/.ssh/known_hosts`.
+pub fn learn(host: &str, port: u16, pubkey: &PublicKey, path: Option<&Path>) -> Result<(), Error> {
+	let path = match path {
+		Some(path) => path.to_owned(),
+		None => known_hosts_path()?,
+	};
+	if let Some(dir) = path.parent() {
+		DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+	}
+	let mut file = OpenOptions::new()
+		.create(true)
+		.read(true)
+		.append(true)
+		.mode(0o600)
+		.open(&path)?;
+	let mut line = String::new();
+	if file.seek(SeekFrom::End(0))? > 0 {
+		file.seek(SeekFrom::End(-1))?;
+		let mut last = [0];
+		file.read_exact(&mut last)?;
+		if last != *b"\n" {
+			line.push('\n');
+		}
+	}
+	line.push_str(&format!(
+		"{} {} {}\n",
+		host_port(host, port),
+		pubkey.algorithm(),
+		pubkey.public_key_base64()
+	));
+	file.write_all(line.as_bytes())?;
+	Ok(())
+}
+
+fn host_port(host: &str, port: u16) -> Cow<'_, str> {
+	if port == 22 {
+		Cow::Borrowed(host)
+	} else {
+		Cow::Owned(format!("[{host}]:{port}"))
 	}
 }
 
@@ -210,6 +256,15 @@ mod tests {
 		parse_public_key_base64(b64).expect("valid test key")
 	}
 
+	fn trusts(
+		host: &str,
+		port: u16,
+		key: &PublicKey,
+		path: impl AsRef<Path>,
+	) -> Result<bool, Error> {
+		check_known_hosts_path(host, port, key, path).map(|trust| trust == Trust::Known)
+	}
+
 	fn fixture(dir: &Path, body: &str) -> PathBuf {
 		let path = dir.join("known_hosts");
 		File::create(&path)
@@ -232,11 +287,11 @@ mod tests {
 			),
 		);
 
-		assert!(check_known_hosts_path("localhost", 13265, &key(KEY_B), &path).unwrap());
-		assert!(!check_known_hosts_path("localhost", 22, &key(KEY_B), &path).unwrap());
-		assert!(check_known_hosts_path("pijul.org", 22, &key(KEY_A), &path).unwrap());
-		assert!(check_known_hosts_path("example.com", 22, &key(KEY_A), &path).unwrap());
-		assert!(!check_known_hosts_path("other.com", 22, &key(KEY_A), &path).unwrap());
+		assert!(trusts("localhost", 13265, &key(KEY_B), &path).unwrap());
+		assert!(!trusts("localhost", 22, &key(KEY_B), &path).unwrap());
+		assert!(trusts("pijul.org", 22, &key(KEY_A), &path).unwrap());
+		assert!(trusts("example.com", 22, &key(KEY_A), &path).unwrap());
+		assert!(!trusts("other.com", 22, &key(KEY_A), &path).unwrap());
 	}
 
 	#[test]
@@ -250,10 +305,10 @@ mod tests {
 			),
 		);
 
-		assert!(check_known_hosts_path("api.example.com", 22, &key(KEY_A), &path).unwrap());
-		assert!(!check_known_hosts_path("bad.example.com", 22, &key(KEY_A), &path).unwrap());
-		assert!(check_known_hosts_path("db1", 22, &key(KEY_B), &path).unwrap());
-		assert!(!check_known_hosts_path("db10", 22, &key(KEY_B), &path).unwrap());
+		assert!(trusts("api.example.com", 22, &key(KEY_A), &path).unwrap());
+		assert!(!trusts("bad.example.com", 22, &key(KEY_A), &path).unwrap());
+		assert!(trusts("db1", 22, &key(KEY_B), &path).unwrap());
+		assert!(!trusts("db10", 22, &key(KEY_B), &path).unwrap());
 	}
 
 	#[test]
@@ -267,8 +322,8 @@ mod tests {
 			),
 		);
 
-		assert!(check_known_hosts_path("tab.example", 22, &key(KEY_A), &path).unwrap());
-		assert!(check_known_hosts_path("indented.example", 22, &key(KEY_B), &path).unwrap());
+		assert!(trusts("tab.example", 22, &key(KEY_A), &path).unwrap());
+		assert!(trusts("indented.example", 22, &key(KEY_B), &path).unwrap());
 	}
 
 	#[test]
@@ -282,7 +337,7 @@ mod tests {
 			),
 		);
 
-		assert!(check_known_hosts_path("example.com", 22, &key(KEY_A), &path).unwrap());
+		assert!(trusts("example.com", 22, &key(KEY_A), &path).unwrap());
 	}
 
 	#[test]
@@ -297,7 +352,7 @@ mod tests {
 			),
 		);
 
-		let err = check_known_hosts_path("example.com", 22, &key(KEY_A), &path).unwrap_err();
+		let err = trusts("example.com", 22, &key(KEY_A), &path).unwrap_err();
 		assert!(matches!(err, Error::KeyChanged { line: 3 }), "got {err:?}");
 	}
 
@@ -314,7 +369,7 @@ mod tests {
 			),
 		);
 
-		assert!(check_known_hosts_path("example.com", 22, &key(KEY_A), &path).unwrap());
+		assert!(trusts("example.com", 22, &key(KEY_A), &path).unwrap());
 	}
 
 	#[test]
@@ -328,7 +383,7 @@ mod tests {
 			),
 		);
 
-		assert!(!check_known_hosts_path("example.com", 22, &key(KEY_A), &path).unwrap());
+		assert!(!trusts("example.com", 22, &key(KEY_A), &path).unwrap());
 	}
 
 	#[test]
@@ -338,16 +393,13 @@ mod tests {
 		let mut with_comment = key(KEY_A);
 		with_comment.set_comment("someone@laptop");
 
-		assert!(check_known_hosts_path("example.com", 22, &with_comment, &path).unwrap());
+		assert!(trusts("example.com", 22, &with_comment, &path).unwrap());
 	}
 
 	#[test]
 	fn missing_file_returns_false() {
 		let dir = tempfile::tempdir().expect("tempdir");
-		assert!(
-			!check_known_hosts_path("example.com", 22, &key(KEY_A), dir.path().join("nope"))
-				.unwrap()
-		);
+		assert!(!trusts("example.com", 22, &key(KEY_A), dir.path().join("nope")).unwrap());
 	}
 
 	#[test]
@@ -361,5 +413,28 @@ mod tests {
 		assert!(!glob_matches("web12", "web?"));
 		assert!(!glob_matches("web2", "web"));
 		assert!(!glob_matches("Web1", "web*"));
+	}
+
+	#[test]
+	fn a_learned_key_is_known_afterwards() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let path = dir.path().join("ssh/known_hosts");
+		learn("web-1", 22, &key(KEY_A), Some(&path)).expect("a new file");
+		let file = std::fs::read_to_string(&path).expect("written");
+		std::fs::write(&path, file.trim_end()).expect("without its last newline");
+		learn("web-1", 2222, &key(KEY_B), Some(&path)).expect("an existing file");
+
+		assert!(trusts("web-1", 22, &key(KEY_A), &path).unwrap());
+		assert!(trusts("web-1", 2222, &key(KEY_B), &path).unwrap());
+		assert!(!trusts("web-1", 2222, &key(KEY_A), &path).is_ok_and(|trusted| trusted));
+	}
+
+	#[test]
+	fn a_revoked_key_is_not_just_unknown() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let path = fixture(dir.path(), &format!("@revoked * ssh-ed25519 {KEY_A}\n"));
+
+		let trust = check_known_hosts_path("web-1", 22, &key(KEY_A), &path).unwrap();
+		assert_eq!(trust, Trust::Revoked);
 	}
 }
