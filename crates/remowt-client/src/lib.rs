@@ -38,7 +38,7 @@ use tokio::{
 	fs,
 	io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
 };
-use tracing::{Instrument as _, debug, info, warn};
+use tracing::{Instrument as _, debug, error, info, trace, warn};
 use uuid::Uuid;
 
 pub mod editor;
@@ -1423,7 +1423,7 @@ pub(crate) fn drain_to_tracing(
 					Ok(_) => {
 						let line = String::from_utf8_lossy(buf.strip_suffix(b"\n").unwrap_or(&buf));
 						if stderr {
-							warn!(context = %context, "{line}");
+							forward_log(&context, &line);
 						} else {
 							info!(context = %context, "{line}");
 						}
@@ -1437,6 +1437,18 @@ pub(crate) fn drain_to_tracing(
 		}
 		.in_current_span(),
 	)
+}
+
+fn forward_log(context: &str, line: &str) {
+	let (level, text) = line.trim_start().split_once(' ').unwrap_or_default();
+	match level {
+		"ERROR" => error!(context = %context, "{text}"),
+		"WARN" => warn!(context = %context, "{text}"),
+		"INFO" => info!(context = %context, "{text}"),
+		"DEBUG" => debug!(context = %context, "{text}"),
+		"TRACE" => trace!(context = %context, "{text}"),
+		_ => warn!(context = %context, "{line}"),
+	}
 }
 
 fn local_runtime_dir() -> Result<(Utf8PathBuf, Option<TempDir>)> {

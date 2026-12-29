@@ -10,7 +10,7 @@ use tokio::time::{sleep, timeout};
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::fmt::MakeWriter;
 
-use crate::{DetachedOptions, Remowt, spawn_reconnect_supervisor, testing};
+use crate::{DetachedOptions, Remowt, drain_to_tracing, spawn_reconnect_supervisor, testing};
 
 const STEP: Duration = Duration::from_secs(20);
 
@@ -59,6 +59,30 @@ impl Log {
 		});
 		assert!(found.await.is_ok(), "no {wanted:?} in {}", self.text());
 	}
+}
+
+#[tokio::test]
+async fn forwarded_lines_keep_their_level_and_say_it_once() {
+	let (log, _guard) = Log::start();
+	let lines = b" WARN remowt_endpoints::iroh_tunnel: one\n INFO remowt_agent: two\nERROR three\nDEBUG four\nplain five\nsix\n";
+	drain_to_tracing(&lines[..], "agent".to_owned(), true)
+		.await
+		.expect("drained");
+	let text = log.text();
+	let logged: Vec<_> = text
+		.lines()
+		.map(|line| line.split_once('Z').expect("a time").1.trim_start())
+		.collect();
+	assert_eq!(
+		logged,
+		[
+			"WARN remowt_client: remowt_endpoints::iroh_tunnel: one context=agent",
+			"INFO remowt_client: remowt_agent: two context=agent",
+			"ERROR remowt_client: three context=agent",
+			"WARN remowt_client: plain five context=agent",
+			"WARN remowt_client: six context=agent",
+		]
+	);
 }
 
 async fn supervised() -> (Remowt, oneshot::Sender<()>, tempfile::TempDir) {

@@ -1,3 +1,5 @@
+use std::io::IsTerminal as _;
+
 use anyhow::{Context as _, Result};
 use bifrostlink::{Rpc, Rtt, hello};
 use remowt_link_shared::link::trusted;
@@ -15,6 +17,8 @@ where
 {
 	tracing_subscriber::fmt()
 		.with_writer(std::io::stderr)
+		.with_ansi(std::io::stderr().is_terminal())
+		.without_time()
 		.log_internal_errors(false)
 		.init();
 
