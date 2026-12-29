@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bifrostlink::{Resource, Rpc, WeakRpc};
+use iroh::endpoint::{Connection, IncomingAddr};
 use iroh::{Endpoint, EndpointId, SecretKey};
 use remowt_link_shared::generated::remowt::iroh_tunnel::IrohFailed;
 use remowt_link_shared::generated::remowt::iroh_tunnel::service;
@@ -18,6 +19,79 @@ use std::result::Result;
 use tracing::{debug, warn};
 
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_REPORTED: usize = 256;
+
+#[derive(Default)]
+struct Reported(Mutex<HashSet<String>>);
+
+impl Reported {
+	fn first(&self, who: String) -> bool {
+		let mut reported = self.0.lock().expect("not poisoned");
+		reported.len() < MAX_REPORTED && reported.insert(who)
+	}
+
+	fn first_from(&self, addr: &IncomingAddr) -> bool {
+		self.first(match addr {
+			IncomingAddr::Ip(addr) => addr.ip().to_string(),
+			other => describe(other),
+		})
+	}
+}
+
+fn describe(addr: &IncomingAddr) -> String {
+	match addr {
+		IncomingAddr::Ip(addr) => addr.to_string(),
+		IncomingAddr::Relay { url, endpoint_id } => format!("{endpoint_id} through {url}"),
+		other => format!("{other:?}"),
+	}
+}
+
+async fn accept_links<P: Send + 'static>(
+	ep: Endpoint,
+	admit: impl Fn(EndpointId) -> Option<P> + Send + Sync + 'static,
+	linked: impl Fn(Connection, P) + Send + Sync + 'static,
+) {
+	let strays = Reported::default();
+	let shared = Arc::new((admit, linked, Reported::default()));
+	while let Some(incoming) = ep.accept().await {
+		let addr = incoming.remote_addr();
+		if incoming.decrypt().is_none() {
+			if strays.first_from(&addr) {
+				debug!(
+					"ignoring packets from {} that start no iroh connection",
+					describe(&addr)
+				);
+			}
+			incoming.ignore();
+			continue;
+		}
+		let shared = shared.clone();
+		tokio::spawn(async move {
+			let (admit, linked, reported) = &*shared;
+			let conn = match incoming.await {
+				Ok(conn) => conn,
+				Err(e) => {
+					if reported.first_from(&addr) {
+						warn!("iroh handshake with {} failed: {e}", describe(&addr));
+					}
+					return;
+				}
+			};
+			let id = conn.remote_id();
+			let Some(peer) = admit(id) else {
+				if reported.first(id.to_string()) {
+					warn!(
+						"iroh connection from {} rejected: its key {id} is not the expected one",
+						describe(&addr)
+					);
+				}
+				conn.close(0u32.into(), b"unexpected peer");
+				return;
+			};
+			linked(conn, peer);
+		});
+	}
+}
 
 struct Peers {
 	hub: Arc<DatagramHub>,
@@ -80,50 +154,24 @@ impl IrohTunnel {
 							message: e.to_string(),
 						})
 					})?;
-				let accept_ep = ep.clone();
 				let peers = Arc::downgrade(&self.peers);
+				let admitting = peers.clone();
 				let rpc = self.rpc.clone();
-				tokio::spawn(async move {
-					while let Some(incoming) = accept_ep.accept().await {
-						let (Some(peers), rpc) = (peers.upgrade(), rpc.clone()) else {
-							break;
-						};
-						let accepting = match incoming.accept() {
-							Ok(accepting) => accepting,
-							Err(e) => {
-								warn!("iroh peer incoming rejected: {e}");
-								continue;
-							}
-						};
-						tokio::spawn(async move {
-							let conn = match accepting.await {
-								Ok(conn) => conn,
-								Err(e) => {
-									warn!("iroh peer accept failed: {e}");
-									return;
-								}
-							};
-							let peer = peers
-								.allowed
-								.lock()
-								.expect("not poisoned")
-								.get(&conn.remote_id())
-								.cloned();
-							let Some(peer) = peer else {
-								warn!(
-									"iroh: rejecting a peer connection from an unexpected endpoint"
-								);
-								conn.close(0u32.into(), b"unexpected peer");
-								return;
-							};
-							debug!("iroh peer connection from {peer:?} accepted");
-							spawn_path_logger(conn.clone(), "peer");
-							if let Some(rpc) = rpc.upgrade() {
-								serve_iroh(&rpc, &peers.dialer(&peer), conn, peer);
-							}
-						});
-					}
-				});
+				tokio::spawn(accept_links(
+					ep.clone(),
+					move |id| {
+						let peers = admitting.upgrade()?;
+						let allowed = peers.allowed.lock().expect("not poisoned");
+						allowed.get(&id).cloned()
+					},
+					move |conn, peer| {
+						debug!("iroh peer connection from {peer:?} accepted");
+						spawn_path_logger(conn.clone(), "peer");
+						if let (Some(peers), Some(rpc)) = (peers.upgrade(), rpc.clone().upgrade()) {
+							serve_iroh(&rpc, &peers.dialer(&peer), conn, peer);
+						}
+					},
+				));
 				if tokio::time::timeout(ONLINE_TIMEOUT, ep.online())
 					.await
 					.is_err()
@@ -247,39 +295,17 @@ impl IrohTunnel {
 
 		let dialer = self.dialer.clone();
 		let rpc = self.rpc.clone();
-		let accept_ep = ep.clone();
-		tokio::spawn(async move {
-			while let Some(incoming) = accept_ep.accept().await {
-				let dialer = dialer.clone();
-				let rpc = rpc.clone();
-				let from = from.clone();
-				match incoming.accept() {
-					Ok(accepting) => {
-						tokio::spawn(async move {
-							match accepting.await {
-								Ok(conn) => {
-									if conn.remote_id() != client_id {
-										warn!("iroh: rejecting connection from unexpected peer");
-										conn.close(0u32.into(), b"unexpected peer");
-										return;
-									}
-									debug!("iroh tunnel connection accepted");
-									remowt_link_shared::iroh_tunnel::spawn_path_logger(
-										conn.clone(),
-										"agent",
-									);
-									if let Some(rpc) = rpc.upgrade() {
-										serve_iroh(&rpc, &dialer, conn, from);
-									}
-								}
-								Err(e) => warn!("iroh accept failed: {e}"),
-							}
-						});
-					}
-					Err(e) => warn!("iroh incoming rejected: {e}"),
+		tokio::spawn(accept_links(
+			ep.clone(),
+			move |id| (id == client_id).then(|| from.clone()),
+			move |conn, from| {
+				debug!("iroh tunnel connection accepted");
+				spawn_path_logger(conn.clone(), "agent");
+				if let Some(rpc) = rpc.clone().upgrade() {
+					serve_iroh(&rpc, &dialer, conn, from);
 				}
-			}
-		});
+			},
+		));
 
 		let previous = self
 			.endpoint
@@ -344,5 +370,214 @@ impl service::Server<BifConfig> for IrohTunnel {
 	async fn peer_report(&self, from: Address, peer: Address) -> Result<String, Error> {
 		user_only(&from)?;
 		IrohTunnel::peer_report(self, &peer)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::io::{self, Write};
+	use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+
+	use iroh::endpoint::presets;
+	use iroh::{EndpointAddr, RelayMode, TransportAddr};
+	use tokio::sync::mpsc;
+	use tokio::time::{sleep, timeout};
+	use tracing::Level;
+	use tracing::subscriber::DefaultGuard;
+
+	use super::*;
+
+	const STEP: Duration = Duration::from_secs(10);
+
+	#[derive(Clone, Default)]
+	struct Log(Arc<Mutex<Vec<u8>>>);
+
+	impl Write for Log {
+		fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+			self.0.lock().expect("lock").extend_from_slice(bytes);
+			Ok(bytes.len())
+		}
+
+		fn flush(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+	}
+
+	impl Log {
+		fn start() -> (Self, DefaultGuard) {
+			let log = Self::default();
+			let writer = log.clone();
+			let subscriber = tracing_subscriber::fmt()
+				.with_ansi(false)
+				.without_time()
+				.with_max_level(Level::DEBUG)
+				.with_writer(move || writer.clone())
+				.finish();
+			(log, tracing::subscriber::set_default(subscriber))
+		}
+
+		fn own(&self) -> Vec<String> {
+			String::from_utf8(self.0.lock().expect("lock").clone())
+				.expect("utf8")
+				.lines()
+				.filter(|line| line.contains(" remowt_endpoints::"))
+				.map(|line| line.trim_start().to_owned())
+				.collect()
+		}
+	}
+
+	async fn endpoint(secret: SecretKey, alpn: &[u8]) -> Endpoint {
+		Endpoint::builder(presets::N0)
+			.secret_key(secret)
+			.relay_mode(RelayMode::Disabled)
+			.alpns(vec![alpn.to_vec()])
+			.bind()
+			.await
+			.expect("bind")
+	}
+
+	fn loopback(ep: &Endpoint) -> SocketAddr {
+		let port = ep
+			.bound_sockets()
+			.into_iter()
+			.find(SocketAddr::is_ipv4)
+			.expect("an ipv4 socket")
+			.port();
+		(Ipv4Addr::LOCALHOST, port).into()
+	}
+
+	struct Agent {
+		ep: Endpoint,
+		linked: mpsc::UnboundedReceiver<(Connection, &'static str)>,
+	}
+
+	impl Agent {
+		async fn allowing(id: EndpointId) -> Self {
+			let ep = endpoint(SecretKey::generate(), REMOWT_ALPN).await;
+			let (tx, linked) = mpsc::unbounded_channel();
+			tokio::spawn(accept_links(
+				ep.clone(),
+				move |peer| (peer == id).then_some("client"),
+				move |conn, peer| tx.send((conn, peer)).expect("test runs"),
+			));
+			Self { ep, linked }
+		}
+
+		fn addr(&self) -> EndpointAddr {
+			EndpointAddr::from_parts(self.ep.id(), [TransportAddr::Ip(loopback(&self.ep))])
+		}
+
+		async fn takes(&mut self, client: &Endpoint) {
+			let conn = client
+				.connect(self.addr(), REMOWT_ALPN)
+				.await
+				.expect("connect");
+			let (accepted, peer) = timeout(STEP, self.linked.recv())
+				.await
+				.expect("in time")
+				.expect("linked");
+			assert_eq!(accepted.remote_id(), client.id());
+			assert_eq!(peer, "client");
+			assert!(conn.close_reason().is_none());
+		}
+	}
+
+	fn stray_initial(n: u8) -> Vec<u8> {
+		let mut packet = vec![0xc3, 0, 0, 0, 1, 8];
+		packet.extend([n; 8]);
+		packet.push(8);
+		packet.extend([!n; 8]);
+		packet.push(0);
+		packet.extend((0x4000u16 | 1174).to_be_bytes());
+		packet.resize(1200, n);
+		packet
+	}
+
+	#[tokio::test]
+	async fn the_expected_peer_connects() {
+		let (log, _guard) = Log::start();
+		let client = endpoint(SecretKey::generate(), REMOWT_ALPN).await;
+		Agent::allowing(client.id()).await.takes(&client).await;
+		assert_eq!(log.own(), Vec::<String>::new());
+	}
+
+	#[tokio::test]
+	async fn a_wrong_key_is_rejected_and_named_once() {
+		let (log, _guard) = Log::start();
+		let client = endpoint(SecretKey::generate(), REMOWT_ALPN).await;
+		let stranger = endpoint(SecretKey::generate(), REMOWT_ALPN).await;
+		let mut agent = Agent::allowing(client.id()).await;
+		for _ in 0..3 {
+			let conn = stranger
+				.connect(agent.addr(), REMOWT_ALPN)
+				.await
+				.expect("handshake");
+			let reason = timeout(STEP, conn.closed()).await.expect("closed");
+			assert!(reason.to_string().contains("unexpected peer"), "{reason}");
+		}
+		let own = log.own();
+		assert_eq!(own.len(), 1, "{own:?}");
+		assert!(
+			own[0]
+				.starts_with("WARN remowt_endpoints::iroh_tunnel: iroh connection from 127.0.0.1:"),
+			"{own:?}"
+		);
+		assert!(
+			own[0].ends_with(&format!(
+				"rejected: its key {} is not the expected one",
+				stranger.id()
+			)),
+			"{own:?}"
+		);
+		agent.takes(&client).await;
+	}
+
+	#[tokio::test]
+	async fn another_protocol_is_a_failed_handshake() {
+		let (log, _guard) = Log::start();
+		let client = endpoint(SecretKey::generate(), REMOWT_ALPN).await;
+		let agent = Agent::allowing(client.id()).await;
+		for _ in 0..2 {
+			assert!(client.connect(agent.addr(), b"other/0").await.is_err());
+		}
+		sleep(Duration::from_millis(200)).await;
+		let own = log.own();
+		assert_eq!(own.len(), 1, "{own:?}");
+		assert!(
+			own[0]
+				.starts_with("WARN remowt_endpoints::iroh_tunnel: iroh handshake with 127.0.0.1:"),
+			"{own:?}"
+		);
+	}
+
+	#[tokio::test]
+	async fn stray_packets_are_no_warning_and_named_once() {
+		let (log, _guard) = Log::start();
+		let client = endpoint(SecretKey::generate(), REMOWT_ALPN).await;
+		let mut agent = Agent::allowing(client.id()).await;
+		let relay = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+		for n in 0..64 {
+			relay
+				.send_to(&stray_initial(n), loopback(&agent.ep))
+				.expect("send");
+		}
+		timeout(STEP, async {
+			while log.own().is_empty() {
+				sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("logged");
+		agent.takes(&client).await;
+		let stray = format!(
+			"DEBUG remowt_endpoints::iroh_tunnel: ignoring packets from {} that start no iroh connection",
+			relay.local_addr().expect("addr")
+		);
+		assert_eq!(log.own(), [stray]);
+		assert!(client.connect(agent.addr(), b"other/0").await.is_err());
+		sleep(Duration::from_millis(200)).await;
+		let own = log.own();
+		assert_eq!(own.len(), 2, "{own:?}");
+		assert!(own[1].starts_with("WARN"), "{own:?}");
 	}
 }
