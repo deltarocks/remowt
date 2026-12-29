@@ -129,7 +129,7 @@ impl Signer for AgentSigner<'_> {
 				}
 				Ok(None) => return Err(SignError::Agent(KeyError::AgentFailure)),
 				Err(e) if is_cancelled(&e) => return Err(SignError::Cancelled(e)),
-				Err(e) => warn!("gpg-agent asks for the passphrase of {name} itself: {e:#}"),
+				Err(e) => debug!("leaving {name} to the ssh socket of gpg-agent: {e:#}"),
 			}
 		}
 		self.agent
@@ -442,10 +442,19 @@ impl Login {
 			)
 		};
 		for attempt in 0..ATTEMPTS {
-			let prompt = self
+			let mut prompt = self
 				.prompt(title)
 				.message(if attempt == 0 { locked } else { wrong })
 				.detail("Key", name);
+			if key.on_card {
+				let tries = gpg.pin_tries(key).await?;
+				if attempt > 0 && tries.is_none_or(|tries| tries <= 1) {
+					break;
+				}
+				if let Some(tries) = tries {
+					prompt = prompt.detail("Tries left", tries.to_string());
+				}
+			}
 			let ask = || self.ask(&prompt, false);
 			match gpg.sign(key, public, rsa_hash, data, ask).await? {
 				Signed::Signature(signature) => {

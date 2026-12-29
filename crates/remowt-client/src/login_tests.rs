@@ -6,12 +6,14 @@ use std::time::Duration;
 use remowt_link_shared::generated::remowt::prompt::Cancelled;
 use remowt_ui_prompt::{Error, Prompt, Prompter, Result as PromptResult};
 use russh::keys::key::safe_rng;
-use russh::keys::ssh_key::LineEnding;
-use russh::keys::{Algorithm, PrivateKey, PublicKey, PublicKeyBase64 as _};
+use russh::keys::signature::Signer as _;
+use russh::keys::ssh_key::{LineEnding, Signature};
+use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey, PublicKeyBase64 as _};
 use russh::server::{self, Auth, PublicKeyOffer, Response, VerifiedPublicKey};
 use russh::{MethodKind, MethodSet};
 use tempfile::TempDir;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 
 use super::Login;
 use crate::{SshOptions, SshTarget, dial_ssh};
@@ -566,4 +568,203 @@ async fn a_cancelled_passphrase_of_a_key_in_gpg_agent_ends_the_login() {
 
 	assert!(format!("{e:#}").contains("cancelled"), "{e:#}");
 	assert_eq!(script.titles(), ["Passphrase"]);
+}
+
+/// A gpg-agent with an Ed25519 key on a smart card, as gpg-agent 2.4 behaves.
+struct CardAgent {
+	key: PrivateKey,
+	pin: &'static str,
+	passes_scd: bool,
+	state: Mutex<Card>,
+}
+
+struct Card {
+	tries: u32,
+	open: bool,
+	data: Vec<u8>,
+	requests: Vec<&'static str>,
+}
+
+const CARD_GRIP: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
+const NOT_IMPLEMENTED: &str = "ERR 67108933 Not implemented <GPG Agent>\n";
+const BAD_PIN: &str = "ERR 100663383 Bad PIN <SCD>\n";
+
+impl CardAgent {
+	fn start(passes_scd: bool, tries: u32) -> (Arc<Self>, TempDir, PathBuf) {
+		let dir = tempfile::tempdir().unwrap();
+		let agent = Arc::new(Self {
+			key: new_key(),
+			pin: "123456",
+			passes_scd,
+			state: Mutex::new(Card {
+				tries,
+				open: false,
+				data: Vec::new(),
+				requests: Vec::new(),
+			}),
+		});
+		let ssh_socket = dir.path().join("S.gpg-agent.ssh");
+		let ssh = UnixListener::bind(&ssh_socket).unwrap();
+		let main = UnixListener::bind(dir.path().join("S.gpg-agent")).unwrap();
+		let served = agent.clone();
+		tokio::spawn(async move {
+			loop {
+				tokio::select! {
+					Ok((stream, _)) = ssh.accept() => tokio::spawn(served.clone().serve_ssh(stream)),
+					Ok((stream, _)) = main.accept() => tokio::spawn(served.clone().serve(stream)),
+				};
+			}
+		});
+		(agent, dir, ssh_socket)
+	}
+
+	fn signature(&self, data: &[u8]) -> Vec<u8> {
+		let signature: Signature = self.key.try_sign(data).unwrap();
+		signature.as_bytes().to_vec()
+	}
+
+	fn requests(&self) -> Vec<&'static str> {
+		std::mem::take(&mut self.state.lock().unwrap().requests)
+	}
+
+	async fn serve_ssh(self: Arc<Self>, mut stream: UnixStream) {
+		let string = |bytes: &[u8]| [&(bytes.len() as u32).to_be_bytes()[..], bytes].concat();
+		let public = self.key.public_key().public_key_bytes();
+		while let Ok(length) = stream.read_u32().await {
+			let mut request = vec![0; length as usize];
+			stream.read_exact(&mut request).await.unwrap();
+			let answer = if request[0] == 11 {
+				[
+					&[12, 0, 0, 0, 1],
+					&string(&public)[..],
+					&string(b"cardno:1"),
+				]
+				.concat()
+			} else {
+				self.state.lock().unwrap().requests.push("ssh");
+				let rest = &request[1 + 4 + public.len()..];
+				let length = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+				let signature = self.signature(&rest[4..4 + length]);
+				let blob = [string(b"ssh-ed25519"), string(&signature)].concat();
+				[&[14], &string(&blob)[..]].concat()
+			};
+			stream.write_all(&string(&answer)).await.unwrap();
+		}
+	}
+
+	async fn serve(self: Arc<Self>, stream: UnixStream) {
+		let (read, mut write) = stream.into_split();
+		let mut lines = BufReader::new(read).lines();
+		let fingerprint = self.key.public_key().fingerprint(HashAlg::Sha256);
+		write.write_all(b"OK\n").await.unwrap();
+		while let Ok(Some(line)) = lines.next_line().await {
+			let (command, argument) = line.rsplit_once(' ').unwrap_or((&line, ""));
+			let answer = match command {
+				"KEYINFO --list" | "KEYINFO --ssh-list" => {
+					let sort = if command.contains("ssh") { "S" } else { "-" };
+					format!(
+						"S KEYINFO {CARD_GRIP} T D27 OPENPGP.3 - - {fingerprint} - {sort}\nOK\n"
+					)
+				}
+				"SETHASH" => {
+					write.write_all(b"INQUIRE TBSDATA\n").await.unwrap();
+					while lines.next_line().await.unwrap().unwrap() != "END" {}
+					"OK\n".to_owned()
+				}
+				"PKSIGN" => NOT_IMPLEMENTED.to_owned(),
+				_ if command.starts_with("SCD") && !self.passes_scd => {
+					"ERR 67109139 Forbidden <GPG Agent>\n".to_owned()
+				}
+				"SCD GETATTR CHV-STATUS" => {
+					let tries = self.state.lock().unwrap().tries;
+					format!("S CHV-STATUS +0+127+127+127+{tries}+0+3\nOK\n")
+				}
+				"SCD SETDATA" | "SCD SETDATA --append" => {
+					let mut card = self.state.lock().unwrap();
+					if command == "SCD SETDATA" {
+						card.data.clear();
+					}
+					let byte = |at| u8::from_str_radix(&argument[at..at + 2], 16).unwrap();
+					card.data.extend((0..argument.len()).step_by(2).map(byte));
+					"OK\n".to_owned()
+				}
+				"SCD PKAUTH" => {
+					assert_eq!(argument, CARD_GRIP);
+					self.state.lock().unwrap().requests.push("card");
+					let open = self.state.lock().unwrap().open;
+					let right = open || {
+						write.write_all(b"INQUIRE PASSPHRASE\n").await.unwrap();
+						let pin = lines.next_line().await.unwrap().unwrap();
+						assert_eq!(lines.next_line().await.unwrap().unwrap(), "END");
+						pin.strip_prefix("D ") == Some(self.pin)
+					};
+					let mut card = self.state.lock().unwrap();
+					card.open = right;
+					if right {
+						let signature = self.signature(&card.data[15..]);
+						let escaped: String =
+							signature.iter().map(|b| format!("%{b:02X}")).collect();
+						format!("D {escaped}\nOK\n")
+					} else {
+						card.tries -= 1;
+						BAD_PIN.to_owned()
+					}
+				}
+				_ => "OK\n".to_owned(),
+			};
+			write.write_all(answer.as_bytes()).await.unwrap();
+		}
+	}
+
+	async fn rig(&self, script: &Script, socket: PathBuf) -> Rig {
+		let rules = Rules {
+			key: Some(self.key.public_key().clone()),
+			..Rules::default()
+		};
+		Rig::new(rules, Some(script.clone()), vec![], Some(socket)).await
+	}
+}
+
+#[tokio::test]
+async fn asks_for_the_pin_of_an_ed25519_key_on_a_card_and_signs_once_per_login() {
+	let (agent, _dir, socket) = CardAgent::start(true, 3);
+	let script = Script::new(&[Some("wrong"), Some("123456")]);
+	let rig = agent.rig(&script, socket).await;
+
+	rig.dial().await.unwrap();
+	assert_eq!(agent.requests(), ["card", "card"]);
+	rig.dial().await.unwrap();
+	assert_eq!(agent.requests(), ["card"]);
+
+	assert_eq!(script.titles(), ["PIN", "PIN"]);
+	let asked = script.asked.lock().unwrap();
+	let tries: Vec<_> = asked
+		.iter()
+		.map(|(p, _)| p.details[2].value.as_str())
+		.collect();
+	assert_eq!(tries, ["3", "2"]);
+}
+
+#[tokio::test]
+async fn a_wrong_pin_never_uses_up_the_last_try_of_the_card() {
+	let (agent, _dir, socket) = CardAgent::start(true, 2);
+	let script = Script::new(&[Some("wrong")]);
+	let rig = agent.rig(&script, socket).await;
+
+	rig.dial().await.unwrap_err();
+
+	assert_eq!(agent.requests(), ["card"]);
+	assert_eq!(agent.state.lock().unwrap().tries, 1);
+}
+
+#[tokio::test]
+async fn a_card_that_gpg_agent_keeps_to_itself_signs_through_the_ssh_socket() {
+	let (agent, _dir, socket) = CardAgent::start(false, 3);
+	let script = Script::new(&[]);
+	let rig = agent.rig(&script, socket).await;
+
+	rig.dial().await.unwrap();
+
+	assert_eq!(agent.requests(), ["ssh"]);
+	assert!(script.titles().is_empty());
 }

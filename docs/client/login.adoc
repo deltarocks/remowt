@@ -45,6 +45,9 @@ next to the one for ssh, and passes on the passphrase or the PIN of a smart card
 window of pinentry isn't opened, and `gpg-agent.conf` needs no change. gpg-agent
 remembers the passphrase as long as it is set to.
 
+The question for a PIN shows how many wrong ones the card still takes. After a wrong PIN,
+it is asked again only while more than one is left.
+
 pinentry still opens for keys with `confirm` in `sshcontrol`, with
 `no-allow-loopback-pinentry` in `gpg-agent.conf`, and when the socket is not named
 `S.gpg-agent.ssh`, as with a forwarded agent.

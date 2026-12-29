@@ -6,10 +6,17 @@ use russh::keys::ssh_key::sha2::{Digest as _, Sha256, Sha384, Sha512};
 use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKey};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
+use tracing::info;
 
 const SSH_SOCKET: &str = "S.gpg-agent.ssh";
 const SOCKET: &str = "S.gpg-agent";
 const MAX_CHUNK: usize = 300;
+
+/// What gpg-agent puts before the data of an Ed25519 key when ssh asks for a signature. scdaemon
+/// strips it again.
+const SHA1_PREFIX: [u8; 15] = [
+	0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14,
+];
 
 const BAD_PASSPHRASE: u32 = 11;
 const BAD_PIN: u32 = 87;
@@ -33,7 +40,7 @@ enum Reply {
 	Ok,
 	Err { code: u32, message: String },
 	Data(Vec<u8>),
-	Inquire,
+	Inquire(String),
 	Status(String),
 }
 
@@ -92,7 +99,7 @@ impl GpgAgent {
 					}
 				}
 				Reply::Err { message, .. } => bail!("gpg-agent doesn't list its keys: {message}"),
-				Reply::Data(_) | Reply::Inquire => {}
+				Reply::Data(_) | Reply::Inquire(_) => {}
 			}
 		}
 	}
@@ -104,8 +111,12 @@ impl GpgAgent {
 		public: &PublicKey,
 		rsa_hash: Option<HashAlg>,
 		data: &[u8],
-		mut ask: impl FnMut() -> A,
+		ask: impl FnMut() -> A,
 	) -> Result<Signed> {
+		self.command("OPTION pinentry-mode=loopback").await?;
+		if key.on_card && public.algorithm() == Algorithm::Ed25519 {
+			return self.sign_on_card(key, data, ask).await;
+		}
 		let hash = match (public.algorithm(), rsa_hash) {
 			(Algorithm::Ed25519, _) => None,
 			(Algorithm::Rsa { .. }, Some(HashAlg::Sha256)) => Some(("sha256", sha256(data))),
@@ -117,7 +128,6 @@ impl GpgAgent {
 			}),
 			(other, _) => bail!("{other} is not signed through gpg-agent"),
 		};
-		self.command("OPTION pinentry-mode=loopback").await?;
 		self.command(&format!("SIGKEY {}", key.grip)).await?;
 		match hash {
 			Some((name, hash)) => {
@@ -130,7 +140,7 @@ impl GpgAgent {
 					match self.reply().await? {
 						Reply::Ok => break,
 						Reply::Err { message, .. } => bail!("gpg-agent: {message}"),
-						Reply::Inquire => self.answer(data).await?,
+						Reply::Inquire(_) => self.answer(data).await?,
 						Reply::Data(_) | Reply::Status(_) => {}
 					}
 				}
@@ -138,25 +148,90 @@ impl GpgAgent {
 		}
 
 		self.send("PKSIGN").await?;
+		let Some(signature) = self.signature(ask).await? else {
+			return Ok(Signed::WrongPassphrase);
+		};
+		ssh_signature(public, rsa_hash, &signature)
+			.map(Signed::Signature)
+			.context("reading the signature of gpg-agent")
+	}
+
+	/// PKSIGN of gpg-agent refuses Ed25519 keys on cards. This is what gpg-agent does itself when
+	/// ssh asks. <https://github.com/gpg/gnupg/blob/gnupg-2.4.9/agent/call-scd.c#L500>
+	async fn sign_on_card<A: Future<Output = Result<String>>>(
+		&mut self,
+		key: &LockedKey,
+		data: &[u8],
+		ask: impl FnMut() -> A,
+	) -> Result<Signed> {
+		let data = [&SHA1_PREFIX, data].concat();
+		for (index, chunk) in data.chunks(MAX_CHUNK).enumerate() {
+			let append = if index == 0 { "" } else { "--append " };
+			self.command(&format!("SCD SETDATA {append}{}", hex(chunk)))
+				.await?;
+		}
+		self.send(&format!("SCD PKAUTH {}", key.grip)).await?;
+		let Some(signature) = self.signature(ask).await? else {
+			return Ok(Signed::WrongPassphrase);
+		};
+		ensure!(
+			signature.len() == 64,
+			"a signature of {} bytes from the card",
+			signature.len()
+		);
+		let mut out = Vec::new();
+		put(&mut out, Algorithm::Ed25519.as_str().as_bytes())?;
+		put(&mut out, &signature)?;
+		Ok(Signed::Signature(out))
+	}
+
+	/// How many wrong PINs the card still takes, for cards that say so.
+	pub(crate) async fn pin_tries(&mut self, key: &LockedKey) -> Result<Option<u32>> {
+		self.send(&format!("SCD GETATTR CHV-STATUS {}", key.grip))
+			.await?;
+		let mut tries = None;
+		loop {
+			match self.reply().await? {
+				Reply::Ok => return Ok(tries),
+				Reply::Status(status) => {
+					if let Some(status) = status.strip_prefix("CHV-STATUS ") {
+						let field = status.split(['+', ' ']).filter(|f| !f.is_empty()).nth(4);
+						tries = field.and_then(|f| f.parse().ok());
+					}
+				}
+				Reply::Err { .. } => return Ok(None),
+				Reply::Data(_) | Reply::Inquire(_) => {}
+			}
+		}
+	}
+
+	async fn signature<A: Future<Output = Result<String>>>(
+		&mut self,
+		mut ask: impl FnMut() -> A,
+	) -> Result<Option<Vec<u8>>> {
 		let mut signature = Vec::new();
 		loop {
 			match self.reply().await? {
-				Reply::Ok => break,
+				Reply::Ok => return Ok(Some(signature)),
 				Reply::Data(data) => signature.extend(data),
-				Reply::Inquire => {
-					let passphrase = ask().await?;
-					self.answer(passphrase.as_bytes()).await?;
-				}
+				Reply::Inquire(what) => match what.as_str() {
+					"PASSPHRASE" => {
+						let passphrase = ask().await?;
+						self.answer(passphrase.as_bytes()).await?;
+					}
+					"CONFIRM 0" => {
+						info!("the smart card waits for its button or the pinpad of its reader");
+						self.answer(&[]).await?;
+					}
+					_ => self.send("CAN").await?,
+				},
 				Reply::Status(_) => {}
 				Reply::Err { code, .. } if [BAD_PASSPHRASE, BAD_PIN].contains(&code) => {
-					return Ok(Signed::WrongPassphrase);
+					return Ok(None);
 				}
 				Reply::Err { message, .. } => bail!("gpg-agent: {message}"),
 			}
 		}
-		ssh_signature(public, rsa_hash, &signature)
-			.map(Signed::Signature)
-			.context("reading the signature of gpg-agent")
 	}
 
 	async fn command(&mut self, line: &str) -> Result<()> {
@@ -169,7 +244,7 @@ impl GpgAgent {
 			match self.reply().await? {
 				Reply::Ok => return Ok(()),
 				Reply::Err { message, .. } => bail!("gpg-agent: {message}"),
-				Reply::Data(_) | Reply::Inquire | Reply::Status(_) => {}
+				Reply::Data(_) | Reply::Inquire(_) | Reply::Status(_) => {}
 			}
 		}
 	}
@@ -220,7 +295,7 @@ impl GpgAgent {
 					}
 				}
 				"S" => Reply::Status(rest.to_owned()),
-				"INQUIRE" => Reply::Inquire,
+				"INQUIRE" => Reply::Inquire(rest.to_owned()),
 				_ => continue,
 			});
 		}
