@@ -12,6 +12,9 @@ TypeScript:: `just generate` writes them to `ts/remowt/generated`. It runs the
 workspace's own pds2 compiler, `cmds/remowt-pds2`, with `cargo run`.
 `just test` and `pnpm pack` do this first.
 
+`bureaucrate-extra-dirs` in `ts/remowt/package.json` names the schema folder, so
+that `bureaucrate seal` releases the npm package when only the schema changes.
+
 The generated code imports the pds2 runtime from the `pds` and `pds_native`
 modules next to it, which take it from bifrostlink.
 
