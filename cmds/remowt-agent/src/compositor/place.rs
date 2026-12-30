@@ -7,12 +7,12 @@ use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, fcntl};
 use nix::libc;
 use nix::unistd::{Pid, getuid};
+use remowt_link_shared::socket;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 const LOCK: &str = ".lock";
 const MAX_NAME: usize = 64;
-const MAX_SOCKET: usize = 107;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Keyboard {
@@ -127,12 +127,7 @@ impl Place {
 			name: name.to_owned(),
 		};
 		let longest = place.dir().join("wayland-1");
-		if longest.as_os_str().len() > MAX_SOCKET {
-			return Err(format!(
-				"the sockets in {} would have too long paths",
-				place.dir().display()
-			));
-		}
+		socket::check(&longest).map_err(|e| e.to_string())?;
 		Ok(place)
 	}
 

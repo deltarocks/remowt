@@ -212,7 +212,7 @@ impl Prompter for Office {
 }
 
 async fn office(answers: bool) -> (tempfile::TempDir, std::path::PathBuf) {
-	let dir = tempfile::tempdir().expect("tempdir");
+	let dir = remowt_link_shared::socket::private_dir("remowt-test.").expect("tempdir");
 	let socket = dir.path().join("office.sock");
 	let rpc = Rpc::<BifConfig>::new(Address::User);
 	serve_prompts(&rpc, Office(answers));

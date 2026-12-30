@@ -58,7 +58,7 @@ impl Fs {
 		Ok(out)
 	}
 	async fn mktemp_dir_raw(&self) -> Result<Resource<Utf8PathBuf>, Error> {
-		let (path, dir) = new_temp_dir()?;
+		let (path, dir) = with_path(data_dir())?;
 		Ok(Resource::new(path, move || drop(dir)))
 	}
 	async fn rm_file(&self, path: Utf8PathBuf) -> Result<(), Error> {
@@ -70,11 +70,22 @@ impl Fs {
 	}
 }
 
-fn new_temp_dir() -> Result<(Utf8PathBuf, tempfile::TempDir), Error> {
-	let dir = tempfile::Builder::new()
-		.prefix("remowt.")
-		.tempdir()
-		.map_err(|_| Error::Unknown(Unknown {}))?;
+fn data_dir() -> io::Result<tempfile::TempDir> {
+	tempfile::Builder::new().prefix("remowt.").tempdir()
+}
+
+#[cfg(unix)]
+fn socket_dir() -> io::Result<tempfile::TempDir> {
+	remowt_link_shared::socket::private_dir("remowt.")
+}
+
+#[cfg(not(unix))]
+fn socket_dir() -> io::Result<tempfile::TempDir> {
+	data_dir()
+}
+
+fn with_path(dir: io::Result<tempfile::TempDir>) -> Answer<(Utf8PathBuf, tempfile::TempDir)> {
+	let dir = dir.map_err(|_| Error::Unknown(Unknown {}))?;
 	let path = Utf8PathBuf::try_from(dir.path().to_owned())
 		.map_err(|_| Error::InvalidUtf8(InvalidUtf8 {}))?;
 	Ok((path, dir))
@@ -387,7 +398,7 @@ impl service::Server<BifConfig> for Fs {
 		Fs::mktemp_dir_raw(self).await
 	}
 	async fn temp_dir(&self, _from: Address) -> Answer<TempDir> {
-		let (path, dir) = new_temp_dir()?;
+		let (path, dir) = with_path(socket_dir())?;
 		Ok(TempDir::new(TempDirHandle {
 			resume: ResumeId::new(),
 			path,

@@ -23,6 +23,9 @@ uuid = { workspace = true, features = ["serde", "v4"] }
 futures.workspace = true
 iroh.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+tempfile.workspace = true
+
 [build-dependencies]
 pds2-build.workspace = true
 pds2-specializer-bifrostlink.workspace = true

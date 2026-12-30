@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use bifrostlink::Resource;
 use remowt_endpoints::forward::ForwardClient;
-use remowt_link_shared::BifConfig;
 use remowt_link_shared::editor::{EditorBackend, Error};
 use remowt_link_shared::generated::remowt::editor::EditorFailed;
-use tokio::net::{TcpListener, UdpSocket, UnixListener};
+use remowt_link_shared::{BifConfig, socket};
+use tokio::net::{TcpListener, UdpSocket};
 use tracing::error;
 
 use crate::Remowt;
@@ -18,13 +18,14 @@ pub struct SshEditor {
 }
 impl EditorBackend for SshEditor {
 	async fn open_editor(&self, socket_path: String) -> Result<(), Error> {
-		let local = std::env::temp_dir().join(format!("remowt-nvim-{}.sock", uuid::Uuid::new_v4()));
-		let _ = std::fs::remove_file(&local);
-		let listener = UnixListener::bind(&local).map_err(|e| {
+		let failed = |e: std::io::Error| {
 			Error::EditorFailed(EditorFailed {
 				message: e.to_string(),
 			})
-		})?;
+		};
+		let dir = socket::private_dir("remowt-nvim.").map_err(failed)?;
+		let local = dir.path().join("nvim.sock");
+		let listener = socket::bind(&local).map_err(failed)?;
 
 		let conn = self.conn.clone();
 		let forward = tokio::spawn(async move {
@@ -75,7 +76,6 @@ impl EditorBackend for SshEditor {
 			});
 
 		forward.abort();
-		let _ = std::fs::remove_file(&local);
 
 		match status? {
 			s if s.success() => Ok(()),

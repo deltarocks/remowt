@@ -198,7 +198,7 @@ async fn a_complete_write_commits_with_its_mode_and_parents() {
 
 #[tokio::test]
 async fn a_dropped_link_mid_stream_leaves_the_target_under_listen() {
-	let dir = tempfile::tempdir().expect("tempdir");
+	let dir = remowt_link_shared::socket::private_dir("remowt-test.").expect("tempdir");
 	let mut listening = listening(dir.path()).await;
 	let agent = listening.address.clone();
 	let target = dir.path().join("secret");

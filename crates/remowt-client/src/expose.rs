@@ -98,7 +98,7 @@ mod tests {
 	#[tokio::test]
 	async fn an_exposed_socket_serves_many_connections_until_dropped() {
 		let (remowt, _bundle) = local().await;
-		let dir = tempfile::tempdir().expect("tempdir");
+		let dir = remowt_link_shared::socket::private_dir("remowt-test.").expect("tempdir");
 		let remote = Utf8PathBuf::try_from(dir.path().join("remote.sock")).expect("utf8");
 		let echo = |stream| async move {
 			let (mut r, mut w) = tokio::io::split(stream);

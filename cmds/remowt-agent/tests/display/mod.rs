@@ -28,7 +28,7 @@ pub struct Compositor {
 
 impl Compositor {
 	pub fn start(show: &[&str]) -> Self {
-		let dir = tempfile::tempdir().expect("tempdir");
+		let dir = remowt_link_shared::socket::private_dir("remowt-test.").expect("tempdir");
 		let socket = dir.path().join("viewers.sock");
 		let mut child = Command::new(env!("CARGO_BIN_EXE_remowt-agent"))
 			.arg("compositor")

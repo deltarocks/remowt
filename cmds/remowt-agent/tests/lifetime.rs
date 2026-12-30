@@ -18,7 +18,7 @@ use remowt_link_shared::generated::remowt::pty::shell;
 use remowt_link_shared::generated::remowt::subprocess::{detached, process};
 use remowt_link_shared::link::{self, Initiator, KeyPair, PublicKey};
 use remowt_link_shared::port::child_port;
-use remowt_link_shared::{Address, BifConfig, ConnId};
+use remowt_link_shared::{Address, BifConfig, ConnId, socket};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
@@ -121,8 +121,12 @@ impl StdioAgent {
 }
 
 async fn over_stdio() -> StdioAgent {
+	over_stdio_by(Command::new(agent_binary())).await
+}
+
+async fn over_stdio_by(mut command: Command) -> StdioAgent {
 	let id = ConnId::generate();
-	let mut agent = Command::new(agent_binary())
+	let mut agent = command
 		.args(["real-agent", "--local", "--id", &id.to_string()])
 		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())
@@ -137,6 +141,74 @@ async fn over_stdio() -> StdioAgent {
 		.await
 		.expect("linked");
 	StdioAgent { agent, rpc, id }
+}
+
+struct DeepTmp {
+	_dir: tempfile::TempDir,
+	path: PathBuf,
+}
+
+impl DeepTmp {
+	fn new() -> Self {
+		let dir = socket::private_dir("remowt-test.").expect("created");
+		let path = dir.path().join("t".repeat(120));
+		std::fs::create_dir(&path).expect("created");
+		Self { _dir: dir, path }
+	}
+}
+
+async fn sockets_work_outside(tmp: &Path, runtime: Option<&Path>) {
+	let mut command = Command::new(agent_binary());
+	command.env("TMPDIR", tmp);
+	match runtime {
+		Some(runtime) => command.env("XDG_RUNTIME_DIR", runtime),
+		None => command.env_remove("XDG_RUNTIME_DIR"),
+	};
+	let mut agent = over_stdio_by(command).await;
+	let base = runtime.unwrap_or(Path::new("/tmp"));
+
+	let said = tmp.join("said");
+	let script = format!("printf %s \"$REMOWT_AGENT_SOCKET\" > {}", said.display());
+	let shell = spawn(&agent.linked(), spec(script)).await;
+	assert_eq!(waited(&shell).await, ExitStatus::Code(0));
+	let gateway = PathBuf::from(std::fs::read_to_string(&said).expect("said"));
+	let helpers = gateway.parent().expect("in a directory");
+	assert_eq!(helpers.parent(), Some(base));
+	assert_eq!(mode(helpers), 0o700);
+	timeout(STEP, async {
+		while UnixStream::connect(&gateway).await.is_err() {
+			sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the gateway listens");
+
+	let remote = agent.rpc.remote(Address::Agent(agent.id));
+	let dir = FsClient::<BifConfig>::new(remote.clone())
+		.temp_dir()
+		.await
+		.expect("created");
+	let path = dir.path().await.expect("path");
+	assert_eq!(path.parent().map(|dir| dir.as_std_path()), Some(base));
+	assert_eq!(mode(path.as_std_path()), 0o700);
+	let listener = ForwardClient::<BifConfig>::new(remote)
+		.listen_unix(path.join("socket").to_string())
+		.await
+		.expect("listening");
+	drop((listener, dir));
+
+	agent.rpc.remove_direct(Address::Agent(agent.id));
+	timeout(STEP, agent.agent.wait())
+		.await
+		.expect("the agent ends")
+		.expect("waited");
+	assert!(!helpers.exists());
+}
+
+fn mode(path: &Path) -> u32 {
+	use std::os::unix::fs::PermissionsExt as _;
+	let meta = std::fs::metadata(path).expect("exists");
+	meta.permissions().mode() & 0o777
 }
 
 struct ListenAgent {
@@ -158,7 +230,7 @@ impl ListenAgent {
 	}
 
 	async fn logging_to(grace: u64, stderr: Stdio) -> Self {
-		let dir = tempfile::tempdir().expect("tempdir");
+		let dir = socket::private_dir("remowt-test.").expect("tempdir");
 		let socket = dir.path().join("agent.sock");
 		let key = KeyPair::generate();
 		let id = ConnId::generate();
@@ -665,4 +737,45 @@ async fn under_listen_a_socket_and_a_directory_are_kept_for_a_reconnect() {
 	})
 	.await
 	.expect("released");
+}
+
+#[tokio::test]
+async fn sockets_are_private_and_short_whatever_the_length_of_tmpdir() {
+	let tmp = DeepTmp::new();
+	let runtime = socket::private_dir("remowt-test.").expect("created");
+	sockets_work_outside(&tmp.path, Some(runtime.path())).await;
+	sockets_work_outside(&tmp.path, None).await;
+}
+
+#[tokio::test]
+async fn a_runtime_directory_too_long_for_sockets_is_named_at_once() {
+	let runtime = DeepTmp::new();
+	let agent = Command::new(agent_binary())
+		.args(["real-agent", "--local", "--id"])
+		.arg(ConnId::generate().to_string())
+		.env("XDG_RUNTIME_DIR", &runtime.path)
+		.stdin(Stdio::piped())
+		.stdout(Stdio::null())
+		.stderr(Stdio::piped())
+		.kill_on_drop(true)
+		.spawn()
+		.expect("the agent starts");
+	let ended = timeout(STEP, async {
+		let mut agent = agent;
+		let mut said = String::new();
+		let stderr = agent.stderr.as_mut().expect("piped");
+		stderr.read_to_string(&mut said).await.expect("read");
+		(agent.wait().await.expect("waited"), said)
+	})
+	.await;
+	let (status, said) = ended.expect("the agent ends without a client");
+	assert!(!status.success());
+	assert!(
+		said.contains(runtime.path.to_str().expect("utf8")),
+		"{said}"
+	);
+	assert!(said.contains("/agent.sock has 1"), "{said}");
+	assert!(said.contains("bytes, more than the 107"), "{said}");
+	let left = std::fs::read_dir(&runtime.path).expect("read").count();
+	assert_eq!(left, 0);
 }

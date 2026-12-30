@@ -4334,6 +4334,7 @@ dependencies = [
  "rand 0.10.5",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.27",
  "tokio",
  "tracing",

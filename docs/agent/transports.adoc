@@ -52,6 +52,17 @@ listens. Both prove that they have their key, with
 the output of the ssh command. Other users of the machine can see the public key of
 the client in the list of processes, which is of no use to them.
 
+== Socket Directories
+
+A unix socket's path can have 107 bytes on Linux. The sockets that the agent makes for
+itself, such as that of `REMOWT_AGENT_SOCKET`, are therefore in directories of mode 0700
+in `$XDG_RUNTIME_DIR`, or in `/tmp` when that isn't set or can't be written to, and never
+in `TMPDIR`. The directory has to allow running programs, since the agent's askpass and
+editor scripts are in it too.
+
+When `$XDG_RUNTIME_DIR` itself is too long, the agent exits before it links to its client,
+with an error that names the path and its length.
+
 == Losing The Link
 
 With `--listen`, which `remowt-ssh` uses, a client can lose its link and come

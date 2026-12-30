@@ -24,14 +24,14 @@ pub use remowt_link_shared::pipe::{
 };
 use remowt_link_shared::plugin::PluginEndpointsClient;
 use remowt_link_shared::port::{child_port, watched_port};
-use remowt_link_shared::{Address, BifConfig, ConnId};
+use remowt_link_shared::{Address, BifConfig, ConnId, socket};
 use remowt_ui_prompt::Prompter;
 use russh::Channel;
 use russh::client::{ChannelOpenHandle, Config, Handle, Handler, Msg, Session, connect};
 use russh::keys::PublicKeyOrCertificate;
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::{
@@ -1083,7 +1083,7 @@ impl Remowt {
 			Transport::Local { .. } => {
 				let _ = std::fs::remove_file(path);
 				Ok(RemowtListener::Local(
-					UnixListener::bind(path)?,
+					socket::bind(path.as_std_path())?,
 					path.to_owned(),
 				))
 			}
@@ -1455,10 +1455,7 @@ fn local_runtime_dir() -> Result<(Utf8PathBuf, Option<TempDir>)> {
 	{
 		return Ok((Utf8PathBuf::from(dir), None));
 	}
-	let tmp = tempfile::Builder::new()
-		.prefix("remowt.")
-		.rand_bytes(12)
-		.tempdir()?;
+	let tmp = socket::private_dir("remowt.")?;
 	let dir = Utf8PathBuf::from_path_buf(tmp.path().to_owned())
 		.map_err(|p| anyhow!("temp dir {} is not utf-8", p.display()))?;
 	Ok((dir, Some(tmp)))
@@ -1468,7 +1465,7 @@ async fn remote_runtime_dir(sess: &Handle<SshHandler>) -> Result<Utf8PathBuf> {
 	let dir = run_string_ok(sess, "echo \"$XDG_RUNTIME_DIR\"").await?;
 	let dir = dir.trim();
 	if dir.is_empty() {
-		let tmp = run_string_ok(sess, "mktemp -d remowt.XXXXXXXXXXXX --tmpdir").await?;
+		let tmp = run_string_ok(sess, "mktemp -d /tmp/remowt.XXXXXXXXXXXX").await?;
 		Ok(Utf8PathBuf::from(tmp))
 	} else {
 		Ok(Utf8PathBuf::from(dir))

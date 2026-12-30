@@ -14,7 +14,7 @@ use bifrostlink::Rpc;
 use bifrostlink::hello::Methods;
 use remowt_link_shared::link::{self, KeyPair, PublicKey, Responder, key_to_hex};
 use remowt_link_shared::port::watched_port;
-use remowt_link_shared::{Address, BifConfig, gateway};
+use remowt_link_shared::{Address, BifConfig, gateway, socket};
 use remowt_polkit_shared::{Identity, PidDisplay};
 use remowt_ui_prompt::bifrost::{PromptEndpointsClient, serve_prompts};
 use remowt_ui_prompt::desktop::DesktopPrompter;
@@ -345,7 +345,10 @@ pub(crate) async fn main_real() -> anyhow::Result<()> {
 }
 
 pub(crate) async fn helpers() -> anyhow::Result<TempDir> {
-	let helpers = tempfile::Builder::new().prefix("remowt-path.").tempdir()?;
+	let helpers =
+		socket::private_dir("remowt-path.").context("creating the directory of helpers")?;
+	let gateway_socket = helpers.path().join(gateway::SOCKET_NAME);
+	socket::check(&gateway_socket)?;
 	let exe = std::env::current_exe()?;
 	let askpass_helper = helpers.path().join("remowt-askpass");
 	let editor_helper = helpers.path().join("remowt-editor");
@@ -383,10 +386,7 @@ pub(crate) async fn helpers() -> anyhow::Result<TempDir> {
 		std::env::set_var("SSH_ASKPASS_REQUIRE", "force");
 		std::env::set_var("EDITOR", &editor_helper);
 		std::env::set_var("VISUAL", &editor_helper);
-		std::env::set_var(
-			gateway::SOCKET_ENV,
-			helpers.path().join(gateway::SOCKET_NAME),
-		);
+		std::env::set_var(gateway::SOCKET_ENV, &gateway_socket);
 	}
 	Ok(helpers)
 }
@@ -437,7 +437,7 @@ pub(crate) async fn serve_client_socket(
 		fs::create_dir_all(parent).await?;
 	}
 	let _ = std::fs::remove_file(&path);
-	let listener = UnixListener::bind(&path)?;
+	let listener = socket::bind(&path)?;
 	adopt_parent_owner(&path).context("handing the client socket to its directory's owner")?;
 	let key = KeyPair::generate();
 	writeln!(io::stdout(), "{}", key_to_hex(&key.public())).context("saying the key")?;

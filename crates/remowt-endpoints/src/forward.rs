@@ -180,8 +180,8 @@ impl Forward {
 	async fn listen_unix(&self, path: String) -> Result<UnixListener, Error> {
 		use std::os::unix::fs::PermissionsExt as _;
 
-		let listener =
-			tokio::net::UnixListener::bind(&path).map_err(|e| listen_failed(path.clone(), e))?;
+		let listener = remowt_link_shared::socket::bind(path.as_ref())
+			.map_err(|e| listen_failed(path.clone(), e))?;
 		let handle = ListenerHandle {
 			resume: ResumeId::new(),
 			listener,

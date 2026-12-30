@@ -466,7 +466,7 @@ impl GpgHome {
 	}
 
 	fn new(algorithm: &str) -> (Self, PathBuf, PublicKey) {
-		let home = Self(tempfile::tempdir().unwrap());
+		let home = Self(remowt_link_shared::socket::private_dir("remowt-test.").unwrap());
 		let write =
 			|name: &str, text: &str| std::fs::write(home.0.path().join(name), text).unwrap();
 		write(
@@ -590,7 +590,7 @@ const BAD_PIN: &str = "ERR 100663383 Bad PIN <SCD>\n";
 
 impl CardAgent {
 	fn start(passes_scd: bool, tries: u32) -> (Arc<Self>, TempDir, PathBuf) {
-		let dir = tempfile::tempdir().unwrap();
+		let dir = remowt_link_shared::socket::private_dir("remowt-test.").unwrap();
 		let agent = Arc::new(Self {
 			key: new_key(),
 			pin: "123456",

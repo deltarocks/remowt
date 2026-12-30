@@ -1,12 +1,12 @@
-use std::env::{current_dir, temp_dir};
+use std::env::current_dir;
+use std::io;
 use std::path::Path;
 use std::time::Duration;
-use std::{fs, io};
 
 use anyhow::{Context as _, anyhow, bail};
 use nix::libc;
 use remowt_link_shared::editor::EditorEndpointsClient;
-use remowt_link_shared::{Address, BifConfig, gateway};
+use remowt_link_shared::{Address, BifConfig, gateway, socket};
 use tokio::process::Command;
 
 pub async fn forward(udp: bool, addr: String) -> anyhow::Result<()> {
@@ -36,7 +36,10 @@ pub async fn edit(path: String) -> anyhow::Result<()> {
 		current_dir()?.join(path)
 	};
 
-	let sock = temp_dir().join(format!("remowt-nvim-{}.sock", uuid::Uuid::new_v4()));
+	let dir =
+		socket::private_dir("remowt-nvim.").context("creating the directory of the socket")?;
+	let sock = dir.path().join("nvim.sock");
+	socket::check(&sock)?;
 	let sock_str = sock
 		.to_str()
 		.context("temp socket path is not utf-8")?
@@ -78,7 +81,6 @@ pub async fn edit(path: String) -> anyhow::Result<()> {
 	{
 		let _ = child.kill().await;
 	}
-	let _ = fs::remove_file(&sock);
 
 	result
 }

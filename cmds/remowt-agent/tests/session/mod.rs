@@ -87,7 +87,7 @@ pub struct Runtime(pub tempfile::TempDir);
 
 impl Runtime {
 	pub fn new() -> Self {
-		Self(tempfile::tempdir().expect("tempdir"))
+		Self(remowt_link_shared::socket::private_dir("remowt-test.").expect("tempdir"))
 	}
 
 	pub fn path(&self) -> &Path {

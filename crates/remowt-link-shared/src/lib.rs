@@ -17,6 +17,8 @@ pub mod pipe;
 pub mod port;
 pub mod prompt;
 pub mod session;
+#[cfg(unix)]
+pub mod socket;
 pub mod stream_ledger;
 pub mod window;
 

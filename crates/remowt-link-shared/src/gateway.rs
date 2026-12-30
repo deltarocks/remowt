@@ -2,12 +2,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, anyhow};
 use bifrostlink::{Rpc, Rtt, hello};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::link::trusted;
 use crate::port::child_port;
+use crate::socket;
 use crate::{Address, BifConfig};
 
 pub const SOCKET_ENV: &str = "REMOWT_AGENT_SOCKET";
@@ -28,7 +29,7 @@ pub fn socket_path() -> anyhow::Result<PathBuf> {
 
 pub async fn serve(rpc: Rpc<BifConfig>, path: &Path) -> anyhow::Result<()> {
 	let _ = tokio::fs::remove_file(path).await;
-	let listener = UnixListener::bind(path)
+	let listener = socket::bind(path)
 		.with_context(|| format!("binding agent gateway at {}", path.display()))?;
 	let conn = rpc.me().conn();
 	tokio::spawn(async move {
