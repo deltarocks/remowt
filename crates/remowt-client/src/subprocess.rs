@@ -56,6 +56,7 @@ pub struct RemowtChild {
 	pub stdout: Option<PipeStream>,
 	pub stderr: Option<PipeStream>,
 	process: Process,
+	remowt: Remowt,
 }
 
 impl RemowtChild {
@@ -65,6 +66,7 @@ impl RemowtChild {
 			stdout,
 			stderr,
 			process,
+			remowt: _remowt,
 		} = self;
 		drop(stdin);
 		let drain_out = async move {
@@ -249,6 +251,7 @@ impl Remowt {
 			stdout: stdout_stream,
 			stderr: stderr_stream,
 			process,
+			remowt: self.clone(),
 		})
 	}
 
