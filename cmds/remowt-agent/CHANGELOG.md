@@ -2,6 +2,23 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.2] 2026-12-30
+
+### Bugfixes
+
+- Keep sockets out of TMPDIR
+
+  Path might be too long
+- Close iroh endpoints before they are dropped
+
+### Dependencies
+
+- Updated `remowt-compositor` to 0.2.6
+- Updated `remowt-endpoints` to 0.2.7
+- Updated `remowt-link-shared` to 0.3.1
+- Updated `remowt-plugin` to 0.2.7
+- Updated `remowt-ui-prompt` to 0.3.2
+
 ## [v0.3.1] 2026-12-30
 
 ### Other changes

@@ -173,7 +173,17 @@ async fn run_rsync(bundle: &AgentBundle, src: &str, dst: &str) -> anyhow::Result
 	let src_spec = parse_endpoint(src)?;
 	let dst_spec = parse_endpoint(dst)?;
 	let net = Network::with_prompter(AutoPrompter::with_terminal().await);
+	let synced = sync(&net, bundle, src_spec, dst_spec).await;
+	net.close().await;
+	synced
+}
 
+async fn sync(
+	net: &Network,
+	bundle: &AgentBundle,
+	src_spec: EndpointSpec,
+	dst_spec: EndpointSpec,
+) -> anyhow::Result<()> {
 	match (src_spec, dst_spec) {
 		(
 			EndpointSpec::Agent {
@@ -185,8 +195,8 @@ async fn run_rsync(bundle: &AgentBundle, src: &str, dst: &str) -> anyhow::Result
 				path: dst_path,
 			},
 		) => {
-			let src_conn = connect_agent(&net, &src_target, bundle).await?;
-			let dst_conn = connect_agent(&net, &dst_target, bundle).await?;
+			let src_conn = connect_agent(net, &src_target, bundle).await?;
+			let dst_conn = connect_agent(net, &dst_target, bundle).await?;
 			let stats = src_conn.sync_to(&src_path, &dst_conn, &dst_path).await?;
 			info!(
 				"synced {} file(s), {} bytes (host-to-host direct pipe)",
@@ -205,7 +215,7 @@ async fn run_rsync(bundle: &AgentBundle, src: &str, dst: &str) -> anyhow::Result
 				path: dst_path,
 			},
 		) => {
-			let dst_conn = connect_agent(&net, &dst_target, bundle).await?;
+			let dst_conn = connect_agent(net, &dst_target, bundle).await?;
 			let stats = dst_conn.sync_from_local(&local_src, &dst_path).await?;
 			eprintln!("uploaded {} file(s), {} bytes", stats.files, stats.bytes);
 		}
@@ -216,7 +226,7 @@ async fn run_rsync(bundle: &AgentBundle, src: &str, dst: &str) -> anyhow::Result
 			},
 			EndpointSpec::LocalFs(local_dst),
 		) => {
-			let src_conn = connect_agent(&net, &src_target, bundle).await?;
+			let src_conn = connect_agent(net, &src_target, bundle).await?;
 			let stats = src_conn.sync_to_local(&src_path, &local_dst).await?;
 			eprintln!("downloaded {} file(s), {} bytes", stats.files, stats.bytes);
 		}
@@ -265,12 +275,24 @@ async fn run() -> anyhow::Result<()> {
 	};
 	let shell_open = login.shell_open.clone();
 	let net = Network::with_prompter(login);
+	let ended = session(opts, &bundle, &net, prompter, shell_open).await;
+	net.close().await;
+	ended
+}
+
+async fn session(
+	opts: Opts,
+	bundle: &AgentBundle,
+	net: &Network,
+	prompter: AutoPrompter,
+	shell_open: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
 	let (target, escalate) = match &opts {
 		Opts::Ssh { host, escalate, .. } => (AgentTarget::Ssh(host.clone()), *escalate),
 		Opts::Local { escalate, .. } => (AgentTarget::Local, *escalate),
 		Opts::Rsync { .. } => unreachable!(),
 	};
-	let conn = connect_agent(&net, &target, &bundle).await?;
+	let conn = connect_agent(net, &target, bundle).await?;
 	shell_open.store(true, Ordering::Relaxed);
 	let forward_gpg = !escalate && matches!(opts, Opts::Ssh { no_gpg: false, .. });
 	let host = match &opts {

@@ -2,6 +2,19 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.2] 2026-12-30
+
+### Bugfixes
+
+- Close iroh endpoints before they are dropped
+
+### Dependencies
+
+- Updated `remowt-client` to 0.2.7
+- Updated `remowt-link-shared` to 0.3.1
+- Updated `remowt-ui-prompt` to 0.3.2
+- Updated `remowt-viewer` to 0.3.1
+
 ## [v0.3.1] 2026-12-30
 
 ### Dependencies

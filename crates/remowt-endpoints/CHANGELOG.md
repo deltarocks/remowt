@@ -2,6 +2,19 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.2.7] 2026-12-30
+
+### Bugfixes
+
+- Keep sockets out of TMPDIR
+
+  Path might be too long
+- Close iroh endpoints before they are dropped
+
+### Dependencies
+
+- Updated `remowt-link-shared` to 0.3.1
+
 ## [v0.2.6] 2026-12-30
 
 ### Bugfixes

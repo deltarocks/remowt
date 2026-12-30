@@ -15,7 +15,7 @@ use crate::{DetachedOptions, Remowt, drain_to_tracing, spawn_reconnect_superviso
 const STEP: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Log(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Log {
 	fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -37,7 +37,7 @@ impl MakeWriter<'_> for Log {
 }
 
 impl Log {
-	fn start() -> (Self, DefaultGuard) {
+	pub(crate) fn start() -> (Self, DefaultGuard) {
 		let log = Self::default();
 		let subscriber = tracing_subscriber::fmt()
 			.with_ansi(false)
@@ -47,7 +47,7 @@ impl Log {
 		(log, tracing::subscriber::set_default(subscriber))
 	}
 
-	fn text(&self) -> String {
+	pub(crate) fn text(&self) -> String {
 		String::from_utf8(self.0.lock().expect("lock").clone()).expect("utf8")
 	}
 

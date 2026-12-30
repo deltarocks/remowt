@@ -12,7 +12,7 @@ use bifrostlink::{Remote, Resource, Rpc, Rtt};
 use camino::{Utf8Path, Utf8PathBuf};
 use remowt_endpoints::fs::{FsClient, TempDir as TempDirHandle};
 use remowt_link_shared::iroh_tunnel::{
-	DatagramHub, DatagramRouter, IrohEndpointAddr, TunnelDialer,
+	DatagramHub, DatagramRouter, Endpoints, IrohEndpointAddr, OwnedEndpoint, TunnelDialer,
 };
 use remowt_link_shared::link::{
 	self, Initiator, KeyPair, PublicKey, key_from_hex, key_to_hex, read_key,
@@ -42,6 +42,8 @@ use tracing::{Instrument as _, debug, error, info, trace, warn};
 use uuid::Uuid;
 
 pub mod editor;
+#[cfg(all(test, target_os = "linux"))]
+mod endpoint_tests;
 mod expose;
 mod forwarded;
 mod gpg;
@@ -553,6 +555,7 @@ struct NetworkInner {
 	rpc: Rpc<BifConfig>,
 	datagrams: Arc<DatagramHub>,
 	carriers: Arc<pipe::IrohCarriers>,
+	endpoints: Endpoints,
 	peered: Mutex<HashMap<(ConnId, ConnId), Peering>>,
 	asker: Option<Arc<dyn Asker>>,
 	unlocked: Arc<Unlocked>,
@@ -583,6 +586,7 @@ impl Network {
 			rpc,
 			datagrams,
 			carriers,
+			endpoints: Endpoints::default(),
 			peered: Mutex::new(HashMap::new()),
 			asker,
 			unlocked: Arc::default(),
@@ -591,6 +595,10 @@ impl Network {
 
 	pub fn rpc(&self) -> Rpc<BifConfig> {
 		self.0.rpc.clone()
+	}
+
+	pub async fn close(&self) {
+		self.0.endpoints.close().await;
 	}
 }
 
@@ -601,7 +609,7 @@ impl Default for Network {
 }
 
 struct IrohState {
-	endpoint: Mutex<Option<iroh::Endpoint>>,
+	endpoint: Mutex<Option<OwnedEndpoint>>,
 	setup: Mutex<Option<Resource<IrohEndpointAddr>>>,
 	dialer: Arc<TunnelDialer>,
 }
@@ -620,10 +628,7 @@ impl IrohState {
 	fn reset(&self) {
 		self.dialer.clear();
 		self.setup.lock().expect("lock").take();
-		let endpoint = self.endpoint.lock().expect("lock").take();
-		if let Some(endpoint) = endpoint {
-			tokio::spawn(async move { endpoint.close().await });
-		}
+		self.endpoint.lock().expect("lock").take();
 	}
 }
 
@@ -1149,11 +1154,11 @@ impl Remowt {
 
 	async fn try_setup_iroh(&self) -> Result<()> {
 		use remowt_endpoints::iroh_tunnel::IrohTunnelClient;
-		use remowt_link_shared::iroh_tunnel::{REMOWT_ALPN, addr_from_wire, build_endpoint};
+		use remowt_link_shared::iroh_tunnel::{REMOWT_ALPN, addr_from_wire};
 
 		let secret = iroh::SecretKey::generate();
 		let client_id = secret.public();
-		let ep = build_endpoint(secret, false).await?;
+		let ep = self.0.net.0.endpoints.bind(secret, false).await?;
 		let client: IrohTunnelClient<BifConfig> =
 			IrohTunnelClient::new(self.0.rpc.remote(self.agent()));
 		let agent = client
@@ -1169,10 +1174,7 @@ impl Remowt {
 		pipe::serve_iroh(&self.0.rpc, &self.0.iroh.dialer, conn, self.agent());
 
 		self.0.iroh.setup.lock().expect("lock").replace(agent);
-		let previous = self.0.iroh.endpoint.lock().expect("lock").replace(ep);
-		if let Some(previous) = previous {
-			tokio::spawn(async move { previous.close().await });
-		}
+		self.0.iroh.endpoint.lock().expect("lock").replace(ep);
 		Ok(())
 	}
 

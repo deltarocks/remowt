@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io;
+use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -12,8 +13,9 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt as _;
 use iroh::endpoint::transports::{AddrKind, PathSelection, PathSelectionContext, PathSelector};
 use iroh::endpoint::{Connection, PathEvent, QuicTransportConfig, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
@@ -211,6 +213,92 @@ pub fn spawn_path_logger(conn: Connection, side: &'static str) {
 		}
 		debug!(side, "iroh path logger ended");
 	});
+}
+
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+pub struct Endpoints(Arc<EndpointsInner>);
+
+struct EndpointsInner {
+	live: Mutex<HashMap<EndpointId, Endpoint>>,
+	closing: watch::Sender<usize>,
+}
+
+impl Default for Endpoints {
+	fn default() -> Self {
+		Self(Arc::new(EndpointsInner {
+			live: Mutex::default(),
+			closing: watch::Sender::new(0),
+		}))
+	}
+}
+
+struct Closing(Arc<EndpointsInner>);
+
+impl Drop for Closing {
+	fn drop(&mut self) {
+		self.0.closing.send_modify(|closing| *closing -= 1);
+	}
+}
+
+impl Endpoints {
+	pub async fn bind(&self, secret: SecretKey, accept: bool) -> Result<OwnedEndpoint> {
+		let endpoint = build_endpoint(secret, accept).await?;
+		let mut live = self.0.live.lock().expect("lock");
+		live.insert(endpoint.id(), endpoint.clone());
+		Ok(OwnedEndpoint {
+			endpoint,
+			owner: self.clone(),
+			runtime: Handle::current(),
+		})
+	}
+
+	fn close_later(&self, endpoint: Endpoint, runtime: &Handle) {
+		self.0.closing.send_modify(|closing| *closing += 1);
+		let closing = Closing(self.0.clone());
+		runtime.spawn(async move {
+			endpoint.close().await;
+			drop(closing);
+		});
+	}
+
+	pub async fn close(&self) {
+		let live = std::mem::take(&mut *self.0.live.lock().expect("lock"));
+		for endpoint in live.into_values() {
+			self.close_later(endpoint, &Handle::current());
+		}
+		let mut closing = self.0.closing.subscribe();
+		let closed = closing.wait_for(|closing| *closing == 0);
+		if tokio::time::timeout(CLOSE_TIMEOUT, closed).await.is_err() {
+			debug!("iroh endpoints didn't close within {CLOSE_TIMEOUT:?}");
+		}
+	}
+}
+
+pub struct OwnedEndpoint {
+	endpoint: Endpoint,
+	owner: Endpoints,
+	runtime: Handle,
+}
+
+impl Deref for OwnedEndpoint {
+	type Target = Endpoint;
+
+	fn deref(&self) -> &Endpoint {
+		&self.endpoint
+	}
+}
+
+impl Drop for OwnedEndpoint {
+	fn drop(&mut self) {
+		let mut live = self.owner.0.live.lock().expect("lock");
+		let endpoint = live.remove(&self.endpoint.id());
+		drop(live);
+		if let Some(endpoint) = endpoint {
+			self.owner.close_later(endpoint, &self.runtime);
+		}
+	}
 }
 
 pub async fn build_endpoint(secret: SecretKey, accept: bool) -> Result<Endpoint> {

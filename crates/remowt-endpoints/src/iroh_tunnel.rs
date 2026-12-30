@@ -10,8 +10,8 @@ use remowt_link_shared::generated::remowt::iroh_tunnel::service;
 pub use remowt_link_shared::generated::remowt::iroh_tunnel::service::Client as IrohTunnelClient;
 pub use remowt_link_shared::generated::remowt::iroh_tunnel::service::Error;
 use remowt_link_shared::iroh_tunnel::{
-	DatagramHub, IrohEndpointAddr, REMOWT_ALPN, TunnelDialer, addr_from_wire, addr_to_wire,
-	build_endpoint, spawn_path_logger,
+	DatagramHub, Endpoints, IrohEndpointAddr, OwnedEndpoint, REMOWT_ALPN, TunnelDialer,
+	addr_from_wire, addr_to_wire, spawn_path_logger,
 };
 use remowt_link_shared::pipe::{IrohCarriers, serve_iroh};
 use remowt_link_shared::{Address, BifConfig};
@@ -96,7 +96,7 @@ async fn accept_links<P: Send + 'static>(
 struct Peers {
 	hub: Arc<DatagramHub>,
 	carriers: Arc<IrohCarriers>,
-	endpoint: tokio::sync::OnceCell<Endpoint>,
+	endpoint: tokio::sync::OnceCell<OwnedEndpoint>,
 	allowed: Mutex<HashMap<EndpointId, Address>>,
 	dialers: Mutex<HashMap<Address, Arc<TunnelDialer>>>,
 }
@@ -118,7 +118,8 @@ impl Peers {
 pub struct IrohTunnel {
 	dialer: Arc<TunnelDialer>,
 	rpc: WeakRpc<BifConfig>,
-	endpoint: Arc<Mutex<Option<Endpoint>>>,
+	endpoint: Arc<Mutex<Option<OwnedEndpoint>>>,
+	endpoints: Endpoints,
 	peers: Arc<Peers>,
 }
 
@@ -133,6 +134,7 @@ impl IrohTunnel {
 			dialer,
 			rpc: rpc.clone().downgrade(),
 			endpoint: Arc::new(Mutex::new(None)),
+			endpoints: Endpoints::default(),
 			peers: Arc::new(Peers {
 				hub,
 				carriers,
@@ -143,11 +145,17 @@ impl IrohTunnel {
 		}
 	}
 
-	async fn peer_endpoint(&self) -> Result<&Endpoint, Error> {
+	pub async fn close(&self) {
+		self.endpoints.close().await;
+	}
+
+	async fn peer_endpoint(&self) -> Result<&OwnedEndpoint, Error> {
 		self.peers
 			.endpoint
 			.get_or_try_init(|| async {
-				let ep = build_endpoint(SecretKey::generate(), true)
+				let ep = self
+					.endpoints
+					.bind(SecretKey::generate(), true)
 					.await
 					.map_err(|e| {
 						Error::IrohFailed(IrohFailed {
@@ -158,7 +166,7 @@ impl IrohTunnel {
 				let admitting = peers.clone();
 				let rpc = self.rpc.clone();
 				tokio::spawn(accept_links(
-					ep.clone(),
+					Endpoint::clone(&ep),
 					move |id| {
 						let peers = admitting.upgrade()?;
 						let allowed = peers.allowed.lock().expect("not poisoned");
@@ -264,12 +272,6 @@ impl IrohTunnel {
 	}
 }
 
-fn close_later(ep: Endpoint) {
-	if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-		runtime.spawn(async move { ep.close().await });
-	}
-}
-
 fn user_only(from: &Address) -> Result<(), Error> {
 	if *from == Address::User {
 		Ok(())
@@ -287,12 +289,13 @@ impl IrohTunnel {
 		client_id: EndpointId,
 	) -> Result<Resource<IrohEndpointAddr>, Error> {
 		let secret = SecretKey::generate();
-		let ep = build_endpoint(secret, true).await.map_err(|e| {
+		let owned = self.endpoints.bind(secret, true).await.map_err(|e| {
 			Error::IrohFailed(IrohFailed {
 				message: e.to_string(),
 			})
 		})?;
 
+		let ep = Endpoint::clone(&owned);
 		let dialer = self.dialer.clone();
 		let rpc = self.rpc.clone();
 		tokio::spawn(accept_links(
@@ -307,15 +310,11 @@ impl IrohTunnel {
 			},
 		));
 
-		let previous = self
-			.endpoint
-			.lock()
-			.expect("not poisoned")
-			.replace(ep.clone());
-		if let Some(previous) = previous {
+		let previous = self.endpoint.lock().expect("not poisoned").replace(owned);
+		if previous.is_some() {
 			debug!("replacing the previous iroh endpoint");
-			close_later(previous);
 		}
+		drop(previous);
 
 		if tokio::time::timeout(ONLINE_TIMEOUT, ep.online())
 			.await
@@ -327,11 +326,9 @@ impl IrohTunnel {
 		let id = ep.id();
 		Ok(Resource::new(addr_to_wire(&ep.addr()), move || {
 			let mut current = current.lock().expect("not poisoned");
-			if current.as_ref().is_some_and(|ep| ep.id() == id)
-				&& let Some(ep) = current.take()
-			{
+			if current.as_ref().is_some_and(|ep| ep.id() == id) {
 				debug!("the client released its iroh endpoint");
-				close_later(ep);
+				current.take();
 			}
 		}))
 	}
@@ -416,9 +413,12 @@ mod tests {
 			(log, tracing::subscriber::set_default(subscriber))
 		}
 
+		fn text(&self) -> String {
+			String::from_utf8(self.0.lock().expect("lock").clone()).expect("utf8")
+		}
+
 		fn own(&self) -> Vec<String> {
-			String::from_utf8(self.0.lock().expect("lock").clone())
-				.expect("utf8")
+			self.text()
 				.lines()
 				.filter(|line| line.contains(" remowt_endpoints::"))
 				.map(|line| line.trim_start().to_owned())
@@ -491,6 +491,27 @@ mod tests {
 		packet.extend((0x4000u16 | 1174).to_be_bytes());
 		packet.resize(1200, n);
 		packet
+	}
+
+	#[tokio::test]
+	async fn an_agent_that_ends_closes_all_its_endpoints() {
+		let (log, _guard) = Log::start();
+		let rpc = Rpc::<BifConfig>::new(Address::User);
+		let hub = DatagramHub::new(&rpc);
+		let dialer = Arc::new(TunnelDialer::new(hub.router(Address::User)));
+		let tunnel = IrohTunnel::new(dialer, hub, Arc::default(), &rpc);
+		let id = SecretKey::generate().public();
+		let first = tunnel.setup(Address::User, id).await.expect("set up");
+		let second = tunnel.setup(Address::User, id).await.expect("set up");
+		tunnel.peer_addr().await.expect("a peer endpoint");
+		tunnel.close().await;
+		drop((first, second, tunnel, rpc));
+		sleep(Duration::from_millis(200)).await;
+		assert!(
+			!log.text().contains("Endpoint dropped without"),
+			"{}",
+			log.text()
+		);
 	}
 
 	#[tokio::test]

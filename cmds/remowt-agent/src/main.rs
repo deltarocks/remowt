@@ -442,12 +442,25 @@ async fn main_real_agent(
 	Detached::new().register_endpoints(&rpc);
 	#[cfg(unix)]
 	NixDaemon::new().register_endpoints(&rpc);
-	IrohTunnel::new(dialer, hub, carriers, &rpc).register_endpoints(&rpc);
+	let tunnel = IrohTunnel::new(dialer, hub, carriers, &rpc);
+	tunnel.clone().register_endpoints(&rpc);
 	Forward::new(router).register_endpoints(&rpc);
 	share::Guest(share).register_endpoints(&rpc);
 
 	remowt_plugin::host::serve(&rpc);
 
+	let served = serve_client(rpc, transport, privileged, local, login_session).await;
+	tunnel.close().await;
+	served
+}
+
+async fn serve_client(
+	rpc: Rpc<BifConfig>,
+	transport: Transport,
+	privileged: bool,
+	local: bool,
+	login_session: bool,
+) -> anyhow::Result<()> {
 	#[cfg(unix)]
 	let helpers = unix::helpers().await?;
 
@@ -470,7 +483,7 @@ async fn main_real_agent(
 	#[cfg(unix)]
 	let _keep_alive = unix::serve_extras(&rpc, helpers, privileged, local, login_session).await?;
 	#[cfg(not(unix))]
-	let _ = (local, login_session);
+	let _ = (privileged, local, login_session);
 
 	match transport {
 		Transport::Stdio => {

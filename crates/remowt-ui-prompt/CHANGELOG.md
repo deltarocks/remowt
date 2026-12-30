@@ -2,6 +2,18 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.2] 2026-12-30
+
+### Bugfixes
+
+- Keep sockets out of TMPDIR
+
+  Path might be too long
+
+### Dependencies
+
+- Updated `remowt-link-shared` to 0.3.1
+
 ## [v0.3.1] 2026-12-30
 
 ### Other changes

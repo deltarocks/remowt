@@ -2,6 +2,22 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.2.7] 2026-12-30
+
+### Bugfixes
+
+- Keep sockets out of TMPDIR
+
+  Path might be too long
+- A spawned process keeps the connection it runs over
+- Close iroh endpoints before they are dropped
+
+### Dependencies
+
+- Updated `remowt-endpoints` to 0.2.7
+- Updated `remowt-link-shared` to 0.3.1
+- Updated `remowt-ui-prompt` to 0.3.2
+
 ## [v0.2.6] 2026-12-30
 
 ### Bugfixes
