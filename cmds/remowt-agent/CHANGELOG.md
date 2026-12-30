@@ -2,6 +2,19 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.1] 2026-12-30
+
+### Other changes
+
+- build: Update dependencies
+
+### Dependencies
+
+- Updated `remowt-endpoints` to 0.2.6
+- Updated `remowt-plugin` to 0.2.6
+- Updated `remowt-polkit-shared` to 0.2.5
+- Updated `remowt-ui-prompt` to 0.3.1
+
 ## [v0.3.0] 2026-12-29
 
 ### Breaking changes

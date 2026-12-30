@@ -16,8 +16,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use zbus::message::Header;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
-use zbus::{Connection, interface};
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant, interface};
 
 #[allow(dead_code)]
 mod session;
@@ -26,7 +25,7 @@ const DESKTOP: &str = "19";
 const LOGIN: &str = "42";
 const SESSION: &str = "/org/freedesktop/login1/session/own";
 
-type Subject = (String, HashMap<String, OwnedValue>);
+type Subject = (String, HashMap<String, OwnedVariant>);
 
 struct Registration {
 	sender: String,
@@ -65,7 +64,7 @@ struct Reader;
 
 #[interface(name = "rocks.delta.Reader")]
 impl Reader {
-	async fn read(&self, file: zbus::zvariant::OwnedFd) -> String {
+	async fn read(&self, file: zbus::OwnedFd) -> String {
 		let mut file = std::fs::File::from(std::os::fd::OwnedFd::from(file));
 		let mut text = String::new();
 		std::io::Read::read_to_string(&mut file, &mut text).expect("read");
@@ -163,13 +162,12 @@ impl Machine {
 			seat: seat.unwrap_or_default(),
 		};
 		let connection = zbus::connection::Builder::address(address.as_str())
-			.and_then(|b| b.serve_at("/org/freedesktop/PolicyKit1/Authority", authority))
-			.and_then(|b| b.serve_at("/org/freedesktop/login1", logind))
-			.and_then(|b| b.serve_at(SESSION, login))
-			.and_then(|b| b.serve_at("/reader", Reader))
-			.and_then(|b| b.name("org.freedesktop.PolicyKit1"))
-			.and_then(|b| b.name("org.freedesktop.login1"))
-			.expect("services")
+			.serve_at("/org/freedesktop/PolicyKit1/Authority", authority)
+			.serve_at("/org/freedesktop/login1", logind)
+			.serve_at(SESSION, login)
+			.serve_at("/reader", Reader)
+			.name("org.freedesktop.PolicyKit1")
+			.name("org.freedesktop.login1")
 			.build()
 			.await
 			.expect("connected");
@@ -209,7 +207,7 @@ impl Machine {
 	) -> zbus::Result<()> {
 		let identity = (
 			"unix-user",
-			HashMap::from([("uid", Value::from(nix::unistd::getuid().as_raw()))]),
+			HashMap::from([("uid", Variant::from(nix::unistd::getuid().as_raw()))]),
 		);
 		let body = (
 			"rocks.delta.test",
@@ -337,9 +335,7 @@ fn bus_of(session: &system_bus::Session) -> String {
 }
 
 async fn connect(address: &str) -> Connection {
-	let connected = zbus::connection::Builder::address(address)
-		.expect("address")
-		.build();
+	let connected = zbus::connection::Builder::address(address).build();
 	timeout(STEP, connected)
 		.await
 		.expect("in time")
@@ -386,7 +382,7 @@ async fn a_session_is_answered_for_by_its_own_bus() {
 			"/reader",
 			Some("rocks.delta.Reader"),
 			"Read",
-			&zbus::zvariant::Fd::from(read),
+			&zbus::Fd::from(read),
 		)
 		.await
 		.expect("read");

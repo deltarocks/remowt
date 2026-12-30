@@ -8,9 +8,7 @@ use display::{Compositor, DIALOG, ENTER, HEIGHT, STEP, Viewer, WIDTH, shows};
 use remowt_ui_prompt::desktop::DesktopPrompter;
 use remowt_ui_prompt::{Prompt, Prompter as _};
 use tokio::time::timeout;
-use zbus::blocking::connection;
-use zbus::interface;
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant, connection, interface};
 
 #[allow(dead_code)]
 mod display;
@@ -31,9 +29,9 @@ struct Settings;
 
 #[interface(name = "org.freedesktop.portal.Settings")]
 impl Settings {
-	fn read_one(&self, namespace: &str, key: &str) -> zbus::fdo::Result<OwnedValue> {
+	fn read_one(&self, namespace: &str, key: &str) -> zbus::fdo::Result<OwnedVariant> {
 		if (namespace, key) == ("org.gnome.desktop.interface", "enable-animations") {
-			Ok(Value::from(false).try_into().expect("no fds"))
+			Ok(Variant::from(false).try_into().expect("no fds"))
 		} else {
 			Err(zbus::fdo::Error::Failed("not found".to_owned()))
 		}
@@ -101,10 +99,18 @@ fn the_label_rises_in_steps_unless_motion_is_reduced() {
 	BufReader::new(bus.stdout.take().expect("piped"))
 		.read_line(&mut address)
 		.expect("an address");
-	let _portal = connection::Builder::address(address.trim())
-		.and_then(|b| b.serve_at("/org/freedesktop/portal/desktop", Settings))
-		.and_then(|b| b.name("org.freedesktop.portal.Desktop"))
-		.and_then(|b| b.build())
+	let runtime = tokio::runtime::Builder::new_multi_thread()
+		.worker_threads(1)
+		.enable_all()
+		.build()
+		.expect("runtime");
+	let _portal = runtime
+		.block_on(
+			connection::Builder::address(address.trim())
+				.serve_at("/org/freedesktop/portal/desktop", Settings)
+				.name("org.freedesktop.portal.Desktop")
+				.build(),
+		)
 		.expect("a portal");
 	// SAFETY: the prompt's threads have ended, and the portal's don't read the environment.
 	unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", address.trim()) };

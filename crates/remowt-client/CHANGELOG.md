@@ -2,6 +2,22 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.2.6] 2026-12-30
+
+### Bugfixes
+
+- Sign with Ed25519 keys on smart cards
+- Keep the level of forwarded logs
+
+### Other changes
+
+- build: Update dependencies
+
+### Dependencies
+
+- Updated `remowt-endpoints` to 0.2.6
+- Updated `remowt-ui-prompt` to 0.3.1
+
 ## [v0.2.5] 2026-12-29
 
 ### Added features

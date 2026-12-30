@@ -419,13 +419,11 @@ async fn reach_ssh(
 	subs: Subs,
 	refused: Arc<Mutex<Option<(Trust, russh::keys::PublicKey)>>>,
 ) -> Result<Handle<SshHandler>> {
-	let config = Config {
-		nodelay: true,
-		window_size: SSH_WINDOW,
-		keepalive_interval: Some(KEEPALIVE),
-		keepalive_max: MISSED_KEEPALIVES,
-		..Config::default()
-	};
+	let mut config = Config::default();
+	config.nodelay = true;
+	config.window_size = SSH_WINDOW;
+	config.keepalive_interval = Some(KEEPALIVE);
+	config.keepalive_max = MISSED_KEEPALIVES;
 	let connecting = connect(
 		Arc::new(config),
 		(target.hostname.clone(), target.port),

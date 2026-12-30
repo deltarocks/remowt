@@ -3,7 +3,7 @@ use std::{fmt, fs};
 
 use nix::unistd::{Uid, User};
 use serde::{Deserialize, Serialize};
-use zbus::zvariant::{OwnedValue, Type, Value};
+use zbus::{OwnedVariant, Type, Variant};
 
 pub struct PidDisplay(pub u32);
 impl fmt::Display for PidDisplay {
@@ -23,7 +23,7 @@ impl fmt::Display for PidDisplay {
 #[derive(Serialize, Deserialize, Type, PartialEq, Debug)]
 pub struct Identity {
 	pub kind: String,
-	pub details: HashMap<String, OwnedValue>,
+	pub details: HashMap<String, OwnedVariant>,
 }
 
 impl Identity {
@@ -32,7 +32,7 @@ impl Identity {
 			return None;
 		}
 		let uid = self.details.get("uid")?;
-		let Value::U32(uid) = &**uid else {
+		let Variant::U32(uid) = &**uid else {
 			return None;
 		};
 		Some(Uid::from_raw(*uid))
@@ -43,7 +43,7 @@ impl fmt::Display for Identity {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self.kind.as_str() {
 			"unix-user" => match self.details.get("uid").map(|v| &**v) {
-				Some(Value::U32(uid)) => match User::from_uid(Uid::from_raw(*uid)) {
+				Some(Variant::U32(uid)) => match User::from_uid(Uid::from_raw(*uid)) {
 					Ok(Some(u)) => write!(
 						f,
 						"user: {} {} {}",

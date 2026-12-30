@@ -2,6 +2,12 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.2.6] 2026-12-30
+
+### Bugfixes
+
+- Keep the level of forwarded logs
+
 ## [v0.2.5] 2026-12-29
 
 ### Dependencies

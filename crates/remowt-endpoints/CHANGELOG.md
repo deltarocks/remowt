@@ -2,6 +2,16 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.2.6] 2026-12-30
+
+### Bugfixes
+
+- Name rejected iroh peers once
+
+### Other changes
+
+- build: Update dependencies
+
 ## [v0.2.5] 2026-12-29
 
 ### Added features

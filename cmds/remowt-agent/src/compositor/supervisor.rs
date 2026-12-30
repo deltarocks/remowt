@@ -16,8 +16,7 @@ use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, warn};
-use zbus::Connection;
-use zbus::zvariant::{OwnedObjectPath, Value};
+use zbus::{Connection, OwnedObjectPath, Variant};
 
 use super::place::{Mode, Place, Running, Spec};
 
@@ -273,13 +272,13 @@ pub fn escaped(path: &Path) -> String {
 }
 
 async fn connection(address: &str) -> anyhow::Result<Connection> {
-	let bus = zbus::connection::Builder::address(address)?.build().await?;
+	let bus = zbus::connection::Builder::address(address).build().await?;
 	Ok(bus)
 }
 
 async fn user_systemd(
 	method: &str,
-	body: &(impl Serialize + zbus::zvariant::DynamicType),
+	body: &(impl Serialize + zbus::DynamicType),
 ) -> anyhow::Result<()> {
 	let address = format!("unix:path=/run/user/{}/bus", getuid());
 	let call = async {
@@ -316,11 +315,14 @@ pub async fn own_scope(kind: &str, name: &str) -> Option<String> {
 
 async fn enter_scope(kind: &str, unit: &str, pid: u32) -> anyhow::Result<()> {
 	let properties = vec![
-		("PIDs", Value::from(vec![pid])),
-		("Description", Value::from(format!("remowt {kind} session"))),
-		("CollectMode", Value::from("inactive-or-failed")),
+		("PIDs", Variant::from(vec![pid])),
+		(
+			"Description",
+			Variant::from(format!("remowt {kind} session")),
+		),
+		("CollectMode", Variant::from("inactive-or-failed")),
 	];
-	let others: Vec<(&str, Vec<(&str, Value<'_>)>)> = Vec::new();
+	let others: Vec<(&str, Vec<(&str, Variant<'_>)>)> = Vec::new();
 	user_systemd("StartTransientUnit", &(unit, "fail", properties, others)).await?;
 	timeout(STEP, async {
 		loop {

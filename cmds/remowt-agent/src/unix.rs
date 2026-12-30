@@ -26,8 +26,7 @@ use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Str};
-use zbus::{Connection, interface};
+use zbus::{Connection, OwnedObjectPath, interface};
 use zbus_polkit::policykit1::Subject;
 
 use crate::helper::{Helper, SocketHelper, SuidHelper};
@@ -63,7 +62,7 @@ struct BusSession {
 #[cfg(target_os = "linux")]
 pub(crate) struct ProcessAgents {
 	authority: zbus_polkit::policykit1::AuthorityProxy<'static>,
-	subjects: tokio::sync::Mutex<HashMap<u32, Subject>>,
+	subjects: tokio::sync::Mutex<HashMap<u32, Subject<'static>>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -88,7 +87,7 @@ impl ProcessAgents {
 	}
 
 	pub async fn register(&self, pid: u32) -> anyhow::Result<()> {
-		let subject = Subject::new_for_owner(pid, None, None)?;
+		let subject = Subject::new_for_pid(pid, None, None)?;
 		self.authority
 			.register_authentication_agent(&subject, "C", OBJ_PATH)
 			.await?;
@@ -515,7 +514,7 @@ async fn client_accept_loop(
 async fn register_auth_agent<H, P>(
 	conn: &Connection,
 	agent: Agent<H, P>,
-	subject: &Subject,
+	subject: &Subject<'_>,
 ) -> anyhow::Result<()>
 where
 	H: Helper + Clone + Send + Sync + 'static,
@@ -527,30 +526,26 @@ where
 	proxy
 		.register_authentication_agent(subject, "C", OBJ_PATH)
 		.await?;
-	debug!(kind = subject.subject_kind, "registered polkit agent");
+	debug!(kind = subject.kind(), "registered polkit agent");
 	Ok(())
 }
 
-fn session_subject(id: String) -> Subject {
-	let id: OwnedValue = Str::from(id).into();
-	Subject {
-		subject_kind: "unix-session".to_owned(),
-		subject_details: HashMap::from([("session-id".to_owned(), id)]),
-	}
+fn session_subject(id: String) -> Subject<'static> {
+	Subject::new_for_unix_session(id)
 }
 
-fn process_subject() -> anyhow::Result<Subject> {
-	Ok(Subject::new_for_owner(std::process::id(), None, None)?)
+fn process_subject() -> anyhow::Result<Subject<'static>> {
+	Ok(Subject::new_for_pid(std::process::id(), None, None)?)
 }
 
-fn desktop_subject() -> anyhow::Result<Subject> {
+fn desktop_subject() -> anyhow::Result<Subject<'static>> {
 	match std::env::var("XDG_SESSION_ID") {
 		Ok(id) => Ok(session_subject(id)),
 		Err(_) => process_subject(),
 	}
 }
 
-async fn own_subject(conn: &Connection, login_session: bool) -> anyhow::Result<Subject> {
+async fn own_subject(conn: &Connection, login_session: bool) -> anyhow::Result<Subject<'static>> {
 	if login_session {
 		match session_without_seat(conn).await {
 			Ok(Some(id)) => return Ok(session_subject(id)),
@@ -676,7 +671,7 @@ mod tests {
 	fn identity() -> Identity {
 		Identity {
 			kind: "unix-user".to_owned(),
-			details: HashMap::from([("uid".to_owned(), OwnedValue::from(0u32))]),
+			details: HashMap::from([("uid".to_owned(), zbus::OwnedVariant::from(0u32))]),
 		}
 	}
 

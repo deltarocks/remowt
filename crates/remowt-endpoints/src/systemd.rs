@@ -3,8 +3,8 @@ use remowt_link_shared::generated::remowt::systemd::service;
 pub use remowt_link_shared::generated::remowt::systemd::service::Client as SystemdClient;
 pub use remowt_link_shared::generated::remowt::systemd::service::Error;
 use remowt_link_shared::{Address, BifConfig};
+use zbus::OwnedObjectPath;
 use zbus::proxy;
-use zbus::zvariant::OwnedObjectPath;
 
 pub struct Systemd;
 

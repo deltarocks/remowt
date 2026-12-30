@@ -185,13 +185,12 @@ impl Rig {
 			host_key.public_key().public_key_base64()
 		);
 		std::fs::write(&known_hosts, line).unwrap();
-		let config = Arc::new(server::Config {
-			keys: vec![host_key],
-			methods: rules.methods(),
-			auth_rejection_time: Duration::ZERO,
-			inactivity_timeout: rules.grace,
-			..server::Config::default()
-		});
+		let mut config = server::Config::default();
+		config.keys = vec![host_key];
+		config.methods = rules.methods();
+		config.auth_rejection_time = Duration::ZERO;
+		config.inactivity_timeout = rules.grace;
+		let config = Arc::new(config);
 		tokio::spawn(async move {
 			while let Ok((stream, _)) = listener.accept().await {
 				let session = server::run_stream(config.clone(), stream, rules.clone()).await;

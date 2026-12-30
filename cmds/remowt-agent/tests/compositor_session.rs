@@ -135,7 +135,6 @@ async fn the_bus_is_private() {
 
 	let connect = || async {
 		zbus::connection::Builder::address(address)
-			.expect("address")
 			.build()
 			.await
 			.expect("connected")
@@ -191,7 +190,6 @@ async fn a_session_needs_only_its_user_in_etc() {
 
 	let address = env(&session, "DBUS_SESSION_BUS_ADDRESS");
 	let connection = zbus::connection::Builder::address(address)
-		.expect("address")
 		.build()
 		.await
 		.expect("connected");
