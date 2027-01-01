@@ -619,6 +619,7 @@ async fn bus_of_a_shell(agent: &Agent, env: Vec<EnvVar>) -> (String, String) {
 			"echo $DBUS_SYSTEM_BUS_ADDRESS; command -v pkexec".to_owned(),
 		],
 		env,
+		env_clear: false,
 		cwd: None,
 		term: "dumb".to_owned(),
 		cols: 200,

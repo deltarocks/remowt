@@ -652,6 +652,7 @@ async fn under_listen_a_shell_goes_on_after_a_reconnect() {
 		program: Some("sh".to_owned()),
 		args: vec!["-c".to_owned(), SCRIPT.to_owned()],
 		env: vec![],
+		env_clear: false,
 		cwd: None,
 		term: "xterm".to_owned(),
 		cols: 80,

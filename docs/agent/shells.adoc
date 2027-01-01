@@ -8,8 +8,9 @@ the terminal to a pipe. It is served on Linux and Windows.
 * `open_shell(tunnel, term, cols, rows)` opens the default shell in the home
   directory.
 * `open_shell_with(tunnel, spec)` also sets the program with its arguments,
-  the working directory and environment variables, which are added to the
-  agent's.
+  the working directory and environment variables. The variables are added to
+  the agent's environment, or replace it with `env_clear`. `TERM` is set in
+  both cases.
 
 What the spec leaves out has a default:
 

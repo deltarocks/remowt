@@ -225,7 +225,10 @@ pub(super) async fn spawn(spec: ShellSpec) -> Result<Shell, Error> {
 		.cwd
 		.map(String::from)
 		.or_else(|| std::env::var("USERPROFILE").ok());
-	let base = std::env::vars_os()
+	let base = (!spec.env_clear)
+		.then(std::env::vars_os)
+		.into_iter()
+		.flatten()
 		.filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)));
 	let set = std::iter::once(("TERM".to_owned(), spec.term))
 		.chain(spec.env.into_iter().map(|var| (var.key, var.value)));

@@ -138,6 +138,7 @@ mod tests {
 			program: Some("sh".to_owned()),
 			args: vec!["-c".to_owned(), "read line; stty size".to_owned()],
 			env: vec![],
+			env_clear: false,
 			cwd: None,
 			term: "xterm-256color".to_owned(),
 			cols: 80,

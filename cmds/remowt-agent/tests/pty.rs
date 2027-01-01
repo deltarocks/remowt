@@ -219,6 +219,7 @@ fn sh(script: &str) -> ShellSpec {
 		program: Some("sh".to_owned()),
 		args: vec!["-c".to_owned(), script.to_owned()],
 		env: vec![],
+		env_clear: false,
 		cwd: None,
 		term: "xterm-256color".to_owned(),
 		cols: 80,
@@ -653,6 +654,38 @@ async fn a_shell_hangs_up_though_its_agent_ignores_sighup() {
 	let (shell, stream) = agent.open_with(sh("exec sleep 600")).await;
 	drop(stream);
 	assert_eq!(waited(&shell).await.expect("waited"), ExitStatus::Signal(1));
+}
+
+#[tokio::test]
+async fn a_shell_with_a_cleared_environment_has_only_its_own_variables() {
+	let agent = StdioAgent::start(&[("REMOWT_TEST_INHERITED", Path::new("yes"))]).await;
+	let env = std::env::var_os("PATH")
+		.and_then(|path| {
+			std::env::split_paths(&path)
+				.map(|dir| dir.join("env"))
+				.find(|p| p.exists())
+		})
+		.expect("env is on PATH");
+	let mut spec = sh("");
+	spec.program = Some(env.to_str().expect("utf-8").to_owned());
+	spec.args = vec![];
+	spec.env = vec![EnvVar {
+		key: "GREETING".to_owned(),
+		value: "hello".to_owned(),
+	}];
+	let (_shell, mut stream) = agent.open_with(spec.clone()).await;
+	let inherited = output(&mut stream).await;
+	assert!(
+		inherited.contains("REMOWT_TEST_INHERITED=yes\n"),
+		"{inherited}"
+	);
+
+	spec.env_clear = true;
+	let (_shell, mut stream) = agent.open_with(spec).await;
+	let out = output(&mut stream).await;
+	let mut lines: Vec<&str> = out.lines().collect();
+	lines.sort_unstable();
+	assert_eq!(lines, ["GREETING=hello", "TERM=xterm-256color"]);
 }
 
 #[tokio::test]

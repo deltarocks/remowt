@@ -27,7 +27,9 @@ impl Pty {
 	}
 
 	async fn open(&self, tunnel: Pipe, mut spec: ShellSpec) -> Result<Shell, Error> {
-		spec.env = self.0.with(spec.env).await;
+		if !spec.env_clear {
+			spec.env = self.0.with(spec.env).await;
+		}
 		open(tunnel, spec).await
 	}
 }
@@ -166,6 +168,7 @@ impl service::Server<BifConfig> for Pty {
 			program: None,
 			args: Vec::new(),
 			env: Vec::new(),
+			env_clear: false,
 			cwd: None,
 			term,
 			cols,

@@ -154,6 +154,7 @@ function spec(
 		program: 'cmd.exe',
 		args: ['/k', `title ${MARK}`],
 		env: [{ key: 'GREETING', value: 'hello-wk64' }],
+		env_clear: false,
 		cwd: 'C:\\Windows\\Temp',
 		term: 'xterm-256color',
 		cols,

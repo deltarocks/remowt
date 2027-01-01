@@ -95,6 +95,9 @@ pub(super) async fn spawn(spec: ShellSpec) -> Result<Shell, Error> {
 		.arg("--")
 		.arg(&program)
 		.args(&spec.args);
+	if spec.env_clear {
+		cmd.env_clear();
+	}
 	cmd.env("TERM", &spec.term);
 	for var in spec.env {
 		cmd.env(var.key, var.value);

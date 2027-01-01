@@ -444,6 +444,7 @@ async fn run_shell(conn: &Remowt, escalate: bool, env: Vec<EnvVar>) -> anyhow::R
 		program: None,
 		args: vec![],
 		env,
+		env_clear: false,
 		cwd: None,
 		term,
 		cols,

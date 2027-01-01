@@ -327,6 +327,7 @@ namespace(remowt) {
 			field(program) => option => text;
 			field(args) => texts;
 			field(env) => array(Count: varu64) => subprocess::EnvVar;
+			field(env_clear) => bool;
 			field(cwd) => option => path;
 			field(term) => text;
 			field(cols) => u16be;
