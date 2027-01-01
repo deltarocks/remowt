@@ -2,6 +2,24 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.4.0] 2027-01-01
+
+### Breaking changes
+
+- Shells with a cleared environment
+
+### Added features
+
+- Shells with a cleared environment
+
+### Bugfixes
+
+- Let programs clean up when their shell is closed
+
+### Dependencies
+
+- Updated `remowt-link-shared` to 0.5.0
+
 ## [v0.3.0] 2027-01-01
 
 ### Breaking changes

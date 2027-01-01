@@ -2,6 +2,27 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.4.0] 2027-01-01
+
+### Breaking changes
+
+- Shells with a cleared environment
+
+### Added features
+
+- Shells with a cleared environment
+
+### Other changes
+
+- style: Move stdio
+
+### Dependencies
+
+- Updated `remowt-client` to 0.4.0
+- Updated `remowt-link-shared` to 0.5.0
+- Updated `remowt-ui-prompt` to 0.3.4
+- Updated `remowt-viewer` to 0.3.3
+
 ## [v0.3.3] 2027-01-01
 
 ### Dependencies

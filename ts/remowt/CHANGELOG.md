@@ -2,6 +2,20 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.4.0] 2027-01-01
+
+### Breaking changes
+
+- Shells with a cleared environment
+
+### Added features
+
+- Shells with a cleared environment
+
+### Other changes
+
+- test: Take the window protocol versions from window.rs
+
 ## [v0.3.0] 2027-01-01
 
 ### Breaking changes

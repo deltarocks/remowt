@@ -2,6 +2,16 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.5.0] 2027-01-01
+
+### Breaking changes
+
+- Shells with a cleared environment
+
+### Added features
+
+- Shells with a cleared environment
+
 ## [v0.4.0] 2027-01-01
 
 ### Breaking changes

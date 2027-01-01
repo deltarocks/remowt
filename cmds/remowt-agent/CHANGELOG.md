@@ -2,6 +2,28 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.5.0] 2027-01-01
+
+### Breaking changes
+
+- Shells with a cleared environment
+
+### Added features
+
+- Shells with a cleared environment
+
+### Bugfixes
+
+- Let programs clean up when their shell is closed
+
+### Dependencies
+
+- Updated `remowt-compositor` to 0.2.8
+- Updated `remowt-endpoints` to 0.4.0
+- Updated `remowt-link-shared` to 0.5.0
+- Updated `remowt-plugin` to 0.2.9
+- Updated `remowt-ui-prompt` to 0.3.4
+
 ## [v0.4.0] 2027-01-01
 
 ### Breaking changes

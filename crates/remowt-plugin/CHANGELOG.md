@@ -2,6 +2,12 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.2.9] 2027-01-01
+
+### Dependencies
+
+- Updated `remowt-link-shared` to 0.5.0
+
 ## [v0.2.8] 2027-01-01
 
 ### Dependencies
