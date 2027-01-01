@@ -26,6 +26,7 @@ use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
+use crate::ChildEnv;
 use crate::resume::ResumeId;
 
 pub(crate) const EXITED_RETENTION: Duration = Duration::from_secs(60 * 60);
@@ -97,8 +98,14 @@ fn spawned<E: From<SpawnFailed>>(cmd: &mut Command) -> Result<(Child, u32), E> {
 	Ok((child, pid))
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct Linked;
+#[derive(Clone, Default)]
+pub struct Linked(ChildEnv);
+
+impl Linked {
+	pub fn new(env: ChildEnv) -> Self {
+		Self(env)
+	}
+}
 
 struct LinkedProcess {
 	resume: ResumeId,
@@ -161,6 +168,10 @@ impl linked::Server<BifConfig> for Linked {
 		{
 			return Err(BadMerge {}.into());
 		}
+		let env = match env_clear {
+			true => env,
+			false => self.0.with(env).await,
+		};
 
 		let mut cmd = command(&program, &args, &env, env_clear, cwd.as_ref());
 		cmd.stdin(match &stdin {

@@ -11,6 +11,7 @@ use bifrostlink::hello::{Link, Methods};
 use bifrostlink::{Remote, Resource, Rpc, Rtt};
 use camino::{Utf8Path, Utf8PathBuf};
 use remowt_endpoints::fs::{FsClient, TempDir as TempDirHandle};
+use remowt_link_shared::generated::remowt::elevation::service as elevation;
 use remowt_link_shared::iroh_tunnel::{
 	DatagramHub, DatagramRouter, Endpoints, IrohEndpointAddr, OwnedEndpoint, TunnelDialer,
 };
@@ -83,7 +84,7 @@ fn sh_quote(s: impl AsRef<str>) -> String {
 	format!("'{}'", s.as_ref().replace('\'', "'\\''"))
 }
 
-const ESCALATORS: [(&str, &[&str]); 2] = [("run0", &["--background=", "--pipe"]), ("sudo", &[])];
+const SUDO: &str = "sudo";
 
 const IROH_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 const LOGIN_REDIALS: usize = 2;
@@ -342,16 +343,40 @@ struct ExitWatch {
 }
 
 impl ExitWatch {
-	fn new(child: RemowtDetached) -> Self {
+	fn new(exit: impl Future<Output = ()> + Send + 'static) -> Self {
 		let (tx, exited) = watch::channel(false);
 		let task = tokio::spawn(async move {
+			exit.await;
+			let _ = tx.send(true);
+		});
+		Self { exited, task }
+	}
+
+	fn of_process(child: RemowtDetached) -> Self {
+		Self::new(async move {
 			match child.wait().await {
 				Ok(status) => debug!(?status, "privileged agent exited"),
 				Err(e) => debug!("lost track of the privileged agent: {e:#}"),
 			}
-			let _ = tx.send(true);
-		});
-		Self { exited, task }
+		})
+	}
+
+	fn of_unit(remowt: &Remowt, unit: String) -> Self {
+		let client: elevation::Client<BifConfig> = remowt.endpoints();
+		let remowt = Arc::downgrade(&remowt.0);
+		Self::new(async move {
+			loop {
+				match client.wait(unit.clone()).await {
+					Err(elevation::Error::Rpc(bifrostlink::RpcError::Disconnected)) => {
+						if lost(&remowt).is_none() {
+							return;
+						}
+					}
+					Err(e) => return debug!("lost track of the privileged agent: {e}"),
+					Ok(()) => return debug!("privileged agent exited"),
+				}
+			}
+		})
 	}
 
 	fn gone(&self) -> bool {
@@ -406,7 +431,8 @@ async fn meet_ssh(target: &SshTarget, subs: &Subs) -> Result<Handle<SshHandler>>
 		}
 		Some((Trust::Revoked, _)) => bail!("the key of {host} is revoked in known_hosts"),
 		_ => {
-			if let Some(russh::Error::Keys(russh::keys::Error::KeyChanged { line })) = e.downcast_ref()
+			if let Some(russh::Error::Keys(russh::keys::Error::KeyChanged { line })) =
+				e.downcast_ref()
 			{
 				bail!("the key of {host} is not the one on line {line} of known_hosts");
 			}
@@ -905,28 +931,65 @@ impl Remowt {
 	}
 
 	async fn start_privileged(&self) -> Result<StartedPrivileged> {
-		let agent_path = self.agent_path()?;
-		let local = matches!(self.0.transport, Transport::Local { .. });
 		let sock = self
 			.runtime_dir()
 			.join(format!("remowt-agent-privileged-{}.sock", Uuid::new_v4()));
 		let key = KeyPair::generate();
-
-		let mut args: Vec<String> = Vec::new();
-		args.push("-w".to_owned());
-		if !self.is_root().await {
-			let (tool, flags) = self.detect_escalation().await?;
-			args.push(tool.to_owned());
-			args.extend(flags.iter().copied().map(str::to_owned));
-			if tool == "run0" {
-				args.push(format!(
-					"--unit={}-{}.service",
-					self.0.user,
-					Uuid::new_v4().simple()
-				));
+		let (agent_key, exit) = if self.is_root().await {
+			self.spawn_privileged(&sock, &key, false).await?
+		} else {
+			match self.elevate(&sock, &key).await? {
+				Some(started) => started,
+				None => self.spawn_privileged(&sock, &key, true).await?,
 			}
+		};
+		let link = PrivilegedLink {
+			sock,
+			key,
+			agent_key,
+		};
+		let closed = self.link_privileged(&link).await?;
+		Ok(StartedPrivileged { link, closed, exit })
+	}
+
+	async fn elevate(
+		&self,
+		sock: &Utf8Path,
+		key: &KeyPair,
+	) -> Result<Option<(PublicKey, ExitWatch)>> {
+		let unit = format!("{}-{}.service", self.0.user, Uuid::new_v4().simple());
+		let client: elevation::Client<BifConfig> = self.endpoints();
+		let said = client
+			.start(
+				unit.clone(),
+				sock.to_owned(),
+				key_to_hex(&key.public()),
+				Utf8PathBuf::from(format!("{sock}.log")),
+			)
+			.await;
+		match said {
+			Ok(said) => Ok(Some((key_from_hex(&said)?, ExitWatch::of_unit(self, unit)))),
+			Err(elevation::Error::Unavailable(e)) => {
+				debug!("{e}, trying {SUDO}");
+				Ok(None)
+			}
+			Err(e) => Err(anyhow!("{e}")),
 		}
-		args.push(agent_path);
+	}
+
+	async fn spawn_privileged(
+		&self,
+		sock: &Utf8Path,
+		key: &KeyPair,
+		sudo: bool,
+	) -> Result<(PublicKey, ExitWatch)> {
+		let local = matches!(self.0.transport, Transport::Local { .. });
+		let mut args = vec!["-w".to_owned()];
+		if sudo {
+			self.ensure_sudo().await?;
+			args.push(SUDO.to_owned());
+		}
+		args.push(self.agent_path()?);
 		args.push("real-agent".to_owned());
 		args.push("--id".to_owned());
 		args.push(self.0.id.to_string());
@@ -951,11 +1014,11 @@ impl Remowt {
 			})
 			.await
 			.context("spawning privileged agent")?;
-		let mut exit = ExitWatch::new(child);
+		let mut exit = ExitWatch::of_process(child);
 
-		let agent_key = loop {
+		loop {
 			if let Some(agent_key) = self.key_in(&said).await {
-				break agent_key;
+				return Ok((agent_key, exit));
 			}
 			tokio::select! {
 				_ = tokio::time::sleep(PRIVILEGED_POLL) => {}
@@ -963,14 +1026,7 @@ impl Remowt {
 					bail!("privileged agent exited before accepting a connection; its stderr is in {log}");
 				}
 			}
-		};
-		let link = PrivilegedLink {
-			sock,
-			key,
-			agent_key,
-		};
-		let closed = self.link_privileged(&link).await?;
-		Ok(StartedPrivileged { link, closed, exit })
+		}
 	}
 
 	/// The key that the privileged agent said, once it did.
@@ -1030,23 +1086,19 @@ impl Remowt {
 		matches!(uid.as_deref().map(str::trim), Ok("0"))
 	}
 
-	async fn detect_escalation(&self) -> Result<(&'static str, &'static [&'static str])> {
-		for (tool, flags) in ESCALATORS {
-			let probe = self
-				.spawn(SpawnOptions {
-					program: (*tool).to_owned(),
-					args: vec!["--version".to_owned()],
-					stdout: StdioMode::Null,
-					stderr: StderrMode::Null,
-					..Default::default()
-				})
-				.await;
-			if let Ok(child) = probe {
-				let _ = child.wait().await;
-				return Ok((tool, flags));
-			}
-		}
-		bail!("no escalation tool found")
+	async fn ensure_sudo(&self) -> Result<()> {
+		let probe = self
+			.spawn(SpawnOptions {
+				program: SUDO.to_owned(),
+				args: vec!["--version".to_owned()],
+				stdout: StdioMode::Null,
+				stderr: StderrMode::Null,
+				..Default::default()
+			})
+			.await;
+		let child = probe.context("neither systemd with polkit nor sudo can elevate")?;
+		let _ = child.wait().await;
+		Ok(())
 	}
 
 	/// A directory on the agent's machine that is removed when this is dropped, or some time after

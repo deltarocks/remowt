@@ -17,6 +17,7 @@ use tokio::time::sleep;
 use tracing::{debug, warn};
 
 use super::{AGENT_SOCKET, FromAgent, KIND, PROGRAMS, RELAY, ToAgent};
+use crate::compositor::START;
 use crate::compositor::place::{Held, Place};
 use crate::compositor::supervisor::{Report, child, end_leftovers, own_scope, report};
 
@@ -26,6 +27,7 @@ const AGENT_LIMIT: Duration = Duration::from_secs(2);
 pub struct Spec {
 	pub name: String,
 	pub bus: PathBuf,
+	pub linked: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,7 +61,10 @@ async fn hold(base: PathBuf, spec: &str) -> anyhow::Result<()> {
 	let mut stop = signal(SignalKind::terminate())?;
 	place.fresh_dir()?;
 	dup2_stderr(File::create(place.log())?)?;
-	let unit = own_scope(KIND, &spec.name).await;
+	let unit = match spec.linked {
+		true => None,
+		false => own_scope(KIND, &spec.name).await,
+	};
 	let clients = UnixListener::bind(place.bus())?;
 	let agents = UnixListener::bind(place.dir().join(AGENT_SOCKET))?;
 	let programs = place.dir().join(PROGRAMS);
@@ -76,7 +81,7 @@ async fn hold(base: PathBuf, spec: &str) -> anyhow::Result<()> {
 	report(&Report::Ready(Box::new(running)));
 	tokio::select! {
 		_ = stop.recv() => debug!("stopping"),
-		() = serve(&spec.bus, clients, agents) => {}
+		() = serve(&spec, clients, agents) => {}
 	}
 	place.withdraw();
 	end_leftovers(unit.as_deref()).await;
@@ -113,7 +118,7 @@ struct Relays {
 	attached: u64,
 }
 
-async fn serve(bus: &Path, clients: UnixListener, agents: UnixListener) {
+async fn serve(spec: &Spec, clients: UnixListener, agents: UnixListener) {
 	let (events, mut happened) = mpsc::unbounded_channel();
 	let mut relays = Relays {
 		events,
@@ -121,11 +126,16 @@ async fn serve(bus: &Path, clients: UnixListener, agents: UnixListener) {
 		agent: None,
 		attached: 0,
 	};
+	let unattached = sleep(START);
+	tokio::pin!(unattached);
 	loop {
+		if spec.linked && relays.attached > 0 && relays.agent.is_none() {
+			return;
+		}
 		tokio::select! {
 			accepted = clients.accept() => match accepted {
 				Ok((client, _)) => {
-					if let Err(e) = relays.open(bus, client) {
+					if let Err(e) = relays.open(&spec.bus, client) {
 						warn!("refusing a connection: {e:#}");
 					}
 				}
@@ -142,6 +152,7 @@ async fn serve(bus: &Path, clients: UnixListener, agents: UnixListener) {
 				}
 			},
 			Some(event) = happened.recv() => relays.handle(event).await,
+			() = &mut unattached, if spec.linked && relays.attached == 0 => return,
 		}
 	}
 }

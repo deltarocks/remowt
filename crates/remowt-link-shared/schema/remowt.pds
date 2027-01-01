@@ -693,6 +693,33 @@ namespace(remowt) {
 		};
 	};
 
+	namespace(elevation) {
+		@display("systemd or polkit can't elevate here: {message}")
+		error(Unavailable) {
+			field(message) => text;
+		};
+
+		@display("starting the privileged agent failed: {message}")
+		error(ElevateFailed) {
+			field(message) => text;
+		};
+
+		throws(Unavailable, ElevateFailed);
+
+		service(Service) {
+			request(start, id: 1) {
+				field(unit) => text;
+				field(socket) => path;
+				field(client_key) => text;
+				field(log) => path;
+			} => text;
+
+			request(wait, id: 2) {
+				field(unit) => text;
+			};
+		};
+	};
+
 	namespace(compositor) {
 		@display("invalid session: {message}")
 		error(BadSpec) {

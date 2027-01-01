@@ -14,15 +14,21 @@ use super::linux as sys;
 #[cfg(windows)]
 use super::windows as sys;
 use super::{Error, Shell, ShellSpec};
+use crate::ChildEnv;
 use crate::resume::ResumeId;
 use crate::subprocess::ExitStatus;
 
-#[derive(Clone, Copy, Default)]
-pub struct Pty;
+#[derive(Clone, Default)]
+pub struct Pty(ChildEnv);
 
 impl Pty {
-	pub fn new() -> Self {
-		Self
+	pub fn new(env: ChildEnv) -> Self {
+		Self(env)
+	}
+
+	async fn open(&self, tunnel: Pipe, mut spec: ShellSpec) -> Result<Shell, Error> {
+		spec.env = self.0.with(spec.env).await;
+		open(tunnel, spec).await
 	}
 }
 
@@ -145,7 +151,7 @@ impl service::Server<BifConfig> for Pty {
 			cols,
 			rows,
 		};
-		open(tunnel, spec).await
+		self.open(tunnel, spec).await
 	}
 
 	async fn open_shell_with(
@@ -154,6 +160,6 @@ impl service::Server<BifConfig> for Pty {
 		tunnel: Pipe,
 		spec: ShellSpec,
 	) -> Result<Shell, Error> {
-		open(tunnel, spec).await
+		self.open(tunnel, spec).await
 	}
 }

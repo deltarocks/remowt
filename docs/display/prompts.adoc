@@ -42,11 +42,15 @@ An agent answers polkit only for what is its own:
 |Agent |Answers polkit for
 
 |Started by `remowt-ssh`, with `--login-session` |The login session that ssh opened for it. When logind knows of none, or it has a seat as a desktop has, only for the agent itself
-|Without `--login-session` |The agent's own process only. What it starts, and everything else of the user, stays with the agent of the user's desktop
-|With `--local` or `--privileged` |Nothing
+|Without `--login-session` |The agent's own process
+|With `--local` |The agent's own process, once it xref:../agent/elevation.adoc[elevates]
+|With `--privileged` |Nothing
+|Any that doesn't run as root |The shells and linked processes that it starts, over a xref:../agent/system-bus.adoc#_shells_and_linked_processes[bus of their own]
 |Any that a client asked for a xref:../agent/system-bus.adoc[session with a system bus] |The programs that use that bus
 |`local-agent` |The user's desktop session, as it is that desktop's agent
 |===
+
+Everything else of the user stays with the agent of the user's desktop.
 
 `XDG_SESSION_ID` isn't used, except by `local-agent`: a program started on a desktop
 inherits the one of that desktop.

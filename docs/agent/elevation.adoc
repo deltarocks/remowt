@@ -1,0 +1,23 @@
+= Elevation
+:order: 5
+:description: How a privileged agent is started through systemd and polkit, or with sudo, and who is asked for it
+
+`remowt-client` starts a second agent as root for everything that needs it. It is the same
+on the local machine and over ssh.
+
+`remowt::elevation` is served by the unprivileged agent:
+
+* `start(unit, socket, client_key, log)` starts the privileged agent as a transient
+  service, and answers its key once it listens on `socket`. Its stderr goes to `log`.
+* `wait(unit)` answers when it is gone.
+
+The agent calls systemd itself, so polkit asks the xref:../display/prompts.adoc[agent that
+elevates], and not the one of the user's desktop. The action is
+`org.freedesktop.systemd1.manage-units`, with the name of the unit for polkit rules.
+
+The service has what `run0` gives it: the PAM service `systemd-run0`, `SUDO_USER`,
+`SUDO_UID` and `SUDO_GID`. `run0` itself isn't used.
+
+`start` fails with `Unavailable` when there is no system bus, polkit or systemd, or when
+systemd is older than 256, which has no such PAM service. The client then tries `sudo`. It
+doesn't when the user refuses.

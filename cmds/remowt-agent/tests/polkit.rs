@@ -4,14 +4,15 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::time::Duration;
 
-use remowt_endpoints::subprocess::{LinkedClient, SpawnSpec, StderrSpec, StdioSpec};
+use remowt_endpoints::pty::{PtyClient, ShellSpec};
+use remowt_endpoints::subprocess::{EnvVar, LinkedClient, SpawnSpec, StderrSpec, StdioSpec};
 use remowt_link_shared::BifConfig;
-use remowt_link_shared::generated::remowt::system_bus;
+use remowt_link_shared::generated::remowt::{elevation, system_bus};
 use remowt_link_shared::prompt::Prompt;
 use remowt_ui_prompt::bifrost::serve_prompts;
 use remowt_ui_prompt::{Prompter, Result as PromptResult};
 use session::{Agent, Runtime, STEP};
-use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -57,6 +58,47 @@ impl Authority {
 
 	async fn unregister_authentication_agent(&self, subject: Subject, _path: String) {
 		let _ = self.unregistered.send(process(&subject));
+	}
+}
+
+struct Started {
+	sender: String,
+	interactive: bool,
+	unit: String,
+	properties: HashMap<String, OwnedVariant>,
+}
+
+struct Systemd {
+	version: &'static str,
+	started: Option<mpsc::UnboundedSender<Started>>,
+}
+
+#[interface(name = "org.freedesktop.systemd1.Manager")]
+impl Systemd {
+	#[zbus(property)]
+	async fn version(&self) -> String {
+		self.version.to_owned()
+	}
+
+	async fn start_transient_unit(
+		&self,
+		#[zbus(header)] header: Header<'_>,
+		unit: String,
+		_mode: String,
+		properties: Vec<(String, OwnedVariant)>,
+		_aux: Vec<(String, Vec<(String, OwnedVariant)>)>,
+	) -> zbus::fdo::Result<OwnedObjectPath> {
+		let Some(started) = &self.started else {
+			return Err(zbus::fdo::Error::AccessDenied("refused".to_owned()));
+		};
+		let flags = header.primary().flags();
+		let _ = started.send(Started {
+			sender: header.sender().expect("a sender").to_string(),
+			interactive: flags.contains(zbus::message::Flags::ALLOW_INTERACTIVE_AUTH),
+			unit,
+			properties: properties.into_iter().collect(),
+		});
+		Ok("/job".try_into().expect("a path"))
 	}
 }
 
@@ -231,6 +273,10 @@ impl Machine {
 fn process((kind, details): &Subject) -> u32 {
 	assert_eq!(kind, "unix-process");
 	u32::try_from(details["pid"].try_clone().expect("a pid")).expect("a number")
+}
+
+fn process_of(registration: &Registration) -> u32 {
+	process(&registration.subject)
 }
 
 fn error_name(result: zbus::Result<()>) -> String {
@@ -428,6 +474,200 @@ async fn a_session_is_answered_for_by_its_own_bus() {
 		}
 	});
 	ended.await.expect("only the test's bus is left");
+}
+
+async fn elevate(
+	agent: &Agent,
+	log: &std::path::Path,
+) -> Result<String, elevation::service::Error> {
+	elevation::service::Client::<BifConfig>::new(agent.rpc.remote(agent.address.clone()))
+		.start(
+			"test-one.service".to_owned(),
+			"/socket".into(),
+			"key of the client".to_owned(),
+			log.to_str().expect("utf8").into(),
+		)
+		.await
+}
+
+async fn systemd(machine: &Machine, systemd: Systemd) {
+	let server = machine.connection.object_server();
+	server
+		.at("/org/freedesktop/systemd1", systemd)
+		.await
+		.expect("served");
+	machine
+		.connection
+		.request_name("org.freedesktop.systemd1")
+		.await
+		.expect("named");
+}
+
+#[tokio::test]
+async fn elevating_asks_the_agent_that_elevates() {
+	for role in [&["--local"][..], &[], &["--login-session"]] {
+		let mut machine = Machine::start(None).await;
+		let (tx, mut started) = mpsc::unbounded_channel();
+		let served = Systemd {
+			version: "262.2",
+			started: Some(tx),
+		};
+		systemd(&machine, served).await;
+		let agent = machine.agent(role).await;
+		let log = machine.runtime.path().join("log");
+		let says = async {
+			let mut started = started.recv().await.expect("started");
+			assert!(started.interactive);
+			assert_eq!(started.unit, "test-one.service");
+			let registration = machine.registration().await;
+			assert_only_itself(&registration, &agent);
+			assert_eq!(registration.sender, started.sender);
+			let out = started
+				.properties
+				.remove("StandardOutputFileDescriptor")
+				.expect("an output");
+			let Variant::Fd(out) = &*out else {
+				panic!("{out:?}");
+			};
+			let out = std::os::fd::AsFd::as_fd(out).try_clone_to_owned();
+			let mut out = std::fs::File::from(out.expect("a descriptor"));
+			std::io::Write::write_all(&mut out, b"key of the agent\n").expect("written");
+			out
+		};
+		let (key, out) = timeout(STEP, async { tokio::join!(elevate(&agent, &log), says) })
+			.await
+			.expect("in time");
+		assert_eq!(key.expect("a key"), "key of the agent");
+
+		let client =
+			elevation::service::Client::<BifConfig>::new(agent.rpc.remote(agent.address.clone()));
+		let mut wait = std::pin::pin!(client.wait("test-one.service".to_owned()));
+		let early = timeout(Duration::from_millis(200), &mut wait).await;
+		assert!(early.is_err());
+		drop(out);
+		timeout(STEP, wait).await.expect("in time").expect("ended");
+	}
+}
+
+#[tokio::test]
+async fn only_what_cannot_elevate_is_unavailable() {
+	use elevation::service::Error;
+	let machine = Machine::start(None).await;
+	let agent = machine.agent(&["--local"]).await;
+	let log = machine.runtime.path().join("log");
+	let missing = elevate(&agent, &log).await;
+	assert!(matches!(missing, Err(Error::Unavailable(_))), "{missing:?}");
+
+	for (version, unavailable) in [("255.4", true), ("262.2", false)] {
+		let machine = Machine::start(None).await;
+		let started = None;
+		systemd(&machine, Systemd { version, started }).await;
+		let agent = machine.agent(&["--local"]).await;
+		match elevate(&agent, &log).await {
+			Err(Error::Unavailable(_)) => assert!(unavailable),
+			Err(Error::ElevateFailed(_)) => assert!(!unavailable),
+			other => panic!("{other:?}"),
+		}
+	}
+}
+
+#[tokio::test]
+async fn what_an_agent_starts_is_answered_for_by_the_agent() {
+	let mut machine = Machine::start(None).await;
+	let mut agent = machine.agent(&["--local"]).await;
+	let (tx, mut prompts) = mpsc::unbounded_channel();
+	serve_prompts(&agent.rpc, Tells(tx));
+	let linked = LinkedClient::<BifConfig>::new(agent.rpc.remote(agent.address.clone()));
+	let found = machine.runtime.path().join("found");
+	let script = r#"printf '%s\n' "$DBUS_SYSTEM_BUS_ADDRESS" "$(command -v pkexec)" > "$1""#;
+	let process = linked
+		.spawn(SpawnSpec {
+			program: "sh".to_owned(),
+			args: vec![
+				"-c".to_owned(),
+				script.to_owned(),
+				"sh".to_owned(),
+				found.display().to_string(),
+			],
+			env: vec![],
+			env_clear: false,
+			cwd: None,
+			stdin: StdioSpec::Null,
+			stdout: StdioSpec::Null,
+			stderr: StderrSpec::Null,
+		})
+		.await
+		.expect("spawned");
+	timeout(STEP, process.wait())
+		.await
+		.expect("in time")
+		.expect("ended");
+	let found = std::fs::read_to_string(found).expect("written");
+	let (address, pkexec) = found.split_once('\n').expect("two lines");
+	assert_ne!(address, machine.address);
+	assert!(pkexec.contains("remowt-bus"), "{pkexec}");
+
+	let client = connect(address).await;
+	let registration = machine.registration().await;
+	let relay = process_of(&registration);
+	assert_eq!(seen_as(&machine, &client).await, relay);
+	let details = HashMap::from([("polkit.subject-pid", relay.to_string())]);
+	let refused = machine.begin_for(&registration, details).await;
+	assert_eq!(
+		error_name(refused),
+		"org.freedesktop.PolicyKit1.Error.Cancelled"
+	);
+	let prompt = prompts.recv().await.expect("a prompt");
+	assert_eq!(prompt.source[0].0, "polkit agent");
+
+	agent.process.kill().await.expect("killed");
+	let ended = timeout(STEP, async {
+		while machine.runtime.processes() != [machine.bus.id().expect("running")] {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	});
+	ended.await.expect("only the test's bus is left");
+}
+
+#[tokio::test]
+async fn a_shell_gets_the_bus_unless_it_is_given_another() {
+	let machine = Machine::start(None).await;
+	let agent = machine.agent(&["--local"]).await;
+	let given = EnvVar {
+		key: "DBUS_SYSTEM_BUS_ADDRESS".to_owned(),
+		value: "given".to_owned(),
+	};
+	for env in [vec![], vec![given]] {
+		let is_given = !env.is_empty();
+		let remote = agent.rpc.remote(agent.address.clone());
+		let (pipe, accept) = remote.pipe("shell").await.expect("offered");
+		let spec = ShellSpec {
+			program: Some("sh".to_owned()),
+			args: vec![
+				"-c".to_owned(),
+				"echo $DBUS_SYSTEM_BUS_ADDRESS; command -v pkexec".to_owned(),
+			],
+			env,
+			cwd: None,
+			term: "dumb".to_owned(),
+			cols: 200,
+			rows: 24,
+		};
+		let _shell = PtyClient::<BifConfig>::new(remote)
+			.open_shell_with(pipe, spec)
+			.await
+			.expect("a shell");
+		let mut stream = accept.accept().await.expect("a stream");
+		let mut said = String::new();
+		timeout(STEP, stream.read_to_string(&mut said))
+			.await
+			.expect("in time")
+			.expect("read");
+		let (address, pkexec) = said.split_once("\r\n").expect("two lines");
+		assert_eq!(address == "given", is_given, "{said}");
+		assert_ne!(address, machine.address);
+		assert!(pkexec.contains("remowt-bus"), "{said}");
+	}
 }
 
 #[tokio::test]

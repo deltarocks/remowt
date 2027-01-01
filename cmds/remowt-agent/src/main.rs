@@ -9,6 +9,7 @@ use clap::Parser;
 #[cfg(any(target_os = "linux", windows))]
 use remowt_endpoints::pty::Pty;
 use remowt_endpoints::{
+	ChildEnv,
 	forward::Forward,
 	fs::Fs,
 	iroh_tunnel::IrohTunnel,
@@ -18,6 +19,8 @@ use remowt_endpoints::{
 use remowt_endpoints::{nix_daemon::NixDaemon, systemd::Systemd};
 #[cfg(target_os = "linux")]
 use remowt_link_shared::generated::remowt::compositor::service::Server as _;
+#[cfg(target_os = "linux")]
+use remowt_link_shared::generated::remowt::elevation::service::Server as _;
 #[cfg(any(target_os = "linux", windows))]
 use remowt_link_shared::generated::remowt::pty::service::Server as _;
 #[cfg(target_os = "linux")]
@@ -45,6 +48,8 @@ pub mod askpass;
 mod compositor;
 #[cfg(unix)]
 pub mod editor;
+#[cfg(target_os = "linux")]
+mod elevation;
 #[cfg(target_os = "linux")]
 mod guest;
 #[cfg(any(windows, test))]
@@ -429,16 +434,44 @@ async fn main_real_agent(
 	let router = hub.router(Address::User);
 	let dialer = Arc::new(TunnelDialer::new(router.clone()));
 	carriers.add(Address::User, &dialer);
+	#[cfg(target_os = "linux")]
+	let child_env = {
+		let bus = Arc::new(system_bus::SystemBus::new(&rpc));
+		system_bus::Endpoints(bus.clone()).register_endpoints(&rpc);
+		if nix::unistd::getuid().is_root() {
+			ChildEnv::default()
+		} else {
+			ChildEnv::new(move || {
+				let bus = bus.clone();
+				async move { bus.child_env().await }
+			})
+		}
+	};
+	#[cfg(not(target_os = "linux"))]
+	let child_env = ChildEnv::default();
 	Fs::new().register_endpoints(&rpc);
 	#[cfg(unix)]
 	Systemd.register_endpoints(&rpc);
 	#[cfg(any(target_os = "linux", windows))]
-	Pty::new().register_endpoints(&rpc);
+	Pty::new(child_env.clone()).register_endpoints(&rpc);
 	#[cfg(target_os = "linux")]
 	compositor::Compositor.register_endpoints(&rpc);
 	#[cfg(target_os = "linux")]
-	system_bus::SystemBus::new(&rpc).register_endpoints(&rpc);
-	Linked.register_endpoints(&rpc);
+	let elevation = {
+		use elevation::{Elevation, Endpoints, Role};
+		let role = match (privileged, local, login_session) {
+			(true, ..) => Role::Privileged,
+			(_, true, _) => Role::Local,
+			(.., true) => Role::LoginSession,
+			_ => Role::Process,
+		};
+		let elevation = Arc::new(Elevation::new(&rpc, role));
+		Endpoints(elevation.clone()).register_endpoints(&rpc);
+		elevation
+	};
+	#[cfg(not(target_os = "linux"))]
+	let _ = (local, login_session);
+	Linked::new(child_env).register_endpoints(&rpc);
 	Detached::new().register_endpoints(&rpc);
 	#[cfg(unix)]
 	NixDaemon::new().register_endpoints(&rpc);
@@ -449,7 +482,13 @@ async fn main_real_agent(
 
 	remowt_plugin::host::serve(&rpc);
 
-	let served = serve_client(rpc, transport, privileged, local, login_session).await;
+	let served = serve_client(
+		rpc,
+		transport,
+		#[cfg(target_os = "linux")]
+		&elevation,
+	)
+	.await;
 	tunnel.close().await;
 	served
 }
@@ -457,9 +496,7 @@ async fn main_real_agent(
 async fn serve_client(
 	rpc: Rpc<BifConfig>,
 	transport: Transport,
-	privileged: bool,
-	local: bool,
-	login_session: bool,
+	#[cfg(target_os = "linux")] elevation: &elevation::Elevation,
 ) -> anyhow::Result<()> {
 	#[cfg(unix)]
 	let helpers = unix::helpers().await?;
@@ -481,9 +518,9 @@ async fn serve_client(
 	}
 
 	#[cfg(unix)]
-	let _keep_alive = unix::serve_extras(&rpc, helpers, privileged, local, login_session).await?;
-	#[cfg(not(unix))]
-	let _ = (privileged, local, login_session);
+	let _keep_alive = unix::serve_extras(&rpc, helpers).await?;
+	#[cfg(target_os = "linux")]
+	elevation.answer().await;
 
 	match transport {
 		Transport::Stdio => {

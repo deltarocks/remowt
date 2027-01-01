@@ -55,7 +55,7 @@ type Programs = Arc<Mutex<HashMap<u32, Program>>>;
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct BusSession {
-	name: String,
+	name: Option<String>,
 	programs: Programs,
 }
 
@@ -70,7 +70,7 @@ impl ProcessAgents {
 	pub async fn new(
 		conn: Connection,
 		rpc: Rpc<BifConfig>,
-		name: String,
+		name: Option<String>,
 		programs: Programs,
 	) -> anyhow::Result<Self> {
 		let helper = SocketHelper {
@@ -181,7 +181,9 @@ where
 			let mut source = vec![Source(Cow::Borrowed("polkit agent"))];
 			#[cfg(target_os = "linux")]
 			if let Some(session) = &self.session {
-				source.insert(0, Source(Cow::Owned(session.name.clone())));
+				if let Some(name) = &session.name {
+					source.insert(0, Source(Cow::Owned(name.clone())));
+				}
 				if let Some(subject) = details.get_mut("polkit.subject-pid") {
 					let programs = session.programs.lock().expect("not poisoned");
 					let relayed = subject.parse().ok().and_then(|pid| programs.get(&pid));
@@ -394,36 +396,25 @@ pub(crate) async fn helpers() -> anyhow::Result<TempDir> {
 pub(crate) async fn serve_extras(
 	rpc: &Rpc<BifConfig>,
 	helpers: TempDir,
-	privileged: bool,
-	local: bool,
-	login_session: bool,
-) -> anyhow::Result<(TempDir, Option<Connection>)> {
-	let user_prompter = PromptEndpointsClient::new(rpc.remote(Address::User));
+) -> anyhow::Result<TempDir> {
 	gateway::serve(rpc.clone(), &helpers.path().join(gateway::SOCKET_NAME)).await?;
+	Ok(helpers)
+}
 
-	let polkit_conn = if !privileged && !local {
-		let registered = async {
-			let conn = Connection::system().await?;
-			let helper = SocketHelper {
-				fallback: SuidHelper,
-			};
-			let subject = own_subject(&conn, login_session).await?;
-			let agent = Agent::new(helper, user_prompter, Some(rpc.clone()));
-			register_auth_agent(&conn, agent, &subject).await?;
-			anyhow::Ok(conn)
-		}
-		.await;
-		match registered {
-			Ok(conn) => Some(conn),
-			Err(e) => {
-				warn!("polkit agent unavailable, continuing without it: {e}");
-				None
-			}
-		}
-	} else {
-		None
+#[cfg(target_os = "linux")]
+pub(crate) async fn answer_polkit(
+	rpc: Rpc<BifConfig>,
+	login_session: bool,
+) -> anyhow::Result<Connection> {
+	let conn = Connection::system().await?;
+	let helper = SocketHelper {
+		fallback: SuidHelper,
 	};
-	Ok((helpers, polkit_conn))
+	let subject = own_subject(&conn, login_session).await?;
+	let prompter = PromptEndpointsClient::new(rpc.remote(Address::User));
+	let agent = Agent::new(helper, prompter, Some(rpc));
+	register_auth_agent(&conn, agent, &subject).await?;
+	Ok(conn)
 }
 
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
@@ -545,6 +536,7 @@ fn desktop_subject() -> anyhow::Result<Subject<'static>> {
 	}
 }
 
+#[cfg(target_os = "linux")]
 async fn own_subject(conn: &Connection, login_session: bool) -> anyhow::Result<Subject<'static>> {
 	if login_session {
 		match session_without_seat(conn).await {
@@ -556,6 +548,7 @@ async fn own_subject(conn: &Connection, login_session: bool) -> anyhow::Result<S
 	process_subject()
 }
 
+#[cfg(target_os = "linux")]
 async fn session_without_seat(conn: &Connection) -> zbus::Result<Option<String>> {
 	const LOGIND: &str = "org.freedesktop.login1";
 	let manager = zbus::Proxy::new(

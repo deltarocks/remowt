@@ -32,6 +32,22 @@ Give the programs of the session:
 
 Both stay the same each time a session with this name starts.
 
+== Shells And Linked Processes
+
+An agent that doesn't run as root opens such a bus for itself when it starts the first
+xref:shells.adoc[shell] or xref:subprocess.adoc#_linked_processes[linked process]. All of
+them get its variable and its `pkexec`, over ssh and on the local machine alike, so
+`run0`, `systemctl` and `pkexec` ask the agent's client. `sudo` doesn't use polkit: it
+asks in the terminal, or through the xref:../display/prompts.adoc#_askpass[askpass] of
+the agent when it has none.
+
+This bus has no name in the source of a prompt, and ends with the agent. Detached
+processes don't get it, as they outlive the agent. The variables of a request win over it,
+and a request with `env_clear` is without it. So is everything on a machine without a
+system bus.
+
+A shell whose startup files replace `PATH` finds the machine's own `pkexec`.
+
 == What Is Asked
 
 A question arrives as a xref:../display/prompts.adoc[prompt]. Its source starts

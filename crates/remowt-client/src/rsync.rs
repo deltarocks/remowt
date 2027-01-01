@@ -43,10 +43,7 @@ async fn set_local_mode(_file: &tokio::fs::File, _mode: Option<u32>) -> Result<(
 
 impl Remowt {
 	/// Open a remote regular file for streaming through a unidirectional `pipe(write)`.
-	pub async fn read_file(
-		&self,
-		path: Utf8PathBuf,
-	) -> Result<(FileRead, crate::PipeReadStream)> {
+	pub async fn read_file(&self, path: Utf8PathBuf) -> Result<(FileRead, crate::PipeReadStream)> {
 		let fs: FsClient<BifConfig> = self.endpoints();
 		let (writer, accept) = self.write_pipe(false, "read_file").await?;
 		let file = fs
@@ -406,8 +403,7 @@ mod tests {
 			std::fs::metadata(dst_root.join("blob.bin"))
 				.unwrap()
 				.permissions()
-				.mode()
-				& 0o777,
+				.mode() & 0o777,
 			0o640
 		);
 		assert_eq!(
@@ -418,8 +414,7 @@ mod tests {
 			std::fs::metadata(dst_root.join("nested/script.sh"))
 				.unwrap()
 				.permissions()
-				.mode()
-				& 0o777,
+				.mode() & 0o777,
 			0o755
 		);
 	}

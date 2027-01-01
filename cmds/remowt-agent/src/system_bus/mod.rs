@@ -14,7 +14,8 @@ use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
-use tracing::warn;
+use tracing::{debug, warn};
+use uuid::Uuid;
 use zbus::Connection;
 use zbus::address::transport::{Transport, UnixSocket};
 
@@ -53,6 +54,12 @@ enum FromAgent {
 pub struct SystemBus {
 	rpc: WeakRpc<BifConfig>,
 	attached: tokio::sync::Mutex<HashMap<String, Attachment>>,
+	own: tokio::sync::Mutex<Option<Own>>,
+}
+
+struct Own {
+	attachment: Option<Attachment>,
+	env: Vec<EnvVar>,
 }
 
 struct Attachment(JoinHandle<()>);
@@ -67,35 +74,81 @@ impl SystemBus {
 		Self {
 			rpc: rpc.clone().downgrade(),
 			attached: tokio::sync::Mutex::default(),
+			own: tokio::sync::Mutex::default(),
 		}
+	}
+
+	pub async fn child_env(&self) -> Vec<EnvVar> {
+		let mut own = self.own.lock().await;
+		if let Some(own) = &*own
+			&& own
+				.attachment
+				.as_ref()
+				.is_none_or(|task| !task.0.is_finished())
+		{
+			return own.env.clone();
+		}
+		let (attachment, env) = match self.open().await {
+			Ok((attachment, env)) => (Some(attachment), env),
+			Err(e) => {
+				debug!("what the agent starts uses the system bus directly: {e:#}");
+				(None, Vec::new())
+			}
+		};
+		own.insert(Own { attachment, env }).env.clone()
+	}
+
+	async fn open(&self) -> anyhow::Result<(Attachment, Vec<EnvVar>)> {
+		UnixStream::connect(system_socket()?)
+			.await
+			.context("reaching the system bus")?;
+		let name = format!("agent-{}", &Uuid::new_v4().simple().to_string()[..16]);
+		let place = Place::new(base(KIND)?, &name).map_err(|e| anyhow!(e))?;
+		run(&place, &name, true).await?;
+		let attachment = self.attach(&place, &name, None).await?;
+		let mut path = place.dir().join(PROGRAMS).into_os_string();
+		if let Some(rest) = std::env::var_os("PATH") {
+			path.push(":");
+			path.push(rest);
+		}
+		let path = path
+			.into_string()
+			.map_err(|path| anyhow!("{path:?} is not utf8"))?;
+		let path = EnvVar {
+			key: "PATH".to_owned(),
+			value: path,
+		};
+		Ok((attachment, vec![address(&place), path]))
 	}
 
 	async fn ensure(&self, name: String) -> anyhow::Result<Session> {
 		let mut attached = self.attached.lock().await;
 		let place = Place::new(base(KIND)?, &name).map_err(|e| anyhow!(e))?;
-		let running = run(&place, &name).await?;
+		let running = run(&place, &name, false).await?;
 		if attached.get(&name).is_none_or(|task| task.0.is_finished()) {
 			attached.remove(&name);
-			let task = self.attach(&place, &name).await?;
+			let task = self.attach(&place, &name, Some(name.clone())).await?;
 			attached.insert(name, task);
 		}
 		let programs = Utf8PathBuf::from_path_buf(place.dir().join(PROGRAMS))
 			.map_err(|path| anyhow!("{path:?} is not utf8"))?;
 		Ok(Session {
-			env: vec![EnvVar {
-				key: "DBUS_SYSTEM_BUS_ADDRESS".to_owned(),
-				value: format!("unix:path={}", escaped(&place.bus())),
-			}],
+			env: vec![address(&place)],
 			programs,
 			unit: running.unit,
 		})
 	}
 
-	async fn attach(&self, place: &Place, name: &str) -> anyhow::Result<Attachment> {
+	async fn attach(
+		&self,
+		place: &Place,
+		name: &str,
+		shown: Option<String>,
+	) -> anyhow::Result<Attachment> {
 		let programs = Arc::new(Mutex::new(HashMap::new()));
 		let conn = Connection::system().await?;
 		let rpc = self.rpc.clone().upgrade().context("the agent ends")?;
-		let agents = ProcessAgents::new(conn, rpc, name.to_owned(), programs.clone()).await?;
+		let agents = ProcessAgents::new(conn, rpc, shown, programs.clone()).await?;
 		let stream = UnixStream::connect(place.dir().join(AGENT_SOCKET))
 			.await
 			.context("reaching the session")?;
@@ -114,7 +167,14 @@ impl SystemBus {
 	}
 }
 
-async fn run(place: &Place, name: &str) -> anyhow::Result<Running> {
+fn address(place: &Place) -> EnvVar {
+	EnvVar {
+		key: "DBUS_SYSTEM_BUS_ADDRESS".to_owned(),
+		value: format!("unix:path={}", escaped(&place.bus())),
+	}
+}
+
+async fn run(place: &Place, name: &str, linked: bool) -> anyhow::Result<Running> {
 	let deadline = Instant::now() + START;
 	loop {
 		if let Some(running) = place.running()? {
@@ -124,6 +184,7 @@ async fn run(place: &Place, name: &str) -> anyhow::Result<Running> {
 			let spec = Spec {
 				name: name.to_owned(),
 				bus: system_socket()?,
+				linked,
 			};
 			match start(SUPERVISOR, base(KIND)?, &spec).await? {
 				Report::Ready(running) => return Ok(*running),
@@ -197,13 +258,15 @@ fn failed(e: anyhow::Error) -> Error {
 	.into()
 }
 
-impl service::Server<BifConfig> for SystemBus {
+pub struct Endpoints(pub Arc<SystemBus>);
+
+impl service::Server<BifConfig> for Endpoints {
 	async fn ensure(&self, _from: Address, name: String) -> Result<Session, Error> {
-		SystemBus::ensure(self, name).await.map_err(failed)
+		self.0.ensure(name).await.map_err(failed)
 	}
 
 	async fn stop(&self, _from: Address, name: String) -> Result<(), Error> {
-		let mut attached = self.attached.lock().await;
+		let mut attached = self.0.attached.lock().await;
 		attached.remove(&name);
 		let end = async {
 			let place = Place::new(base(KIND)?, &name).map_err(|e| anyhow!(e))?;
