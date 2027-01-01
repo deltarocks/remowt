@@ -2,6 +2,22 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.0] 2027-01-01
+
+### Breaking changes
+
+- Session & elevation
+
+### Other changes
+
+- refactor: Session & elevation
+
+### Dependencies
+
+- Updated `remowt-endpoints` to 0.3.0
+- Updated `remowt-link-shared` to 0.4.0
+- Updated `remowt-ui-prompt` to 0.3.3
+
 ## [v0.2.7] 2026-12-30
 
 ### Bugfixes

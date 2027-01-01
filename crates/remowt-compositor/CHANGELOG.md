@@ -2,6 +2,16 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.2.7] 2027-01-01
+
+### Added features
+
+- Send the icons of windows
+
+### Dependencies
+
+- Updated `remowt-link-shared` to 0.4.0
+
 ## [v0.2.6] 2026-12-30
 
 ### Dependencies

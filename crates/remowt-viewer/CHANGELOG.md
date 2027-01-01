@@ -2,6 +2,17 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.2] 2027-01-01
+
+### Added features
+
+- Send the icons of windows
+
+### Dependencies
+
+- Updated `remowt-link-shared` to 0.4.0
+- Updated `remowt-ui-prompt` to 0.3.3
+
 ## [v0.3.1] 2026-12-30
 
 ### Dependencies

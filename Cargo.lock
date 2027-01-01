@@ -4237,7 +4237,7 @@ dependencies = [
 
 [[package]]
 name = "remowt-agent"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4277,7 +4277,7 @@ dependencies = [
 
 [[package]]
 name = "remowt-client"
-version = "0.2.7"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4305,7 +4305,7 @@ dependencies = [
 
 [[package]]
 name = "remowt-compositor"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -4321,7 +4321,7 @@ dependencies = [
 
 [[package]]
 name = "remowt-endpoints"
-version = "0.2.7"
+version = "0.3.0"
 dependencies = [
  "bifrostlink",
  "camino",
@@ -4351,7 +4351,7 @@ dependencies = [
 
 [[package]]
 name = "remowt-link-shared"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bifrostlink",
@@ -4388,7 +4388,7 @@ dependencies = [
 
 [[package]]
 name = "remowt-plugin"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "bifrostlink",
@@ -4409,7 +4409,7 @@ dependencies = [
 
 [[package]]
 name = "remowt-ssh"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "camino",
@@ -4441,7 +4441,7 @@ dependencies = [
 
 [[package]]
 name = "remowt-ui-prompt"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bifrostlink",
  "goodlog-prompt",
@@ -4465,7 +4465,7 @@ dependencies = [
 
 [[package]]
 name = "remowt-viewer"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "clap",

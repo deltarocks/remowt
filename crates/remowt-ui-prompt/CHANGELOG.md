@@ -2,6 +2,12 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.3] 2027-01-01
+
+### Dependencies
+
+- Updated `remowt-link-shared` to 0.4.0
+
 ## [v0.3.2] 2026-12-30
 
 ### Bugfixes

@@ -2,6 +2,20 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.0] 2027-01-01
+
+### Breaking changes
+
+- Session & elevation
+
+### Added features
+
+- Send the icons of windows
+
+### Other changes
+
+- refactor: Session & elevation
+
 ## [v0.2.4] 2026-12-30
 
 ### Other changes

@@ -44,7 +44,7 @@ the agent when it has none.
 This bus has no name in the source of a prompt, and ends with the agent. Detached
 processes don't get it, as they outlive the agent. The variables of a request win over it,
 and a request with `env_clear` is without it. So is everything on a machine without a
-system bus.
+system bus. When the bus comes up later, what the agent starts from then on gets it.
 
 A shell whose startup files replace `PATH` finds the machine's own `pkexec`.
 

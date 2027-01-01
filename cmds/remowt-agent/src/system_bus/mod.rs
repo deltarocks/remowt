@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
 use bifrostlink::{Rpc, WeakRpc};
@@ -34,6 +35,7 @@ use supervisor::{Running, Spec};
 pub const SUPERVISOR: &str = "system-bus-session";
 pub const RELAY: &str = "system-bus-relay";
 
+const RETRY: Duration = Duration::from_secs(30);
 const KIND: &str = "bus";
 const AGENT_SOCKET: &str = "agent";
 const PROGRAMS: &str = "bin";
@@ -57,9 +59,9 @@ pub struct SystemBus {
 	own: tokio::sync::Mutex<Option<Own>>,
 }
 
-struct Own {
-	attachment: Option<Attachment>,
-	env: Vec<EnvVar>,
+enum Own {
+	Attached(Attachment, Vec<EnvVar>),
+	Failed(Instant),
 }
 
 struct Attachment(JoinHandle<()>);
@@ -80,28 +82,30 @@ impl SystemBus {
 
 	pub async fn child_env(&self) -> Vec<EnvVar> {
 		let mut own = self.own.lock().await;
-		if let Some(own) = &*own
-			&& own
-				.attachment
-				.as_ref()
-				.is_none_or(|task| !task.0.is_finished())
-		{
-			return own.env.clone();
+		match &*own {
+			Some(Own::Attached(task, env)) if !task.0.is_finished() => return env.clone(),
+			Some(Own::Failed(at)) if at.elapsed() < RETRY => return Vec::new(),
+			_ => {}
 		}
-		let (attachment, env) = match self.open().await {
-			Ok((attachment, env)) => (Some(attachment), env),
+		if let Err(e) = reach_system_bus().await {
+			debug!("what the agent starts now has no system bus: {e:#}");
+			*own = None;
+			return Vec::new();
+		}
+		match self.open().await {
+			Ok((attachment, env)) => {
+				*own = Some(Own::Attached(attachment, env.clone()));
+				env
+			}
 			Err(e) => {
 				debug!("what the agent starts uses the system bus directly: {e:#}");
-				(None, Vec::new())
+				*own = Some(Own::Failed(Instant::now()));
+				Vec::new()
 			}
-		};
-		own.insert(Own { attachment, env }).env.clone()
+		}
 	}
 
 	async fn open(&self) -> anyhow::Result<(Attachment, Vec<EnvVar>)> {
-		UnixStream::connect(system_socket()?)
-			.await
-			.context("reaching the system bus")?;
 		let name = format!("agent-{}", &Uuid::new_v4().simple().to_string()[..16]);
 		let place = Place::new(base(KIND)?, &name).map_err(|e| anyhow!(e))?;
 		run(&place, &name, true).await?;
@@ -197,6 +201,13 @@ async fn run(place: &Place, name: &str, linked: bool) -> anyhow::Result<Running>
 		}
 		sleep(POLL).await;
 	}
+}
+
+async fn reach_system_bus() -> anyhow::Result<()> {
+	UnixStream::connect(system_socket()?)
+		.await
+		.context("reaching the system bus")?;
+	Ok(())
 }
 
 fn system_socket() -> anyhow::Result<std::path::PathBuf> {

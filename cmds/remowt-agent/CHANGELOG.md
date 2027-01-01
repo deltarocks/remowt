@@ -2,6 +2,32 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.4.0] 2027-01-01
+
+### Breaking changes
+
+- Session & elevation
+
+### Added features
+
+- Send the icons of windows
+
+### Bugfixes
+
+- Use a system bus that comes up after the first process
+
+### Other changes
+
+- refactor: Session & elevation
+
+### Dependencies
+
+- Updated `remowt-compositor` to 0.2.7
+- Updated `remowt-endpoints` to 0.3.0
+- Updated `remowt-link-shared` to 0.4.0
+- Updated `remowt-plugin` to 0.2.8
+- Updated `remowt-ui-prompt` to 0.3.3
+
 ## [v0.3.2] 2026-12-30
 
 ### Bugfixes

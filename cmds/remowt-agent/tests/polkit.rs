@@ -158,7 +158,10 @@ struct Machine {
 
 impl Machine {
 	async fn start(seat: Option<&'static str>) -> Self {
-		let runtime = Runtime::new();
+		Self::start_in(Runtime::new(), seat).await
+	}
+
+	async fn start_in(runtime: Runtime, seat: Option<&'static str>) -> Self {
 		let config = runtime.path().join("system.conf");
 		let socket = runtime.path().join("system");
 		std::fs::write(
@@ -224,11 +227,7 @@ impl Machine {
 	}
 
 	async fn agent(&self, role: &[&str]) -> Agent {
-		let mut command = Command::new(env!("CARGO_BIN_EXE_remowt-agent"));
-		command
-			.env("DBUS_SYSTEM_BUS_ADDRESS", &self.address)
-			.env("XDG_SESSION_ID", DESKTOP);
-		Agent::start_as(command, role, self.runtime.path()).await
+		agent_of(&self.address, role, &self.runtime).await
 	}
 
 	async fn registration(&mut self) -> Registration {
@@ -268,6 +267,14 @@ impl Machine {
 		);
 		timeout(STEP, call).await.expect("an answer").map(drop)
 	}
+}
+
+async fn agent_of(address: &str, role: &[&str], runtime: &Runtime) -> Agent {
+	let mut command = Command::new(env!("CARGO_BIN_EXE_remowt-agent"));
+	command
+		.env("DBUS_SYSTEM_BUS_ADDRESS", address)
+		.env("XDG_SESSION_ID", DESKTOP);
+	Agent::start_as(command, role, runtime.path()).await
 }
 
 fn process((kind, details): &Subject) -> u32 {
@@ -571,14 +578,9 @@ async fn only_what_cannot_elevate_is_unavailable() {
 	}
 }
 
-#[tokio::test]
-async fn what_an_agent_starts_is_answered_for_by_the_agent() {
-	let mut machine = Machine::start(None).await;
-	let mut agent = machine.agent(&["--local"]).await;
-	let (tx, mut prompts) = mpsc::unbounded_channel();
-	serve_prompts(&agent.rpc, Tells(tx));
+async fn bus_of_a_process(agent: &Agent, runtime: &Runtime) -> (String, String) {
 	let linked = LinkedClient::<BifConfig>::new(agent.rpc.remote(agent.address.clone()));
-	let found = machine.runtime.path().join("found");
+	let found = runtime.path().join("found");
 	let script = r#"printf '%s\n' "$DBUS_SYSTEM_BUS_ADDRESS" "$(command -v pkexec)" > "$1""#;
 	let process = linked
 		.spawn(SpawnSpec {
@@ -604,6 +606,67 @@ async fn what_an_agent_starts_is_answered_for_by_the_agent() {
 		.expect("ended");
 	let found = std::fs::read_to_string(found).expect("written");
 	let (address, pkexec) = found.split_once('\n').expect("two lines");
+	(address.to_owned(), pkexec.trim().to_owned())
+}
+
+async fn bus_of_a_shell(agent: &Agent, env: Vec<EnvVar>) -> (String, String) {
+	let remote = agent.rpc.remote(agent.address.clone());
+	let (pipe, accept) = remote.pipe("shell").await.expect("offered");
+	let spec = ShellSpec {
+		program: Some("sh".to_owned()),
+		args: vec![
+			"-c".to_owned(),
+			"echo $DBUS_SYSTEM_BUS_ADDRESS; command -v pkexec".to_owned(),
+		],
+		env,
+		cwd: None,
+		term: "dumb".to_owned(),
+		cols: 200,
+		rows: 24,
+	};
+	let _shell = PtyClient::<BifConfig>::new(remote)
+		.open_shell_with(pipe, spec)
+		.await
+		.expect("a shell");
+	let mut stream = accept.accept().await.expect("a stream");
+	let mut said = String::new();
+	timeout(STEP, stream.read_to_string(&mut said))
+		.await
+		.expect("in time")
+		.expect("read");
+	let (address, pkexec) = said.split_once("\r\n").expect("two lines");
+	(address.to_owned(), pkexec.trim().to_owned())
+}
+
+#[tokio::test]
+async fn a_bus_that_comes_up_late_is_used_from_then_on() {
+	let runtime = Runtime::new();
+	let address = format!("unix:path={}", runtime.path().join("system").display());
+	let agent = agent_of(&address, &["--local"], &runtime).await;
+	let (bus, pkexec) = bus_of_a_process(&agent, &runtime).await;
+	assert_eq!(bus, address);
+	let own = runtime.path().join("remowt-bus").display().to_string();
+	assert!(!pkexec.starts_with(&own), "{pkexec}");
+
+	let mut machine = Machine::start_in(runtime, None).await;
+	let (bus, pkexec) = bus_of_a_process(&agent, &machine.runtime).await;
+	assert_ne!(bus, address);
+	assert!(pkexec.starts_with(&own), "{pkexec}");
+	assert_eq!(bus_of_a_shell(&agent, vec![]).await, (bus.clone(), pkexec));
+
+	let client = connect(&bus).await;
+	let registration = machine.registration().await;
+	assert_eq!(seen_as(&machine, &client).await, process_of(&registration));
+}
+
+#[tokio::test]
+async fn what_an_agent_starts_is_answered_for_by_the_agent() {
+	let mut machine = Machine::start(None).await;
+	let mut agent = machine.agent(&["--local"]).await;
+	let (tx, mut prompts) = mpsc::unbounded_channel();
+	serve_prompts(&agent.rpc, Tells(tx));
+	let (address, pkexec) = bus_of_a_process(&agent, &machine.runtime).await;
+	let address = address.as_str();
 	assert_ne!(address, machine.address);
 	assert!(pkexec.contains("remowt-bus"), "{pkexec}");
 
@@ -639,34 +702,10 @@ async fn a_shell_gets_the_bus_unless_it_is_given_another() {
 	};
 	for env in [vec![], vec![given]] {
 		let is_given = !env.is_empty();
-		let remote = agent.rpc.remote(agent.address.clone());
-		let (pipe, accept) = remote.pipe("shell").await.expect("offered");
-		let spec = ShellSpec {
-			program: Some("sh".to_owned()),
-			args: vec![
-				"-c".to_owned(),
-				"echo $DBUS_SYSTEM_BUS_ADDRESS; command -v pkexec".to_owned(),
-			],
-			env,
-			cwd: None,
-			term: "dumb".to_owned(),
-			cols: 200,
-			rows: 24,
-		};
-		let _shell = PtyClient::<BifConfig>::new(remote)
-			.open_shell_with(pipe, spec)
-			.await
-			.expect("a shell");
-		let mut stream = accept.accept().await.expect("a stream");
-		let mut said = String::new();
-		timeout(STEP, stream.read_to_string(&mut said))
-			.await
-			.expect("in time")
-			.expect("read");
-		let (address, pkexec) = said.split_once("\r\n").expect("two lines");
-		assert_eq!(address == "given", is_given, "{said}");
+		let (address, pkexec) = bus_of_a_shell(&agent, env).await;
+		assert_eq!(address == "given", is_given, "{address} {pkexec}");
 		assert_ne!(address, machine.address);
-		assert!(pkexec.contains("remowt-bus"), "{said}");
+		assert!(pkexec.contains("remowt-bus"), "{address} {pkexec}");
 	}
 }
 
