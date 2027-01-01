@@ -9,6 +9,20 @@ import { detachedSh, sh, sleep } from './testing.ts';
 const AGENT = Deno.env.get('REMOWT_TEST_AGENT') ??
 	new URL('../../target/debug/remowt-agent', import.meta.url).pathname;
 
+async function windowVersions(): Promise<remowt.window.Versions.Ty> {
+	const source = await Deno.readTextFile(
+		new URL(
+			'../../crates/remowt-link-shared/src/window.rs',
+			import.meta.url,
+		),
+	);
+	const found =
+		/const VERSIONS: Versions = Versions \{\s*oldest: (\d+),\s*newest: (\d+),\s*\}/
+			.exec(source);
+	assert(found !== null, 'window.rs has no VERSIONS');
+	return { oldest: Number(found[1]), newest: Number(found[2]) };
+}
+
 async function running(
 	fs: remowt.fs.Service.Client<Address>,
 	pid: number,
@@ -426,7 +440,7 @@ Deno.test({
 					const hello = remowt.window.Event.deserialize(new Input(value!));
 					assertEquals(hello, {
 						kind: 'hello',
-						value: { oldest: 4, newest: 5 },
+						value: await windowVersions(),
 					});
 					await port.writable.close();
 					await reader.cancel();
