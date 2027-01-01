@@ -36,8 +36,13 @@ releases the handle, and when the link or the agent ends. With `--listen` it
 outlives a xref:transports.adoc#_losing_the_link[lost link] for some time.
 Everything the shell started ends with it, including background jobs.
 
-A shell that ended because its client left reports `SIGKILL` on Linux and exit
-code 1 on Windows.
+On Linux the programs get `SIGHUP` first and have 5 seconds to clean up. What
+they still write to the terminal is discarded once the client left or released
+the handle. On Windows they are terminated at once.
+
+A shell that ended because its client left reports how its program reacted on
+Linux: `SIGHUP`, unless the program handles it, or `SIGKILL` when it didn't end
+in time. On Windows it reports exit code 1.
 
 == Linux
 
@@ -57,7 +62,15 @@ The guard ends the tree when:
   agent died;
 * it gets `SIGTERM`, `SIGHUP` or `SIGINT`.
 
-To end the tree, it sends `SIGKILL` to its children and reaps one, and repeats
+To end the tree, the guard first sends `SIGHUP` to the shell's process group,
+as a closed terminal does, and `SIGCONT` for programs that are stopped. Each
+other child gets both as soon as the guard has it, which for a `setsid` program
+or a background job with a group of its own is when its parent ended. The guard
+waits until no child is left, for at most 5 seconds. So a shell that exits while
+a program it left behind ignores `SIGHUP`, such as one started with `nohup`,
+answers `wait` only after that time.
+
+Then it sends `SIGKILL` to its children and reaps one, and repeats
 that until it has none left. The children of a killed process are adopted by
 the guard and killed in the next round. A child can only be reaped by the
 guard, so its pid is not reused in between. The guard then exits as the shell
@@ -67,8 +80,8 @@ Limits:
 
 * Processes started by another service on the shell's behalf, for example with
   `systemd-run`, are not below the guard and keep running.
-* Without a readable `/proc/self/task/*/children` the guard only kills the
-  shell's process group.
+* Without a readable `/proc/self/task/*/children` the guard only signals
+  the shell's process group.
 
 == Windows
 

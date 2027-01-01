@@ -42,8 +42,11 @@ struct Stat {
 
 impl StdioAgent {
 	async fn start(env: &[(&str, &Path)]) -> Self {
+		Self::start_as(Command::new(agent_binary()), env).await
+	}
+
+	async fn start_as(mut command: Command, env: &[(&str, &Path)]) -> Self {
 		let id = ConnId::generate();
-		let mut command = Command::new(agent_binary());
 		command
 			.args(["real-agent", "--local", "--id", &id.to_string()])
 			.stdin(Stdio::piped())
@@ -113,6 +116,21 @@ impl StdioAgent {
 		})
 		.await
 		.expect("the pid was written")
+	}
+
+	async fn written(&self, path: &str) -> String {
+		timeout(STEP, async {
+			loop {
+				if let Some(text) = self.read(path).await
+					&& text.ends_with('\n')
+				{
+					return text;
+				}
+				sleep(Duration::from_millis(20)).await;
+			}
+		})
+		.await
+		.unwrap_or_else(|_| panic!("{path} was not written"))
 	}
 
 	async fn stat(&self, pid: i32) -> Option<Stat> {
@@ -503,11 +521,138 @@ async fn a_wait_made_while_the_shell_runs_answers_when_it_exits() {
 }
 
 #[tokio::test]
-async fn a_shell_ended_by_its_leaving_client_reports_sigkill() {
+async fn a_shell_ended_by_its_leaving_client_reports_sighup() {
 	let agent = StdioAgent::start(&[]).await;
 	let (shell, stream) = agent.open_with(sh("exec sleep 600")).await;
 	drop(stream);
+	assert_eq!(waited(&shell).await.expect("waited"), ExitStatus::Signal(1));
+}
+
+const CLEANUP: &str = "sleep 0.5; head -c 300000 /dev/zero | tr '\\0' x; echo cleaned";
+
+#[tokio::test]
+async fn a_program_cleans_up_when_its_client_goes() {
+	let agent = StdioAgent::start(&[]).await;
+	let dir = agent.scratch().await;
+	let script = format!(
+		"trap '{CLEANUP} > {dir}/cleaned; exit 5' HUP; echo $$ > {dir}/shell; while :; do sleep 0.1; done"
+	);
+	let (shell, stream) = agent.open_with(sh(&script)).await;
+	agent.pid(&format!("{dir}/shell")).await;
+	drop(stream);
+	assert_eq!(waited(&shell).await.expect("waited"), ExitStatus::Code(5));
+	assert_eq!(agent.written(&format!("{dir}/cleaned")).await, "cleaned\n");
+}
+
+#[tokio::test]
+async fn a_program_cleans_up_when_its_shell_is_released() {
+	let agent = StdioAgent::start(&[]).await;
+	let dir = agent.scratch().await;
+	let script = format!(
+		"trap '{CLEANUP} > {dir}/cleaned; exit 5' HUP; echo $$ > {dir}/shell; while :; do sleep 0.1; done"
+	);
+	let (shell, _stream) = agent.open_with(sh(&script)).await;
+	let pid = agent.pid(&format!("{dir}/shell")).await;
+	drop(shell);
+	assert!(agent.gone(pid).await, "the released shell survived");
+	assert_eq!(agent.written(&format!("{dir}/cleaned")).await, "cleaned\n");
+}
+
+#[tokio::test]
+async fn a_program_cleans_up_when_its_agent_is_killed() {
+	let agent = StdioAgent::start(&[]).await;
+	let dir = agent.scratch().await;
+	let (inner, proc) = agent.inner_agent().await;
+	let script = format!(
+		"trap 'sleep 0.5; echo cleaned > {dir}/cleaned; exit' HUP; echo $$ > {dir}/shell; while :; do sleep 0.1; done"
+	);
+	let (_shell, _stream) = open_on(&agent.rpc, inner, sh(&script)).await;
+	agent.pid(&format!("{dir}/shell")).await;
+	timeout(STEP, proc.kill(9))
+		.await
+		.expect("in time")
+		.expect("killed");
+	assert_eq!(agent.written(&format!("{dir}/cleaned")).await, "cleaned\n");
+}
+
+#[tokio::test]
+async fn a_program_is_told_once_while_its_shell_waits_for_it() {
+	let agent = StdioAgent::start(&[]).await;
+	let dir = agent.scratch().await;
+	let program = format!(
+		"trap \"echo told >> {dir}/told\" HUP; echo \\$\\$ > {dir}/program; \
+		i=0; while [ \\$i -lt 10 ]; do sleep 0.1; [ -e {dir}/told ] && i=\\$((i + 1)); done"
+	);
+	let script = format!("trap 'echo done > {dir}/done; exit 6' HUP; sh -c '{program}'; exit 7")
+		.replace("\\$", "$");
+	let (shell, stream) = agent.open_with(sh(&script)).await;
+	agent.pid(&format!("{dir}/program")).await;
+	drop(stream);
+	assert_eq!(waited(&shell).await.expect("waited"), ExitStatus::Code(6));
+	assert_eq!(agent.written(&format!("{dir}/done")).await, "done\n");
+	assert_eq!(agent.written(&format!("{dir}/told")).await, "told\n");
+}
+
+#[tokio::test]
+async fn a_program_that_ignores_sighup_is_killed_after_a_while() {
+	let agent = StdioAgent::start(&[]).await;
+	let dir = agent.scratch().await;
+	let script = format!("trap '' HUP; echo $$ > {dir}/shell; exec sleep 600");
+	let (shell, stream) = agent.open_with(sh(&script)).await;
+	agent.pid(&format!("{dir}/shell")).await;
+	drop(stream);
+	sleep(Duration::from_secs(2)).await;
+	let waiting = {
+		let shell = shell.clone();
+		tokio::spawn(async move { shell.wait().await })
+	};
+	sleep(Duration::from_secs(1)).await;
+	assert!(!waiting.is_finished(), "it got no time to end by itself");
 	assert_eq!(waited(&shell).await.expect("waited"), ExitStatus::Signal(9));
+}
+
+#[tokio::test]
+async fn a_background_job_cleans_up_after_its_shell_exited() {
+	let agent = StdioAgent::start(&[]).await;
+	let dir = agent.scratch().await;
+	let job = format!(
+		"trap \"sleep 0.5; echo cleaned > {dir}/cleaned; exit\" HUP; echo $$ > {dir}/job; \
+		while :; do sleep 0.1; done"
+	);
+	let script = format!("setsid sh -c '{job}' & read line; exit 7");
+	let (shell, mut stream) = agent.open_with(sh(&script)).await;
+	let job = agent.pid(&format!("{dir}/job")).await;
+	stream.write_all(b"go\n").await.expect("write");
+	assert_eq!(waited(&shell).await.expect("waited"), ExitStatus::Code(7));
+	assert!(
+		agent.stat(job).await.is_none(),
+		"the job outlived the shell"
+	);
+	assert_eq!(agent.written(&format!("{dir}/cleaned")).await, "cleaned\n");
+}
+
+#[tokio::test]
+async fn a_stopped_program_ends_at_once_with_its_client() {
+	let agent = StdioAgent::start(&[]).await;
+	let dir = agent.scratch().await;
+	let script = format!("echo $$ > {dir}/shell; kill -STOP $$; sleep 600");
+	let (shell, stream) = agent.open_with(sh(&script)).await;
+	agent.pid(&format!("{dir}/shell")).await;
+	sleep(Duration::from_millis(200)).await;
+	drop(stream);
+	assert_eq!(waited(&shell).await.expect("waited"), ExitStatus::Signal(1));
+}
+
+#[tokio::test]
+async fn a_shell_hangs_up_though_its_agent_ignores_sighup() {
+	let mut ignoring = Command::new("sh");
+	ignoring
+		.args(["-c", "trap '' HUP; exec \"$0\" \"$@\""])
+		.arg(agent_binary());
+	let agent = StdioAgent::start_as(ignoring, &[]).await;
+	let (shell, stream) = agent.open_with(sh("exec sleep 600")).await;
+	drop(stream);
+	assert_eq!(waited(&shell).await.expect("waited"), ExitStatus::Signal(1));
 }
 
 #[tokio::test]

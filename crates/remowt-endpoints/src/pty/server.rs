@@ -70,7 +70,7 @@ impl shell::Server for ShellHandle {
 
 async fn open(tunnel: Pipe, spec: ShellSpec) -> Result<Shell, Error> {
 	let sys::Shell {
-		output,
+		mut output,
 		input,
 		resizer,
 		process,
@@ -79,7 +79,7 @@ async fn open(tunnel: Pipe, spec: ShellSpec) -> Result<Shell, Error> {
 	let sock = match tunnel.connect().await {
 		Ok(sock) => sock,
 		Err(e) => {
-			process.end().await;
+			tokio::spawn(async move { end(&program, process, output).await });
 			return Err(ConnectFailed {
 				message: e.to_string(),
 			}
@@ -93,10 +93,10 @@ async fn open(tunnel: Pipe, spec: ShellSpec) -> Result<Shell, Error> {
 	let running = resizer.clone();
 	tokio::spawn(async move {
 		tokio::select! {
-			() = pump(&program, output, input, sock) => {}
+			() = pump(&program, &mut output, input, sock) => {}
 			_ = released => debug!(program, "the shell was released"),
 		}
-		let status = process.end().await;
+		let status = end(&program, process, output).await;
 		running.lock().expect("not poisoned").take();
 		let _ = exit_tx.send(Some(status.clone()));
 		info!(program, ?status, "shell closed");
@@ -107,6 +107,26 @@ async fn open(tunnel: Pipe, spec: ShellSpec) -> Result<Shell, Error> {
 		exit,
 		_release: release,
 	}))
+}
+
+async fn end(
+	program: &str,
+	process: sys::Process,
+	mut output: impl AsyncRead + Unpin,
+) -> ExitStatus {
+	let ended = process.end();
+	tokio::pin!(ended);
+	let mut nowhere = tokio::io::sink();
+	let discarded = tokio::io::copy(&mut output, &mut nowhere);
+	tokio::select! {
+		status = &mut ended => status,
+		result = discarded => {
+			if let Err(e) = result {
+				warn!(program, "discarding the shell's output failed: {e}");
+			}
+			ended.await
+		}
+	}
 }
 
 async fn pump(

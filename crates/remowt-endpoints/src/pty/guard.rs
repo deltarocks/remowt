@@ -1,9 +1,11 @@
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
@@ -16,9 +18,12 @@ use nix::sys::signal::{
 };
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
-use nix::unistd::{Pid, setsid};
+use nix::unistd::{Pid, getpgid, setsid};
 
 const STOPPING: [Signal; 3] = [Signal::SIGTERM, Signal::SIGHUP, Signal::SIGINT];
+const HANG_UP: [Signal; 2] = [Signal::SIGHUP, Signal::SIGCONT];
+const GRACE: Duration = Duration::from_secs(5);
+const TICK: Duration = Duration::from_millis(100);
 
 pub fn guard(tty: RawFd, command: Vec<OsString>) -> ! {
 	match run(tty, command) {
@@ -57,6 +62,9 @@ fn run(tty: RawFd, command: Vec<OsString>) -> io::Result<WaitStatus> {
 	drop(tty);
 
 	let mut status = watch(shell, &signals)?;
+	if let Err(e) = hang_up(shell, &signals, &mut status) {
+		eprintln!("pty-guard: waiting for the shell's processes to end failed: {e}");
+	}
 	end_tree(shell, &mut status);
 	status.ok_or_else(|| io::Error::other("the shell was not reaped"))
 }
@@ -75,6 +83,7 @@ fn spawn_shell(tty: &OwnedFd, program: &OsString, args: &[OsString]) -> io::Resu
 				return Err(io::Error::last_os_error());
 			}
 			signal(Signal::SIGPIPE, SigHandler::SigDfl)?;
+			signal(Signal::SIGHUP, SigHandler::SigDfl)?;
 			sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None)?;
 			Ok(())
 		});
@@ -128,6 +137,55 @@ fn reaped(shell: Pid) -> io::Result<Option<WaitStatus>> {
 			Ok(_) | Err(Errno::EINTR) => {}
 			Err(e) => return Err(e.into()),
 		}
+	}
+}
+
+fn hang_up(shell: Pid, signals: &SignalFd, status: &mut Option<WaitStatus>) -> io::Result<()> {
+	let deadline = Instant::now() + GRACE;
+	let mut told = HashSet::new();
+	let told_group = status.is_none().then_some(shell);
+	if let Some(group) = told_group {
+		for signal in HANG_UP {
+			let _ = killpg(group, signal);
+		}
+	}
+	loop {
+		loop {
+			match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
+				Ok(WaitStatus::StillAlive) => break,
+				Ok(reaped) => {
+					if let Some(pid) = reaped.pid() {
+						told.remove(&pid);
+						if pid == shell {
+							*status = Some(reaped);
+						}
+					}
+				}
+				Err(Errno::EINTR) => {}
+				Err(Errno::ECHILD) => return Ok(()),
+				Err(e) => return Err(e.into()),
+			}
+		}
+		for child in children().unwrap_or_default() {
+			if told.insert(child)
+				&& (told_group.is_none() || getpgid(Some(child)).ok() != told_group)
+			{
+				for signal in HANG_UP {
+					let _ = kill(child, signal);
+				}
+			}
+		}
+		let left = deadline.saturating_duration_since(Instant::now());
+		if left.is_zero() {
+			return Ok(());
+		}
+		let mut fds = [PollFd::new(signals.as_fd(), PollFlags::POLLIN)];
+		let tick = PollTimeout::try_from(left.min(TICK)).map_err(io::Error::other)?;
+		match poll(&mut fds, tick) {
+			Ok(_) | Err(Errno::EINTR) => {}
+			Err(e) => return Err(e.into()),
+		}
+		while signals.read_signal()?.is_some() {}
 	}
 }
 
