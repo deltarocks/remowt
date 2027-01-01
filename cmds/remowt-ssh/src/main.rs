@@ -1,12 +1,10 @@
 use std::borrow::Cow;
 use std::env::VarError;
-use std::io;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
@@ -22,15 +20,18 @@ use remowt_link_shared::generated::remowt::subprocess::EnvVar;
 use remowt_ui_prompt::auto::AutoPrompter;
 use remowt_ui_prompt::bifrost::serve_prompts;
 use remowt_ui_prompt::{PrependSourcePrompter, Prompt, Prompter, Result as PromptResult, Source};
-use tokio::io::unix::AsyncFd;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::AsyncWrite;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::timeout;
 use tracing::{debug, error, info};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
+use self::stdio::{AsyncStdin, AsyncStdout};
+
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+mod stdio;
 
 #[derive(Parser)]
 enum Opts {
@@ -478,138 +479,6 @@ async fn run_shell(conn: &Remowt, escalate: bool, env: Vec<EnvVar>) -> anyhow::R
 	}
 
 	Ok(())
-}
-
-struct AsyncStdin {
-	fd: AsyncFd<RawFd>,
-	original_flags: i32,
-}
-
-impl AsyncStdin {
-	fn new() -> io::Result<Self> {
-		let raw = libc::STDIN_FILENO;
-		// SAFETY: F_GETFL/F_SETFL round-trip on a valid fd.
-		let original_flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
-		if original_flags < 0 {
-			return Err(io::Error::last_os_error());
-		}
-		if unsafe { libc::fcntl(raw, libc::F_SETFL, original_flags | libc::O_NONBLOCK) } < 0 {
-			return Err(io::Error::last_os_error());
-		}
-		Ok(Self {
-			fd: AsyncFd::new(raw)?,
-			original_flags,
-		})
-	}
-}
-
-impl Drop for AsyncStdin {
-	fn drop(&mut self) {
-		// SAFETY: restoring the flags we saved on a valid fd.
-		unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, self.original_flags) };
-	}
-}
-
-impl AsyncRead for AsyncStdin {
-	fn poll_read(
-		self: Pin<&mut Self>,
-		cx: &mut Context<'_>,
-		buf: &mut ReadBuf<'_>,
-	) -> Poll<io::Result<()>> {
-		let this = self.get_mut();
-		loop {
-			let mut guard = match this.fd.poll_read_ready(cx) {
-				Poll::Ready(Ok(g)) => g,
-				Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-				Poll::Pending => return Poll::Pending,
-			};
-			let unfilled = buf.initialize_unfilled();
-			let res = guard.try_io(|inner| {
-				let fd = *inner.get_ref();
-				// SAFETY: writing into `unfilled`'s own backing storage.
-				let n = unsafe { libc::read(fd, unfilled.as_mut_ptr().cast(), unfilled.len()) };
-				if n < 0 {
-					Err(io::Error::last_os_error())
-				} else {
-					Ok(n as usize)
-				}
-			});
-			match res {
-				Ok(Ok(n)) => {
-					buf.advance(n);
-					return Poll::Ready(Ok(()));
-				}
-				Ok(Err(e)) => return Poll::Ready(Err(e)),
-				Err(_would_block) => continue,
-			}
-		}
-	}
-}
-
-struct AsyncStdout {
-	fd: AsyncFd<RawFd>,
-	original_flags: i32,
-}
-
-impl AsyncStdout {
-	fn new() -> io::Result<Self> {
-		let raw = libc::STDOUT_FILENO;
-		let original_flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
-		if original_flags < 0 {
-			return Err(io::Error::last_os_error());
-		}
-		if unsafe { libc::fcntl(raw, libc::F_SETFL, original_flags | libc::O_NONBLOCK) } < 0 {
-			return Err(io::Error::last_os_error());
-		}
-		match AsyncFd::new(raw) {
-			Ok(fd) => Ok(Self { fd, original_flags }),
-			Err(e) => {
-				unsafe { libc::fcntl(raw, libc::F_SETFL, original_flags) };
-				Err(e)
-			}
-		}
-	}
-}
-
-impl Drop for AsyncStdout {
-	fn drop(&mut self) {
-		unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFL, self.original_flags) };
-	}
-}
-
-impl AsyncWrite for AsyncStdout {
-	fn poll_write(
-		self: Pin<&mut Self>,
-		cx: &mut Context<'_>,
-		buf: &[u8],
-	) -> Poll<io::Result<usize>> {
-		let this = self.get_mut();
-		loop {
-			let mut guard = match this.fd.poll_write_ready(cx) {
-				Poll::Ready(Ok(g)) => g,
-				Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-				Poll::Pending => return Poll::Pending,
-			};
-			let res = guard.try_io(|inner| {
-				let n = unsafe { libc::write(*inner.get_ref(), buf.as_ptr().cast(), buf.len()) };
-				if n < 0 {
-					Err(io::Error::last_os_error())
-				} else {
-					Ok(n as usize)
-				}
-			});
-			match res {
-				Ok(r) => return Poll::Ready(r),
-				Err(_would_block) => continue,
-			}
-		}
-	}
-	fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		Poll::Ready(Ok(()))
-	}
-	fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		Poll::Ready(Ok(()))
-	}
 }
 
 fn term_size() -> Option<(u16, u16)> {
