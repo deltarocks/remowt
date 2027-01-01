@@ -49,6 +49,10 @@ use wayland_protocols_misc::server_decoration::client::{
 	org_kde_kwin_server_decoration_manager::OrgKdeKwinServerDecorationManager,
 };
 
+use wayland_protocols::xdg::toplevel_icon::v1::client::{
+	xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1, xdg_toplevel_icon_v1::XdgToplevelIconV1,
+};
+
 use crate::display::{Compositor, STEP};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -56,6 +60,13 @@ pub enum Asks {
 	Nothing,
 	Xdg,
 	Kde { own: bool },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Frees {
+	IconThenBuffers,
+	BuffersThenIcon,
+	BuffersBeforeSetting,
 }
 
 pub const OWN_SIZE: (i32, i32) = (200, 150);
@@ -97,7 +108,9 @@ pub struct App {
 	pointer: WlPointer,
 	constraints: ZwpPointerConstraintsV1,
 	connection: Connection,
-	_keep: (XdgToplevel, WlKeyboard, ZwpRelativePointerV1, WlDataDevice),
+	toplevel: XdgToplevel,
+	icons: Option<XdgToplevelIconManagerV1>,
+	_keep: (WlKeyboard, ZwpRelativePointerV1, WlDataDevice),
 }
 
 impl App {
@@ -118,7 +131,10 @@ impl App {
 
 	pub fn open_asking(compositor: &Compositor, asks: Asks) -> Self {
 		let path = compositor.dir.path().join(&compositor.display);
-		let stream = UnixStream::connect(path).expect("connected");
+		Self::over(UnixStream::connect(path).expect("connected"), asks)
+	}
+
+	pub fn over(stream: UnixStream, asks: Asks) -> Self {
 		let connection = Connection::from_socket(stream).expect("wayland");
 		let (globals, queue) = registry_queue_init::<State>(&connection).expect("globals");
 		let qh = queue.handle();
@@ -160,8 +176,9 @@ impl App {
 			xdg,
 			constraints: globals.bind(&qh, 1..=1, ()).expect("constraints"),
 			connection,
+			toplevel,
+			icons: globals.bind(&qh, 1..=1, ()).ok(),
 			_keep: (
-				toplevel,
 				seat.get_keyboard(&qh, ()),
 				relative.get_relative_pointer(&pointer, &qh, ()),
 				clipboards.get_data_device(&seat, &qh, ()),
@@ -171,15 +188,58 @@ impl App {
 		}
 	}
 
-	fn buffer(&self, (width, height): (i32, i32)) -> WlBuffer {
-		let bytes = vec![0xc0; (width * height * 4) as usize];
+	pub fn set_app_id(&self, app_id: &str) {
+		self.toplevel.set_app_id(app_id.to_owned());
+	}
+
+	pub fn set_icon(&self, sides: &[(i32, [u8; 4])], frees: Frees) {
+		let qh = self.queue.handle();
+		let manager = self.icons.as_ref().expect("icons");
+		let icon = manager.create_icon(&qh, ());
+		let buffers: Vec<WlBuffer> = sides
+			.iter()
+			.map(|(side, bgra)| self.painted((*side, *side), *bgra, Format::Argb8888))
+			.collect();
+		for buffer in &buffers {
+			icon.add_buffer(buffer, 1);
+		}
+		if frees == Frees::BuffersBeforeSetting {
+			buffers.iter().for_each(WlBuffer::destroy);
+		}
+		manager.set_icon(&self.toplevel, Some(&icon));
+		match frees {
+			Frees::IconThenBuffers => {
+				icon.destroy();
+				buffers.iter().for_each(WlBuffer::destroy);
+			}
+			Frees::BuffersThenIcon => {
+				buffers.iter().for_each(WlBuffer::destroy);
+				icon.destroy();
+			}
+			Frees::BuffersBeforeSetting => icon.destroy(),
+		}
+		self.surface.commit();
+	}
+
+	pub fn unset_icon(&self) {
+		let manager = self.icons.as_ref().expect("icons");
+		manager.set_icon(&self.toplevel, None);
+		self.surface.commit();
+	}
+
+	fn buffer(&self, size: (i32, i32)) -> WlBuffer {
+		self.painted(size, [0xc0; 4], Format::Xrgb8888)
+	}
+
+	fn painted(&self, (width, height): (i32, i32), pixel: [u8; 4], format: Format) -> WlBuffer {
+		let bytes = pixel.repeat((width * height) as usize);
 		let file = std::fs::File::from(memfd_create("app", MFdFlags::empty()).expect("memfd"));
 		file.write_all_at(&bytes, 0).expect("painted");
 		let qh = self.queue.handle();
 		let pool = self
 			.shm
 			.create_pool(file.as_fd(), bytes.len() as i32, &qh, ());
-		pool.create_buffer(0, width, height, width * 4, Format::Xrgb8888, &qh, ())
+		pool.create_buffer(0, width, height, width * 4, format, &qh, ())
 	}
 
 	pub fn step(&mut self) {
@@ -291,6 +351,8 @@ impl App {
 }
 
 delegate_noop!(State: ignore WlCompositor);
+delegate_noop!(State: ignore XdgToplevelIconManagerV1);
+delegate_noop!(State: ignore XdgToplevelIconV1);
 delegate_noop!(State: ignore WlSurface);
 delegate_noop!(State: ignore WlBuffer);
 delegate_noop!(State: ignore WlShm);

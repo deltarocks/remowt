@@ -323,7 +323,7 @@ impl State {
 	fn event(&mut self, event: Event) -> anyhow::Result<()> {
 		match event {
 			Event::Hello(_) | Event::Frame(_) | Event::Leads(_) | Event::PopupPlaced(_) => {}
-			Event::Decorations(_) => {}
+			Event::Decorations(_) | Event::Icon(_) => {}
 			Event::PointerMode(mode) => self.pointer_mode(&mode),
 			Event::Toplevel(toplevel) => self.toplevel(&toplevel),
 			Event::Popup(popup) => self.popup(&popup),

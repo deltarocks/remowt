@@ -14,6 +14,7 @@ use remowt_link_shared::window::{
 };
 
 #[path = "display/app.rs"]
+#[allow(dead_code)]
 mod app;
 #[allow(dead_code)]
 mod display;

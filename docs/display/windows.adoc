@@ -212,6 +212,14 @@ popups. A viewer that never sends it shows all of them, also new ones. Sent befo
 Title bars:: `decorations` from a viewer sets the mode of a window, or without an `id` of
 all. The compositor sends `decorations` for each new toplevel and after each change:
 the mode, and with `own` whether the application draws a title bar, as far as it is known.
+Icons:: Since version 6, `icon` follows each `toplevel` as soon as the compositor has
+looked for the icon of the window, and comes again when that changes. It holds a PNG or
+SVG file of at most 256 KiB, or no image when there is none. It is what the application
+set with `xdg-toplevel-icon`, or the one of its `.desktop` file, or else one named as its
+app id. Files are looked for in the environment and the file system of the
+application's process, so those of a flake or a sandbox are found. Of several sizes the closest to 64 pixels is sent. The host chooses
+the content, so show an SVG only as an image, never as part of a page. `remowt-viewer`
+doesn't show icons.
 Role:: The agent sends `role` before the viewer's `hello`. Later ones change the role,
 so that whoever passes on the messages of a viewer that isn't trusted has to drop
 those that come from it.

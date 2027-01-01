@@ -1,12 +1,13 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use remowt_link_shared::clipboard::Transfers;
 use remowt_link_shared::window::{
-	Configure, Cursor as WireCursor, DecorationMode, Decorations, Event, Lead, Locks, MAX_VIDEOS,
-	Placed, PointerMode, Popup, Rect as WireRect, Role, SHARED_SINCE, Size as WireSize, Toplevel,
-	Wish, WishFor,
+	Configure, Cursor as WireCursor, DecorationMode, Decorations, Event, ICONS_SINCE, Icon,
+	Image as WireImage, Lead, Locks, MAX_VIDEOS, Placed, PointerMode, Popup, Rect as WireRect,
+	Role, SHARED_SINCE, Size as WireSize, Toplevel, Wish, WishFor,
 };
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
@@ -22,6 +23,7 @@ use smithay::output::{Output, Scale as OutputScale};
 use smithay::reexports::pixman::Image;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as Xdg;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::{DisplayHandle, Resource as _};
 use smithay::utils::{Logical, Physical, Point, Rectangle, Size, Transform};
 use smithay::wayland::compositor::{
 	TraversalAction, get_parent, send_surface_state, with_states, with_surface_tree_downward,
@@ -33,11 +35,13 @@ use smithay::wayland::shell::xdg::{
 use tracing::{debug, error};
 
 use crate::decorations::Asked;
+use crate::icons::{Finder, Found, Wanted};
 use crate::link::{Drawing, Joined, LinkId, ToLink, VideoPart};
 use crate::motion::{Motion, Plan};
 use crate::renderer::CpuRenderer;
 use crate::rfb::{Cursor, Rect};
 use crate::state::State;
+use crate::toplevel_icon::Own;
 
 pub const MAX_SIDE: i32 = 16384;
 const MAX_DAMAGE: usize = 24;
@@ -78,9 +82,24 @@ pub struct View {
 	pub decorations: DecorationMode,
 	pub asked: Asked,
 	pub told: Option<Decorations>,
+	icon: ViewIcon,
+}
+
+#[derive(Default)]
+struct ViewIcon {
+	committed: Arc<Own>,
+	pending: Option<Arc<Own>>,
+	wanted: Option<Arc<Wanted>>,
+	settled: bool,
+	found: Option<Option<WireImage>>,
 }
 
 impl View {
+	fn icon_event(&self) -> Option<Event> {
+		let image = self.icon.found.clone()?;
+		Some(Event::Icon(Icon { id: self.id, image }))
+	}
+
 	pub fn is_announced(&self) -> bool {
 		self.announced
 	}
@@ -196,6 +215,7 @@ impl Link {
 			| Event::PopupPlaced(_)
 			| Event::PointerMode(_)
 			| Event::Decorations(_) => SHARED_SINCE,
+			Event::Icon(_) => ICONS_SINCE,
 			_ => 0,
 		};
 		if self.version >= since {
@@ -268,10 +288,11 @@ pub struct Windows {
 	pub pointer_mode: Option<(LinkId, u32, PointerMode)>,
 	pub keymap: Option<String>,
 	pub decorations: DecorationMode,
+	icons: Finder,
 }
 
 impl Windows {
-	pub fn new() -> Self {
+	pub fn new(icons: Finder) -> Self {
 		Self {
 			links: Vec::new(),
 			next: 1,
@@ -283,6 +304,7 @@ impl Windows {
 			pointer_mode: None,
 			keymap: None,
 			decorations: DecorationMode::None,
+			icons,
 		}
 	}
 
@@ -421,6 +443,7 @@ impl Windows {
 			decorations: self.decorations.clone(),
 			asked: Asked::default(),
 			told: None,
+			icon: ViewIcon::default(),
 		});
 	}
 
@@ -584,7 +607,82 @@ impl Windows {
 			link.shown.entry(id).or_default().show(visible, None);
 			link.event(Event::Toplevel(described.clone()));
 		}
+		if let Some(event) = self.view(id).filter(|_| new).and_then(View::icon_event) {
+			self.event(event);
+		}
 		new.then_some(id)
+	}
+
+	pub fn set_icon(&mut self, surface: &WlSurface, own: Arc<Own>) {
+		if let Some(view) = self.views.iter_mut().find(|v| v.surface == *surface) {
+			view.icon.pending = Some(own);
+		}
+	}
+
+	fn commit_icon(&mut self, surface: &WlSurface) {
+		if let Some(view) = self.views.iter_mut().find(|v| v.surface == *surface)
+			&& let Some(own) = view.icon.pending.take()
+		{
+			view.icon.committed = own;
+		}
+	}
+
+	pub fn find_icon(&mut self, surface: &WlSurface, display: &DisplayHandle) {
+		let Some(at) = self.views.iter().position(|v| v.surface == *surface) else {
+			return;
+		};
+		let view = &mut self.views[at];
+		let Some(app_id) = view.described.as_ref().map(|d| d.app_id.clone()) else {
+			return;
+		};
+		let client = surface.client();
+		let wanted = Wanted {
+			pid: client
+				.as_ref()
+				.and_then(|client| client.get_credentials(display).ok())
+				.map(|credentials| credentials.pid),
+			client: client.map(|client| client.id()),
+			app_id,
+			own: view.icon.committed.clone(),
+		};
+		if view.icon.wanted.as_deref() == Some(&wanted) {
+			return;
+		}
+		let wanted = Arc::new(wanted);
+		view.icon.wanted = Some(wanted.clone());
+		view.icon.settled = false;
+		let window = view.id;
+		let known = self.views.iter().find_map(|other| {
+			let same = other.icon.settled && other.icon.wanted.as_ref() == Some(&wanted);
+			other.icon.found.clone().filter(|_| same)
+		});
+		match known {
+			Some(image) => self.found_icon(Found {
+				window,
+				wanted,
+				image,
+			}),
+			None => {
+				let _ = self.icons.send((window, wanted));
+			}
+		}
+	}
+
+	pub fn found_icon(&mut self, found: Found) {
+		let Some(view) = self.view_mut(found.window) else {
+			return;
+		};
+		if view.icon.wanted.as_ref() != Some(&found.wanted) {
+			return;
+		}
+		view.icon.settled = true;
+		if view.icon.found.as_ref() == Some(&found.image) {
+			return;
+		}
+		view.icon.found = Some(found.image);
+		if let Some(event) = view.icon_event().filter(|_| view.announced) {
+			self.event(event);
+		}
 	}
 
 	fn popup_committed(&mut self, surface: &WlSurface) -> bool {
@@ -652,6 +750,7 @@ impl Windows {
 		}
 		for view in self.views.iter().filter(|v| v.announced) {
 			events.extend(view.told.clone().map(Event::Decorations));
+			events.extend(view.icon_event());
 			if let Some(popup) = &view.popup
 				&& let Some(described) = self.describe_popup(view.id, &popup.surface, popup.grab)
 			{
@@ -913,6 +1012,10 @@ impl State {
 			.and_then(|window| window.toplevel().cloned());
 		if let Some(toplevel) = toplevel {
 			self.describe(&toplevel);
+			if let Some(windows) = &mut self.windows {
+				windows.commit_icon(surface);
+				windows.find_icon(surface, &self.display);
+			}
 			if !toplevel.is_initial_configure_sent() {
 				return;
 			}

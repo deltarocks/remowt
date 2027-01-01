@@ -40,9 +40,11 @@ use smithay::wayland::viewporter::ViewporterState;
 use tracing::{error, info, warn};
 
 use crate::gpu::Gpu;
+use crate::icons::Finder;
 use crate::keymap::{add_keyboard, keymap_text};
 use crate::renderer::CpuRenderer;
 use crate::rfb::{Cursor, Rect, ToViewer, Update, ViewerId};
+use crate::toplevel_icon;
 use crate::windows::Windows;
 
 const FRAME: Duration = Duration::from_millis(16);
@@ -116,9 +118,10 @@ impl State {
 	pub fn new(
 		handle: LoopHandle<'static, State>,
 		size: (u16, u16),
-		windows: bool,
+		icons: Option<Finder>,
 		gpu: &Gpu,
 	) -> anyhow::Result<Self> {
+		let windows = icons.is_some();
 		let display: Display<State> = Display::new()?;
 		let dh = display.handle();
 
@@ -189,6 +192,9 @@ impl State {
 		}
 		let framebuffer = renderer.create_buffer(Fourcc::Xrgb8888, (width, height).into())?;
 
+		if windows {
+			toplevel_icon::offer(&dh);
+		}
 		let decorated_here = Arc::new(AtomicBool::new(windows));
 		let mut state = Self {
 			handle,
@@ -226,7 +232,7 @@ impl State {
 			drawn: None,
 			next_frame: None,
 			viewers: HashMap::new(),
-			windows: windows.then(Windows::new),
+			windows: icons.map(Windows::new),
 			cursor: Arc::new(Cursor::arrow()),
 			cursor_surface: None,
 			size,

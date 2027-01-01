@@ -1012,6 +1012,20 @@ namespace(remowt) {
 			field(mode) => DecorationMode;
 		};
 
+		def(Image) {
+			export;
+		} => container {
+			field(mime_type) => text;
+			field(data) => bytes;
+		};
+
+		def(Icon) {
+			export;
+		} => container {
+			field(id) => u32be;
+			field(image) => option => Image;
+		};
+
 		def(Event) {
 			export;
 		} => union(Tag: u8) {
@@ -1048,6 +1062,8 @@ namespace(remowt) {
 			variant(pointer_mode, match: 15) => PointerModeOf;
 
 			variant(decorations, match: 16) => Decorations;
+
+			variant(icon, match: 17) => Icon;
 		};
 
 		def(Configure) {

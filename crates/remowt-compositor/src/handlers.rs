@@ -369,6 +369,9 @@ impl XdgShellHandler for State {
 
 	fn app_id_changed(&mut self, surface: ToplevelSurface) {
 		self.redescribe(&surface);
+		if let Some(windows) = &mut self.windows {
+			windows.find_icon(surface.wl_surface(), &self.display);
+		}
 	}
 
 	fn parent_changed(&mut self, surface: ToplevelSurface) {

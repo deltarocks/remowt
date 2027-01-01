@@ -16,6 +16,7 @@ mod constraint;
 mod decorations;
 mod gpu;
 mod handlers;
+mod icons;
 mod input;
 mod keymap;
 mod link;
@@ -26,6 +27,7 @@ mod sharing;
 mod socket;
 mod state;
 mod stream;
+mod toplevel_icon;
 mod windows;
 
 #[derive(clap::Args)]
@@ -99,12 +101,18 @@ fn own_runtime_directory(opts: &Opts) -> Option<PathBuf> {
 pub fn run(opts: &Opts) -> anyhow::Result<()> {
 	let own_directory = own_runtime_directory(opts);
 	let mut event_loop: EventLoop<State> = EventLoop::try_new()?;
-	let mut state = State::new(
-		event_loop.handle(),
-		opts.size,
-		opts.windows.is_some(),
-		&opts.gpu,
-	)?;
+	let icons = if opts.windows.is_some() {
+		let (events, found) = channel();
+		watch(&event_loop, found, |state, found| {
+			if let Some(windows) = &mut state.windows {
+				windows.found_icon(found);
+			}
+		})?;
+		Some(icons::start(events))
+	} else {
+		None
+	};
+	let mut state = State::new(event_loop.handle(), opts.size, icons, &opts.gpu)?;
 
 	let _socket = if let Some(path) = &opts.windows {
 		let (events, from_links) = channel();
