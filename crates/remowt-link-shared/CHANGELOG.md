@@ -2,6 +2,12 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.5.1] 2027-01-02
+
+### Added features
+
+- Shell sessions that outlive the agent
+
 ## [v0.5.0] 2027-01-01
 
 ### Breaking changes

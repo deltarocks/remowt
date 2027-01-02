@@ -2,6 +2,20 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.5.1] 2027-01-02
+
+### Added features
+
+- Shell sessions that outlive the agent
+
+### Dependencies
+
+- Updated `remowt-compositor` to 0.2.9
+- Updated `remowt-endpoints` to 0.4.1
+- Updated `remowt-link-shared` to 0.5.1
+- Updated `remowt-plugin` to 0.2.10
+- Updated `remowt-ui-prompt` to 0.3.5
+
 ## [v0.5.0] 2027-01-01
 
 ### Breaking changes
