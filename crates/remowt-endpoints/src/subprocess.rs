@@ -503,14 +503,14 @@ fn die_with_agent(cmd: &mut Command) {
 	unsafe {
 		cmd.pre_exec(move || {
 			nix::unistd::setpgid(Pid::from_raw(0), Pid::from_raw(0))?;
-			#[cfg(target_os = "linux")]
+			#[cfg(any(target_os = "linux", target_os = "android"))]
 			{
 				nix::sys::prctl::set_pdeathsig(Signal::SIGKILL)?;
 				if nix::unistd::getppid().as_raw() as u32 != agent {
 					return Err(std::io::Error::other("the agent is gone"));
 				}
 			}
-			#[cfg(not(target_os = "linux"))]
+			#[cfg(not(any(target_os = "linux", target_os = "android")))]
 			let _ = agent;
 			Ok(())
 		});

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, Write as _};
+use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -7,30 +7,20 @@ use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
 use nix::sys::prctl::set_pdeathsig;
-use nix::sys::signal::{Signal, killpg};
-use nix::unistd::{Pid, dup2_stderr, getpgrp, getppid, getuid, setsid};
-use remowt_link_shared::gateway;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use nix::sys::signal::Signal;
+use nix::unistd::{Pid, dup2_stderr, getppid, getuid, setsid};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use tracing::{debug, warn};
-use zbus::{Connection, OwnedObjectPath, Variant};
 
-use super::place::{Mode, Place, Running, Spec};
+use super::spec::{Mode, Running, Spec};
+use crate::supervised::place::Place;
+use crate::supervised::{Report, connection, end_leftovers, own_scope, report, told};
 
 const STEP: Duration = Duration::from_secs(10);
 const LOG_TAIL: usize = 5;
-pub const OF_THE_AGENT: [&str; 6] = [
-	"SUDO_ASKPASS",
-	"SSH_ASKPASS",
-	"SSH_ASKPASS_REQUIRE",
-	"EDITOR",
-	"VISUAL",
-	gateway::SOCKET_ENV,
-];
 const NOT_PASSED: [&str; 8] = [
 	"DISPLAY",
 	"WAYLAND_DISPLAY",
@@ -74,13 +64,6 @@ const BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bu
 "#;
 const SYSTEM_PATHS: [&str; 3] = ["/run/current-system/sw/bin", "/usr/bin", "/bin"];
 
-#[derive(Serialize, Deserialize)]
-pub enum Report<T = Running> {
-	Ready(Box<T>),
-	Taken,
-	Failed(String),
-}
-
 struct Session {
 	compositor: Child,
 	bus: Child,
@@ -93,10 +76,6 @@ pub async fn supervise(base: PathBuf) -> anyhow::Result<()> {
 		return Err(e);
 	}
 	Ok(())
-}
-
-pub fn told<T: DeserializeOwned>() -> anyhow::Result<T> {
-	Ok(serde_json::from_reader(io::stdin())?)
 }
 
 async fn hold(base: PathBuf) -> anyhow::Result<()> {
@@ -138,12 +117,6 @@ async fn hold(base: PathBuf) -> anyhow::Result<()> {
 	result
 }
 
-pub fn report(report: &Report<impl Serialize>) {
-	let line = serde_json::to_string(report).expect("a report is plain data");
-	let mut out = io::stdout();
-	let _ = writeln!(out, "{line}").and_then(|()| out.flush());
-}
-
 async fn start(place: &Place, spec: Spec, unit: Option<String>) -> anyhow::Result<Session> {
 	let keyboard = &spec.keyboard;
 	let layout = [
@@ -162,7 +135,7 @@ async fn start(place: &Place, spec: Spec, unit: Option<String>) -> anyhow::Resul
 			Mode::Vnc => "--vnc",
 			Mode::Windows => "--windows",
 		})
-		.arg(place.viewers(spec.mode))
+		.arg(spec.mode.viewers(place))
 		.env("XDG_RUNTIME_DIR", place.dir());
 	for (key, value) in layout {
 		match value {
@@ -276,80 +249,6 @@ pub fn escaped(path: &Path) -> String {
 			other => format!("%{other:02x}"),
 		})
 		.collect()
-}
-
-async fn connection(address: &str) -> anyhow::Result<Connection> {
-	let bus = zbus::connection::Builder::address(address).build().await?;
-	Ok(bus)
-}
-
-async fn user_systemd(
-	method: &str,
-	body: &(impl Serialize + zbus::DynamicType),
-) -> anyhow::Result<()> {
-	let address = format!("unix:path=/run/user/{}/bus", getuid());
-	let call = async {
-		let bus = connection(&address).await?;
-		let answer = bus
-			.call_method(
-				Some("org.freedesktop.systemd1"),
-				"/org/freedesktop/systemd1",
-				Some("org.freedesktop.systemd1.Manager"),
-				method,
-				body,
-			)
-			.await?;
-		answer.body().deserialize::<OwnedObjectPath>()?;
-		anyhow::Ok(())
-	};
-	timeout(STEP, call).await?
-}
-
-pub async fn own_scope(kind: &str, name: &str) -> Option<String> {
-	if !Path::new("/run/systemd/system").is_dir() {
-		return None;
-	}
-	let pid = std::process::id();
-	let unit = format!("remowt-{kind}-{name}-{pid}.scope");
-	match enter_scope(kind, &unit, pid).await {
-		Ok(()) => Some(unit),
-		Err(e) => {
-			warn!("no scope of its own, the session ends with the agent's unit: {e:#}");
-			None
-		}
-	}
-}
-
-async fn enter_scope(kind: &str, unit: &str, pid: u32) -> anyhow::Result<()> {
-	let properties = vec![
-		("PIDs", Variant::from(vec![pid])),
-		(
-			"Description",
-			Variant::from(format!("remowt {kind} session")),
-		),
-		("CollectMode", Variant::from("inactive-or-failed")),
-	];
-	let others: Vec<(&str, Vec<(&str, Variant<'_>)>)> = Vec::new();
-	user_systemd("StartTransientUnit", &(unit, "fail", properties, others)).await?;
-	timeout(STEP, async {
-		loop {
-			if std::fs::read_to_string("/proc/self/cgroup")?.contains(unit) {
-				return anyhow::Ok(());
-			}
-			sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.context("waiting for the scope")?
-}
-
-pub async fn end_leftovers(unit: Option<&str>) {
-	let _ = killpg(getpgrp(), Signal::SIGTERM);
-	if let Some(unit) = unit
-		&& let Err(e) = user_systemd("StopUnit", &(unit, "replace")).await
-	{
-		warn!("stopping {unit} failed: {e:#}");
-	}
 }
 
 #[cfg(test)]

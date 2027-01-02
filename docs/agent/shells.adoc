@@ -3,7 +3,8 @@
 :description: Opening interactive shells with remowt::pty, resizing and waiting for them, and how everything they started ends with them
 
 `remowt::pty` runs a program in a terminal on the agent's machine and connects
-the terminal to a pipe. It is served on Linux and Windows.
+the terminal to a pipe. It is served on Linux, Android and Windows. What is said
+about Linux here is the same on Android.
 
 * `open_shell(tunnel, term, cols, rows)` opens the default shell in the home
   directory.

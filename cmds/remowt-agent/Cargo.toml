@@ -29,9 +29,12 @@ uuid = { workspace = true, features = ["v4"] }
 zbus = { workspace = true, features = ["tokio"] }
 zbus_polkit = { workspace = true, features = ["tokio"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+nix = { workspace = true, features = ["process", "signal"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 camino.workspace = true
-nix = { workspace = true, features = ["process", "signal", "socket", "uio"] }
+nix = { workspace = true, features = ["socket", "uio"] }
 remowt-compositor.workspace = true
 tokio-vsock.workspace = true
 

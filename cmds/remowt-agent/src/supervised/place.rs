@@ -8,66 +8,14 @@ use nix::fcntl::{FcntlArg, fcntl};
 use nix::libc;
 use nix::unistd::{Pid, getuid};
 use remowt_link_shared::socket;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 
 const LOCK: &str = ".lock";
 const MAX_NAME: usize = 64;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Keyboard {
-	pub rules: Option<String>,
-	pub model: Option<String>,
-	pub layout: Option<String>,
-	pub variant: Option<String>,
-	pub options: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Mode {
-	#[default]
-	Vnc,
-	Windows,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Spec {
-	pub name: String,
-	#[serde(default)]
-	pub mode: Mode,
-	pub width: u16,
-	pub height: u16,
-	pub keyboard: Keyboard,
-	pub gpu: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Running {
-	pub pid: i32,
-	pub spec: Spec,
-	pub display: PathBuf,
-	pub bus: String,
-	pub unit: Option<String>,
-}
-
 pub trait Held: Serialize + DeserializeOwned {
 	fn pid(&self) -> i32;
-}
-
-impl Held for Running {
-	fn pid(&self) -> i32 {
-		self.pid
-	}
-}
-
-impl Running {
-	pub fn env(&self) -> [(&'static str, String); 3] {
-		[
-			("WAYLAND_DISPLAY", self.display.display().to_string()),
-			("XDG_SESSION_TYPE", "wayland".to_owned()),
-			("DBUS_SESSION_BUS_ADDRESS", self.bus.clone()),
-		]
-	}
 }
 
 pub fn base(kind: &str) -> io::Result<PathBuf> {
@@ -79,7 +27,7 @@ pub fn base(kind: &str) -> io::Result<PathBuf> {
 		.find(|dir| dir.is_absolute() && dir.is_dir());
 	let base = match runtime {
 		Some(dir) => dir.join(format!("remowt-{kind}")),
-		None => PathBuf::from(format!("/tmp/remowt-{kind}-{uid}")),
+		None => socket::shared_tmp().join(format!("remowt-{kind}-{uid}")),
 	};
 	match private_dir(&base) {
 		Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
@@ -153,13 +101,7 @@ impl Place {
 		self.base.join(format!("{}.d", self.name))
 	}
 
-	pub fn viewers(&self, mode: Mode) -> PathBuf {
-		self.dir().join(match mode {
-			Mode::Vnc => "vnc",
-			Mode::Windows => "windows",
-		})
-	}
-
+	#[cfg(target_os = "linux")]
 	pub fn bus(&self) -> PathBuf {
 		self.dir().join("bus")
 	}

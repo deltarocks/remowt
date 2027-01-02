@@ -17,9 +17,10 @@ use tokio::time::sleep;
 use tracing::{debug, warn};
 
 use super::{AGENT_SOCKET, FromAgent, KIND, PROGRAMS, RELAY, ToAgent};
-use crate::compositor::START;
-use crate::compositor::place::{Held, Place};
-use crate::compositor::supervisor::{Report, child, end_leftovers, own_scope, report, told};
+use crate::compositor::supervisor::child;
+use crate::supervised::START;
+use crate::supervised::place::{Held, Place};
+use crate::supervised::{Report, end_leftovers, own_scope, report, told};
 
 const AGENT_LIMIT: Duration = Duration::from_secs(2);
 

@@ -9,6 +9,8 @@ use camino::Utf8PathBuf;
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use nix::libc;
 use nix::pty::{OpenptyResult, Winsize, openpty};
+use nix::sys::termios::tcgetsid;
+use nix::unistd::{Pid, tcgetpgrp};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 use tokio::process::{Child, ChildStdin};
@@ -49,12 +51,8 @@ impl Resizer {
 	}
 
 	pub fn foreground(&self) -> Foreground {
-		let asked = |request| {
-			let mut pid: libc::pid_t = 0;
-			let rc = unsafe { libc::ioctl(self.0.as_raw_fd(), request, &mut pid) };
-			(rc == 0 && pid > 0).then_some(pid)
-		};
-		let pids = [asked(libc::TIOCGPGRP as _), asked(libc::TIOCGSID as _)];
+		let pids = [tcgetpgrp(&self.0), tcgetsid(&self.0)]
+			.map(|pid| pid.ok().map(Pid::as_raw).filter(|pid| *pid > 0));
 		let first = |of: fn(i32) -> Option<String>| pids.into_iter().flatten().find_map(of);
 		Foreground {
 			program: first(program),

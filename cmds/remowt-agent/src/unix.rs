@@ -16,7 +16,9 @@ use remowt_link_shared::link::{self, KeyPair, PublicKey, Responder, key_to_hex};
 use remowt_link_shared::port::watched_port;
 use remowt_link_shared::{Address, BifConfig, gateway, socket};
 use remowt_polkit_shared::{Identity, PidDisplay};
-use remowt_ui_prompt::bifrost::{PromptEndpointsClient, serve_prompts};
+#[cfg(target_os = "linux")]
+use remowt_ui_prompt::bifrost::PromptEndpointsClient;
+use remowt_ui_prompt::bifrost::serve_prompts;
 use remowt_ui_prompt::desktop::DesktopPrompter;
 use remowt_ui_prompt::{Detail, PrependSourcePrompter, Prompt, Prompter, Source};
 use tempfile::TempDir;
@@ -26,7 +28,9 @@ use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
-use zbus::{Connection, OwnedObjectPath, interface};
+#[cfg(target_os = "linux")]
+use zbus::OwnedObjectPath;
+use zbus::{Connection, interface};
 use zbus_polkit::policykit1::Subject;
 
 use crate::helper::{Helper, SocketHelper, SuidHelper};
@@ -178,6 +182,7 @@ where
 			let helper = self.helper.clone();
 			let prompter = self.prompter.clone();
 			let cookie = cookie.clone();
+			#[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
 			let mut source = vec![Source(Cow::Borrowed("polkit agent"))];
 			#[cfg(target_os = "linux")]
 			if let Some(session) = &self.session {

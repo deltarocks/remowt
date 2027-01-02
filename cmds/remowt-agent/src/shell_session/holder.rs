@@ -21,8 +21,8 @@ use tracing::{debug, info, warn};
 use super::log::{Log, Next};
 use super::wire::{self, Front, Hello};
 use super::{KIND, SOCKET};
-use crate::compositor::place::{Held, Place};
-use crate::compositor::supervisor::{Report, end_leftovers, own_scope, report, told};
+use crate::supervised::place::{Held, Place};
+use crate::supervised::{Report, end_leftovers, own_scope, report, told};
 
 const LAST_WORDS: Duration = Duration::from_secs(5);
 const STEP: Duration = Duration::from_secs(10);

@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use bifrostlink::Rpc;
 use clap::Parser;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 use remowt_endpoints::pty::Pty;
 use remowt_endpoints::{
 	ChildEnv,
@@ -21,9 +21,9 @@ use remowt_endpoints::{nix_daemon::NixDaemon, systemd::Systemd};
 use remowt_link_shared::generated::remowt::compositor::service::Server as _;
 #[cfg(target_os = "linux")]
 use remowt_link_shared::generated::remowt::elevation::service::Server as _;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 use remowt_link_shared::generated::remowt::pty::service::Server as _;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use remowt_link_shared::generated::remowt::shell_session::service::Server as _;
 #[cfg(target_os = "linux")]
 use remowt_link_shared::generated::remowt::system_bus::service::Server as _;
@@ -66,8 +66,10 @@ mod share;
 mod share_layout;
 #[cfg(any(windows, test))]
 mod share_watch;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod shell_session;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod supervised;
 #[cfg(target_os = "linux")]
 mod system_bus;
 #[cfg(unix)]
@@ -152,13 +154,13 @@ enum Opts {
 	#[cfg(target_os = "linux")]
 	#[command(name = system_bus::SUPERVISOR, hide = true)]
 	SystemBusSession { base: PathBuf },
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	#[command(name = shell_session::HOLDER, hide = true)]
 	ShellSession { base: PathBuf },
 	#[cfg(target_os = "linux")]
 	#[command(name = system_bus::RELAY, hide = true)]
 	SystemBusRelay { bus: PathBuf },
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	#[command(name = remowt_endpoints::pty::GUARD, hide = true)]
 	PtyGuard {
 		tty: i32,
@@ -309,11 +311,11 @@ fn main() -> anyhow::Result<()> {
 		Opts::CompositorSession { base } => runtime.block_on(compositor::supervise(base)),
 		#[cfg(target_os = "linux")]
 		Opts::SystemBusSession { base } => runtime.block_on(system_bus::supervise(base)),
-		#[cfg(target_os = "linux")]
+		#[cfg(any(target_os = "linux", target_os = "android"))]
 		Opts::ShellSession { base } => runtime.block_on(shell_session::hold(base)),
 		#[cfg(target_os = "linux")]
 		Opts::SystemBusRelay { bus } => system_bus::relay(&bus),
-		#[cfg(target_os = "linux")]
+		#[cfg(any(target_os = "linux", target_os = "android"))]
 		Opts::PtyGuard { tty, command } => remowt_endpoints::pty::guard(tty, command),
 		#[cfg(windows)]
 		Opts::Service { command } => match command {
@@ -461,11 +463,11 @@ async fn main_real_agent(
 	Fs::new().register_endpoints(&rpc);
 	#[cfg(unix)]
 	Systemd.register_endpoints(&rpc);
-	#[cfg(any(target_os = "linux", windows))]
+	#[cfg(any(target_os = "linux", target_os = "android", windows))]
 	Pty::new(child_env.clone()).register_endpoints(&rpc);
 	#[cfg(target_os = "linux")]
 	compositor::Compositor.register_endpoints(&rpc);
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	shell_session::ShellSessions.register_endpoints(&rpc);
 	#[cfg(target_os = "linux")]
 	let elevation = {

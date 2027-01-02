@@ -20,9 +20,10 @@ use uuid::Uuid;
 use zbus::Connection;
 use zbus::address::transport::{Transport, UnixSocket};
 
-use crate::compositor::place::{Place, base};
-use crate::compositor::supervisor::{Report, escaped};
-use crate::compositor::{POLL, START, end, start};
+use crate::compositor::supervisor::escaped;
+use crate::supervised::Report;
+use crate::supervised::place::{Place, base};
+use crate::supervised::{POLL, START, end, start};
 use crate::unix::{ProcessAgents, Program};
 
 mod relay;

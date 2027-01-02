@@ -20,9 +20,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tracing::debug;
 
-use crate::compositor::place::{Place, base};
-use crate::compositor::supervisor::Report;
-use crate::compositor::{end, start};
+use crate::supervised::Report;
+use crate::supervised::place::{Place, base};
+use crate::supervised::{end, start};
 
 mod holder;
 mod log;

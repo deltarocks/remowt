@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use tokio::net::UnixListener;
 
-pub const MAX_PATH: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
+pub const MAX_PATH: usize = if cfg!(any(target_os = "linux", target_os = "android")) {
+	107
+} else {
+	103
+};
 
 pub fn private_dir(prefix: &str) -> io::Result<TempDir> {
 	let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
@@ -24,7 +28,15 @@ fn private_dir_in(runtime: Option<&Path>, prefix: &str) -> io::Result<TempDir> {
 	{
 		return Ok(dir);
 	}
-	builder.tempdir_in("/tmp")
+	builder.tempdir_in(shared_tmp())
+}
+
+pub fn shared_tmp() -> PathBuf {
+	if cfg!(target_os = "android") {
+		std::env::temp_dir()
+	} else {
+		PathBuf::from("/tmp")
+	}
 }
 
 pub fn check(path: &Path) -> io::Result<()> {
