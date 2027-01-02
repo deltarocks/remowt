@@ -2,5 +2,6 @@ node_modules
 dist
 target
 result
+.space/state
 .direnv
 /ts/remowt/generated
