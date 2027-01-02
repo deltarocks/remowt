@@ -1,7 +1,7 @@
 [package]
 name = "remowt-ui-prompt"
 description = "Prompts of remowt, their service and their dialog"
-version = "0.3.5"
+version = "0.3.6"
 edition.workspace = true
 license.workspace = true
 

@@ -2,6 +2,14 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.4.2] 2027-01-02
+
+### Dependencies
+
+- Updated `remowt-client` to 0.4.2
+- Updated `remowt-ui-prompt` to 0.3.6
+- Updated `remowt-viewer` to 0.3.5
+
 ## [v0.4.1] 2027-01-02
 
 ### Dependencies

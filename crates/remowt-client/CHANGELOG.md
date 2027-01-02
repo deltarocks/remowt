@@ -2,6 +2,12 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.4.2] 2027-01-02
+
+### Dependencies
+
+- Updated `remowt-ui-prompt` to 0.3.6
+
 ## [v0.4.1] 2027-01-02
 
 ### Dependencies

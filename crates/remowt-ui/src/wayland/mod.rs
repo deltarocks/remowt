@@ -87,6 +87,24 @@ struct State {
 }
 
 pub fn show_prompt(app: Box<dyn App>, title: &str, cancelled: OwnedFd) -> Result<(), Error> {
+	show(app, title, None, cancelled)
+}
+
+pub fn show_window(
+	app: Box<dyn App>,
+	title: &str,
+	app_id: &str,
+	cancelled: OwnedFd,
+) -> Result<(), Error> {
+	show(app, title, Some(app_id), cancelled)
+}
+
+fn show(
+	app: Box<dyn App>,
+	title: &str,
+	window: Option<&str>,
+	cancelled: OwnedFd,
+) -> Result<(), Error> {
 	let mut fonts = FONTS.lock().unwrap_or_else(|e| e.into_inner());
 	if fonts.is_none() {
 		*fonts = Some(Fonts::load()?);
@@ -95,7 +113,7 @@ pub fn show_prompt(app: Box<dyn App>, title: &str, cancelled: OwnedFd) -> Result
 
 	let conn = Connection::connect_to_env()?;
 	let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
-	let mut state = State::open(app, title, &globals, &queue.handle())?;
+	let mut state = State::open(app, title, window, &globals, &queue.handle())?;
 
 	loop {
 		queue.dispatch_pending(&mut state)?;
@@ -167,6 +185,7 @@ impl State {
 	fn open(
 		app: Box<dyn App>,
 		title: &str,
+		window: Option<&str>,
 		globals: &GlobalList,
 		qh: &QueueHandle<Self>,
 	) -> Result<Self, Error> {
@@ -198,8 +217,12 @@ impl State {
 			_ => false,
 		};
 
-		let shell = match globals.bind::<ZwlrLayerShellV1, _, _>(qh, 1..=4, ()) {
-			Ok(layer_shell) => {
+		let layer_shell = match window {
+			Some(_) => None,
+			None => globals.bind::<ZwlrLayerShellV1, _, _>(qh, 1..=4, ()).ok(),
+		};
+		let shell = match layer_shell {
+			Some(layer_shell) => {
 				let layer = layer_shell.get_layer_surface(
 					&backdrop,
 					None,
@@ -213,11 +236,11 @@ impl State {
 				layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
 				Shell::Layer
 			}
-			Err(_) => {
+			None => {
 				let wm: XdgWmBase = globals.bind(qh, 1..=6, ())?;
 				let toplevel = wm.get_xdg_surface(&backdrop, qh, ()).get_toplevel(qh, ());
 				toplevel.set_title(title.to_owned());
-				toplevel.set_app_id(NAMESPACE.to_owned());
+				toplevel.set_app_id(window.unwrap_or(NAMESPACE).to_owned());
 				Shell::Window(toplevel)
 			}
 		};

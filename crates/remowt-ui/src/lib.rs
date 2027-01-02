@@ -6,7 +6,7 @@ pub mod paint;
 pub mod shm;
 mod wayland;
 
-pub use wayland::show_prompt;
+pub use wayland::{show_prompt, show_window};
 
 use crate::paint::{Canvas, Fonts, Size};
 
