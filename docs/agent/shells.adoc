@@ -83,6 +83,10 @@ the guard and killed in the next round. A child can only be reaped by the
 guard, so its pid is not reused in between. The guard then exits as the shell
 did, with the same code or signal, which is what `wait` reports.
 
+The guard reads its children from `/proc/self/task/<tid>/children`. Kernels built
+without `CONFIG_PROC_CHILDREN`, as those of Android, don't have it. There the guard
+looks for processes with itself as the parent in all of `/proc`.
+
 Limits:
 
 * Processes started by another service on the shell's behalf, for example with

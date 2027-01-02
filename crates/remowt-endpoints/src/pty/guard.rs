@@ -217,6 +217,36 @@ fn end_tree(shell: Pid, status: &mut Option<WaitStatus>) {
 }
 
 fn children() -> io::Result<Vec<Pid>> {
+	match listed_children() {
+		Err(e) if e.kind() == io::ErrorKind::NotFound => children_by_parent(),
+		listed => listed,
+	}
+}
+
+fn children_by_parent() -> io::Result<Vec<Pid>> {
+	let own = std::process::id();
+	let mut children = Vec::new();
+	for entry in std::fs::read_dir("/proc")? {
+		let entry = entry?;
+		let Some(pid) = entry.file_name().to_str().and_then(|pid| pid.parse().ok()) else {
+			continue;
+		};
+		let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
+			continue;
+		};
+		if parent(&String::from_utf8_lossy(&stat)) == Some(own) {
+			children.push(Pid::from_raw(pid));
+		}
+	}
+	Ok(children)
+}
+
+fn parent(stat: &str) -> Option<u32> {
+	let (_, after_name) = stat.rsplit_once(')')?;
+	after_name.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn listed_children() -> io::Result<Vec<Pid>> {
 	let mut children = Vec::new();
 	for task in std::fs::read_dir("/proc/self/task")? {
 		let listed = std::fs::read_to_string(task?.path().join("children"))?;
@@ -243,5 +273,35 @@ fn exit_like(status: WaitStatus) -> ! {
 			std::process::exit(128 + ended as i32)
 		}
 		_ => std::process::exit(1),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::process::{Command, Stdio};
+
+	use nix::unistd::Pid;
+
+	use super::{children_by_parent, parent};
+
+	#[test]
+	fn children_are_found_by_their_parent() {
+		let mut child = Command::new("cat")
+			.stdin(Stdio::piped())
+			.stdout(Stdio::null())
+			.spawn()
+			.expect("started");
+		let pid = Pid::from_raw(child.id() as i32);
+		let found = children_by_parent().expect("listed");
+		drop(child.stdin.take());
+		child.wait().expect("ended");
+		assert!(found.contains(&pid));
+		assert!(!children_by_parent().expect("listed").contains(&pid));
+	}
+
+	#[test]
+	fn the_name_of_a_program_does_not_hide_its_parent() {
+		assert_eq!(parent("12 (a) b) S 34 12 12 0"), Some(34));
+		assert_eq!(parent("12"), None);
 	}
 }
