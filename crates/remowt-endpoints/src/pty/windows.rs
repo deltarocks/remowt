@@ -28,7 +28,7 @@ use remowt_link_shared::generated::remowt::pty::{
 	OpenFailed, ResizeFailed, ShellEnded, SpawnFailed,
 };
 
-use super::{Error, ShellSpec};
+use super::{Error, Foreground, ShellSpec};
 use crate::subprocess::ExitStatus;
 use crate::subprocess::job::Job;
 
@@ -63,6 +63,13 @@ impl Resizer {
 			.into());
 		}
 		Ok(())
+	}
+
+	pub(super) fn foreground(&self) -> Foreground {
+		Foreground {
+			program: None,
+			cwd: None,
+		}
 	}
 
 	fn close(&self) {

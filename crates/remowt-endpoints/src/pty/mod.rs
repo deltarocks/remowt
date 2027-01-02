@@ -1,6 +1,6 @@
 pub use remowt_link_shared::generated::remowt::pty::service::Client as PtyClient;
 pub use remowt_link_shared::generated::remowt::pty::service::Error;
-pub use remowt_link_shared::generated::remowt::pty::{Shell, ShellSpec};
+pub use remowt_link_shared::generated::remowt::pty::{Foreground, Shell, ShellSpec};
 
 #[cfg(any(windows, test))]
 mod command_line;
@@ -15,6 +15,8 @@ mod windows;
 
 #[cfg(target_os = "linux")]
 pub use guard::guard;
+#[cfg(target_os = "linux")]
+pub use linux::{AsyncPty, Process, Resizer, Shell as OwnShell, spawn};
 #[cfg(any(target_os = "linux", windows))]
 pub use server::Pty;
 

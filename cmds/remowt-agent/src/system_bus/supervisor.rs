@@ -19,7 +19,7 @@ use tracing::{debug, warn};
 use super::{AGENT_SOCKET, FromAgent, KIND, PROGRAMS, RELAY, ToAgent};
 use crate::compositor::START;
 use crate::compositor::place::{Held, Place};
-use crate::compositor::supervisor::{Report, child, end_leftovers, own_scope, report};
+use crate::compositor::supervisor::{Report, child, end_leftovers, own_scope, report, told};
 
 const AGENT_LIMIT: Duration = Duration::from_secs(2);
 
@@ -42,17 +42,17 @@ impl Held for Running {
 	}
 }
 
-pub async fn supervise(base: PathBuf, spec: &str) -> anyhow::Result<()> {
-	if let Err(e) = hold(base, spec).await {
+pub async fn supervise(base: PathBuf) -> anyhow::Result<()> {
+	if let Err(e) = hold(base).await {
 		report(&Report::<Running>::Failed(format!("{e:#}")));
 		return Err(e);
 	}
 	Ok(())
 }
 
-async fn hold(base: PathBuf, spec: &str) -> anyhow::Result<()> {
+async fn hold(base: PathBuf) -> anyhow::Result<()> {
 	setsid().context("leaving the agent's session")?;
-	let spec: Spec = serde_json::from_str(spec)?;
+	let spec: Spec = told()?;
 	let place = Place::new(base, &spec.name).map_err(|e| anyhow!(e))?;
 	let Some(lock) = place.take().context("locking the session")? else {
 		report(&Report::<Running>::Taken);

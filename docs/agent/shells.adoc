@@ -29,13 +29,18 @@ Both requests answer a `Shell` handle:
 * `wait()` answers how the shell ended, as an
   xref:subprocess.adoc#_exit_status[exit status]. It waits while the shell runs
   and can be called again afterwards.
+* `foreground()` answers the program in the foreground of the terminal and its
+  working directory, as after a `cd`. What can't be told is left out, which is
+  the directory of another user's program, and everything on Windows.
 
 == End Of A Shell
 
 A shell ends when its program exits, when the client closes the pipe or
 releases the handle, and when the link or the agent ends. With `--listen` it
 outlives a xref:transports.adoc#_losing_the_link[lost link] for some time.
-Everything the shell started ends with it, including background jobs.
+Everything the shell started ends with it, including background jobs. A shell
+that has to go on without its client and its agent is a
+xref:shell-sessions.adoc[shell session].
 
 On Linux the programs get `SIGHUP` first and have 5 seconds to clean up. What
 they still write to the terminal is discarded once the client left or released

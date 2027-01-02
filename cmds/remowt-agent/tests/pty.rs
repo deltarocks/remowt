@@ -700,3 +700,49 @@ async fn a_released_shell_ends_while_its_stream_stays() {
 	assert!(agent.gone(pid).await, "the released shell survived");
 	let _ = output(&mut stream).await;
 }
+
+#[tokio::test]
+async fn a_shell_names_the_program_in_front_and_its_directory() {
+	let agent = StdioAgent::start(&[]).await;
+	let dir = agent.scratch().await;
+	let mut spec = sh("");
+	spec.program = Some("bash".to_owned());
+	spec.args = ["--norc", "--noprofile", "-i"].map(str::to_owned).to_vec();
+	spec.cwd = Some(dir.clone().into());
+	let (shell, mut stream) = agent.open_with(spec).await;
+	let front = |program: &'static str, cwd: String| {
+		let shell = shell.clone();
+		async move {
+			let mut last = None;
+			for _ in 0..500 {
+				let front = timeout(STEP, shell.foreground())
+					.await
+					.expect("in time")
+					.expect("asked");
+				let found = (front.program.clone(), front.cwd.clone());
+				if found == (Some(program.to_owned()), Some(cwd.clone().into())) {
+					return;
+				}
+				last = Some(front);
+				sleep(Duration::from_millis(20)).await;
+			}
+			panic!("{program} in {cwd} is not in front: {last:?}");
+		}
+	};
+	front("bash", dir.clone()).await;
+	stream
+		.write_all(b"mkdir sub; cd sub; sleep 600 &\n")
+		.await
+		.expect("write");
+	front("bash", format!("{dir}/sub")).await;
+	stream
+		.write_all(b"cd ..; sleep 500\n")
+		.await
+		.expect("write");
+	front("sleep", dir).await;
+	stream.write_all(b"\x03exit\n").await.expect("write");
+	let _ = output(&mut stream).await;
+	waited(&shell).await.expect("waited");
+	let after = timeout(STEP, shell.foreground()).await.expect("in time");
+	assert!(matches!(after, Err(shell::Error::ShellEnded(_))));
+}

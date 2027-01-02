@@ -27,8 +27,8 @@ pub mod supervisor;
 use place::{Place, Running, Spec};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use supervisor::Report;
 pub use supervisor::supervise;
+use supervisor::{OF_THE_AGENT, Report};
 
 pub const SUPERVISOR: &str = "compositor-session";
 
@@ -172,16 +172,22 @@ pub async fn start<T: DeserializeOwned>(
 ) -> anyhow::Result<Report<T>> {
 	let spec = serde_json::to_string(spec)?;
 	let command = supervisor;
-	let mut supervisor = Command::new("/proc/self/exe")
+	let mut process = Command::new("/proc/self/exe");
+	for key in OF_THE_AGENT {
+		process.env_remove(key);
+	}
+	let mut supervisor = process
 		.arg0("remowt-agent")
 		.arg(command)
 		.arg(base)
-		.arg(spec)
 		.current_dir("/")
-		.stdin(Stdio::null())
+		.stdin(Stdio::piped())
 		.stdout(Stdio::piped())
 		.spawn()?;
 	let pid = supervisor.id();
+	let mut told = supervisor.stdin.take().expect("piped");
+	told.write_all(spec.as_bytes()).await?;
+	drop(told);
 	let mut out = BufReader::new(supervisor.stdout.take().expect("piped"));
 	tokio::spawn(async move { supervisor.wait().await });
 	let mut line = String::new();

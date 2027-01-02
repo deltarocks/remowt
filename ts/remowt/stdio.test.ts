@@ -453,3 +453,94 @@ Deno.test({
 		}
 	},
 });
+
+Deno.test({
+	name: 'a shell session goes on with the next agent and restores what it kept',
+	ignore: Deno.build.os !== 'linux',
+	async fn() {
+		const runtime = await Deno.makeTempDir();
+		const env = { XDG_RUNTIME_DIR: runtime };
+		const name = 'one';
+		const decoder = new TextDecoder();
+		const client = (link: Awaited<ReturnType<typeof overStdio>>) =>
+			new remowt.shell_session.Service.Client(link.rpc.remote(link.agent));
+		const attach = async (link: Awaited<ReturnType<typeof overStdio>>) => {
+			const [tunnel, accept] = await link.rpc.remote(link.agent).pipe('shell');
+			const attached = await client(link).attach({ name, tunnel });
+			return { attached, stream: await accept.accept() };
+		};
+		const read = async (
+			{ readable }: { readable: ReadableStream<Uint8Array> },
+			until: string,
+		) => {
+			const reader = readable.getReader();
+			let text = '';
+			while (!text.includes(until)) {
+				const { value, done } = await reader.read();
+				if (done) throw new Error(`ended after ${text}`);
+				text += decoder.decode(value, { stream: true });
+			}
+			reader.releaseLock();
+			return text;
+		};
+		try {
+			{
+				await using link = await overStdio(env);
+				await client(link).start({
+					spec: {
+						name,
+						label: '',
+						shell: {
+							program: 'sh',
+							args: ['-c', 'stty -echo; printf ready; read x; echo "got $x"'],
+							env: [],
+							env_clear: false,
+							cwd: null,
+							term: 'xterm',
+							cols: 80,
+							rows: 24,
+						},
+					},
+				});
+				const { attached, stream } = await attach(link);
+				assertEquals(await read(stream, 'ready'), 'ready');
+				const size = {
+					at: (await attached.replay()).start,
+					cols: 80,
+					rows: 24,
+				};
+				await attached.keep({
+					screen: { size, data: new TextEncoder().encode('screen') },
+				});
+				assertEquals((await attached.foreground()).program, 'sh');
+				await stream.writable.close().catch(() => {});
+				await stream.readable.cancel().catch(() => {});
+				attached.dispose();
+			}
+			await using link = await overStdio(env);
+			assertEquals(
+				(await client(link).list()).map((s) => [s.name, s.attachable]),
+				[[name, true]],
+			);
+			const { attached, stream } = await attach(link);
+			const replay = await attached.replay();
+			assertEquals(decoder.decode(replay.screen!.data), 'screen');
+			assertEquals(replay.sizes.map(({ cols, rows }) => [cols, rows]), [[
+				80,
+				24,
+			]]);
+			const writer = stream.writable.getWriter();
+			await writer.write(new TextEncoder().encode('it\n'));
+			assertEquals(
+				(await read(stream, 'got it')).replaceAll('\r', '').trim(),
+				'readygot it',
+			);
+			assertEquals(await attached.wait(), { kind: 'code', value: 0 });
+			await writer.close().catch(() => {});
+			await stream.readable.cancel().catch(() => {});
+			attached.dispose();
+		} finally {
+			await Deno.remove(runtime, { recursive: true });
+		}
+	},
+});

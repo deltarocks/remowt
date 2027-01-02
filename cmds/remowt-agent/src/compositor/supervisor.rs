@@ -10,6 +10,7 @@ use nix::sys::prctl::set_pdeathsig;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, dup2_stderr, getpgrp, getppid, getuid, setsid};
 use remowt_link_shared::gateway;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
@@ -22,7 +23,15 @@ use super::place::{Mode, Place, Running, Spec};
 
 const STEP: Duration = Duration::from_secs(10);
 const LOG_TAIL: usize = 5;
-const NOT_PASSED: [&str; 14] = [
+pub const OF_THE_AGENT: [&str; 6] = [
+	"SUDO_ASKPASS",
+	"SSH_ASKPASS",
+	"SSH_ASKPASS_REQUIRE",
+	"EDITOR",
+	"VISUAL",
+	gateway::SOCKET_ENV,
+];
+const NOT_PASSED: [&str; 8] = [
 	"DISPLAY",
 	"WAYLAND_DISPLAY",
 	"WAYLAND_SOCKET",
@@ -31,12 +40,6 @@ const NOT_PASSED: [&str; 14] = [
 	"XDG_SESSION_DESKTOP",
 	"XDG_SESSION_ID",
 	"DESKTOP_SESSION",
-	"SUDO_ASKPASS",
-	"SSH_ASKPASS",
-	"SSH_ASKPASS_REQUIRE",
-	"EDITOR",
-	"VISUAL",
-	gateway::SOCKET_ENV,
 ];
 const BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
@@ -84,17 +87,21 @@ struct Session {
 	running: Running,
 }
 
-pub async fn supervise(base: PathBuf, spec: &str) -> anyhow::Result<()> {
-	if let Err(e) = hold(base, spec).await {
+pub async fn supervise(base: PathBuf) -> anyhow::Result<()> {
+	if let Err(e) = hold(base).await {
 		report(&Report::<Running>::Failed(format!("{e:#}")));
 		return Err(e);
 	}
 	Ok(())
 }
 
-async fn hold(base: PathBuf, spec: &str) -> anyhow::Result<()> {
+pub fn told<T: DeserializeOwned>() -> anyhow::Result<T> {
+	Ok(serde_json::from_reader(io::stdin())?)
+}
+
+async fn hold(base: PathBuf) -> anyhow::Result<()> {
 	setsid().context("leaving the agent's session")?;
-	let spec: Spec = serde_json::from_str(spec)?;
+	let spec: Spec = told()?;
 	let place = Place::new(base, &spec.name).map_err(|e| anyhow!(e))?;
 	let Some(lock) = place.take().context("locking the session")? else {
 		report(&Report::<Running>::Taken);

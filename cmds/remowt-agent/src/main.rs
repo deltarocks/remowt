@@ -24,6 +24,8 @@ use remowt_link_shared::generated::remowt::elevation::service::Server as _;
 #[cfg(any(target_os = "linux", windows))]
 use remowt_link_shared::generated::remowt::pty::service::Server as _;
 #[cfg(target_os = "linux")]
+use remowt_link_shared::generated::remowt::shell_session::service::Server as _;
+#[cfg(target_os = "linux")]
 use remowt_link_shared::generated::remowt::system_bus::service::Server as _;
 use remowt_link_shared::generated::remowt::{
 	forward::service::Server as _, fs::service::Server as _, guest::service::Server as _,
@@ -64,6 +66,8 @@ mod share;
 mod share_layout;
 #[cfg(any(windows, test))]
 mod share_watch;
+#[cfg(target_os = "linux")]
+mod shell_session;
 #[cfg(target_os = "linux")]
 mod system_bus;
 #[cfg(unix)]
@@ -144,10 +148,13 @@ enum Opts {
 	Compositor(remowt_compositor::Opts),
 	#[cfg(target_os = "linux")]
 	#[command(name = compositor::SUPERVISOR, hide = true)]
-	CompositorSession { base: PathBuf, spec: String },
+	CompositorSession { base: PathBuf },
 	#[cfg(target_os = "linux")]
 	#[command(name = system_bus::SUPERVISOR, hide = true)]
-	SystemBusSession { base: PathBuf, spec: String },
+	SystemBusSession { base: PathBuf },
+	#[cfg(target_os = "linux")]
+	#[command(name = shell_session::HOLDER, hide = true)]
+	ShellSession { base: PathBuf },
 	#[cfg(target_os = "linux")]
 	#[command(name = system_bus::RELAY, hide = true)]
 	SystemBusRelay { bus: PathBuf },
@@ -299,9 +306,11 @@ fn main() -> anyhow::Result<()> {
 		#[cfg(target_os = "linux")]
 		Opts::Compositor(opts) => remowt_compositor::run(&opts),
 		#[cfg(target_os = "linux")]
-		Opts::CompositorSession { base, spec } => runtime.block_on(compositor::supervise(base, &spec)),
+		Opts::CompositorSession { base } => runtime.block_on(compositor::supervise(base)),
 		#[cfg(target_os = "linux")]
-		Opts::SystemBusSession { base, spec } => runtime.block_on(system_bus::supervise(base, &spec)),
+		Opts::SystemBusSession { base } => runtime.block_on(system_bus::supervise(base)),
+		#[cfg(target_os = "linux")]
+		Opts::ShellSession { base } => runtime.block_on(shell_session::hold(base)),
 		#[cfg(target_os = "linux")]
 		Opts::SystemBusRelay { bus } => system_bus::relay(&bus),
 		#[cfg(target_os = "linux")]
@@ -456,6 +465,8 @@ async fn main_real_agent(
 	Pty::new(child_env.clone()).register_endpoints(&rpc);
 	#[cfg(target_os = "linux")]
 	compositor::Compositor.register_endpoints(&rpc);
+	#[cfg(target_os = "linux")]
+	shell_session::ShellSessions.register_endpoints(&rpc);
 	#[cfg(target_os = "linux")]
 	let elevation = {
 		use elevation::{Elevation, Endpoints, Role};

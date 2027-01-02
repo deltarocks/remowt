@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 use super::linux as sys;
 #[cfg(windows)]
 use super::windows as sys;
-use super::{Error, Shell, ShellSpec};
+use super::{Error, Foreground, Shell, ShellSpec};
 use crate::ChildEnv;
 use crate::resume::ResumeId;
 use crate::subprocess::ExitStatus;
@@ -41,19 +41,24 @@ struct ShellHandle {
 	_release: oneshot::Sender<()>,
 }
 
+impl ShellHandle {
+	fn running(&self) -> Result<Arc<sys::Resizer>, shell::Error> {
+		let resizer = self.resizer.lock().expect("not poisoned").clone();
+		Ok(resizer.ok_or(ShellEnded {})?)
+	}
+}
+
 impl shell::Server for ShellHandle {
 	fn resume_id(&self) -> Option<Vec<u8>> {
 		self.resume.bytes()
 	}
 
 	async fn resize(&self, cols: u16, rows: u16) -> Result<(), shell::Error> {
-		let resizer = self
-			.resizer
-			.lock()
-			.expect("not poisoned")
-			.clone()
-			.ok_or(ShellEnded {})?;
-		resizer.resize(cols, rows)
+		self.running()?.resize(cols, rows)
+	}
+
+	async fn foreground(&self) -> Result<Foreground, shell::Error> {
+		Ok(self.running()?.foreground())
 	}
 
 	async fn wait(&self) -> Result<ExitStatus, shell::Error> {

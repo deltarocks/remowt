@@ -334,6 +334,13 @@ namespace(remowt) {
 			field(rows) => u16be;
 		};
 
+		def(Foreground) {
+			export;
+		} => container {
+			field(program) => option => text;
+			field(cwd) => option => path;
+		};
+
 		interface(Shell, resume) {
 			request(resize, id: 1) {
 				field(cols) => u16be;
@@ -341,6 +348,8 @@ namespace(remowt) {
 			};
 
 			request(wait, id: 2) {} => subprocess::ExitStatus;
+
+			request(foreground, id: 3) {} => Foreground;
 		};
 
 		service(Service) {
@@ -833,6 +842,124 @@ namespace(remowt) {
 				field(role) => window::Role;
 				field(tunnel) => pipe;
 			};
+		};
+	};
+
+	namespace(shell_session) {
+		@display("invalid session: {message}")
+		error(BadSpec) {
+			field(message) => text;
+		};
+
+		@display("a session {name} is running already")
+		error(NameTaken) {
+			field(name) => text;
+		};
+
+		@display("starting the session failed: {message}")
+		error(StartFailed) {
+			field(message) => text;
+		};
+
+		@display("no session {name} is running")
+		error(NotRunning) {
+			field(name) => text;
+		};
+
+		@display("attaching to the session failed: {message}")
+		error(AttachFailed) {
+			field(message) => text;
+		};
+
+		@display("stopping the session failed: {message}")
+		error(StopFailed) {
+			field(message) => text;
+		};
+
+		@display("no longer attached to the session")
+		error(Detached);
+
+		@display("io error: {message}")
+		error(IoFailed) {
+			field(message) => text;
+		};
+
+		throws(BadSpec, NameTaken, StartFailed, NotRunning, AttachFailed, StopFailed, Detached, IoFailed);
+
+		def(SessionSpec) {
+			export;
+		} => container {
+			field(name) => text;
+			field(label) => text;
+			field(shell) => pty::ShellSpec;
+		};
+
+		def(Session) {
+			export;
+		} => container {
+			field(name) => text;
+			field(label) => text;
+			field(program) => text;
+			field(unit) => option => text;
+			field(attachable) => bool;
+		};
+
+		def(SizeAt) {
+			export;
+		} => container {
+			field(at) => varu64;
+			field(cols) => u16be;
+			field(rows) => u16be;
+		};
+
+		def(Screen) {
+			export;
+		} => container {
+			field(size) => SizeAt;
+			field(data) => bytes;
+		};
+
+		def(Replay) {
+			export;
+		} => container {
+			field(screen) => option => Screen;
+			field(start) => varu64;
+			field(seen) => varu64;
+			field(sizes) => array(Count: varu64) => SizeAt;
+		};
+
+		interface(Attached, resume) {
+			request(replay, id: 1) {} => Replay;
+
+			request(resize, id: 2) {
+				field(cols) => u16be;
+				field(rows) => u16be;
+			};
+
+			request(wait, id: 3) {} => subprocess::ExitStatus;
+
+			request(foreground, id: 4) {} => pty::Foreground;
+
+			request(keep, id: 5) {
+				field(screen) => Screen;
+			};
+		};
+
+		service(Service) {
+			request(start, id: 1) {
+				field(spec) => SessionSpec;
+			} => Session;
+
+			request(attach, id: 2) {
+				field(name) => text;
+				field(tunnel) => pipe;
+			} => Attached;
+
+			request(stop, id: 3) {
+				field(name) => text;
+			};
+
+			request(list, id: 4) {} => array(Count: varu64) => Session;
 		};
 	};
 

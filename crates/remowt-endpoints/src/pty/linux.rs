@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use camino::Utf8PathBuf;
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use nix::libc;
 use nix::pty::{OpenptyResult, Winsize, openpty};
@@ -15,10 +16,10 @@ use tracing::warn;
 
 use remowt_link_shared::generated::remowt::pty::{OpenFailed, ResizeFailed, SpawnFailed};
 
-use super::{Error, ShellSpec};
+use super::{Error, Foreground, ShellSpec};
 use crate::subprocess::{ExitStatus, exit_status};
 
-pub(super) struct Shell {
+pub struct Shell {
 	pub output: ReadHalf<AsyncPty>,
 	pub input: WriteHalf<AsyncPty>,
 	pub resizer: Arc<Resizer>,
@@ -26,10 +27,10 @@ pub(super) struct Shell {
 	pub program: String,
 }
 
-pub(super) struct Resizer(OwnedFd);
+pub struct Resizer(OwnedFd);
 
 impl Resizer {
-	pub(super) fn resize<E: From<ResizeFailed>>(&self, cols: u16, rows: u16) -> Result<(), E> {
+	pub fn resize<E: From<ResizeFailed>>(&self, cols: u16, rows: u16) -> Result<(), E> {
 		let ws = libc::winsize {
 			ws_row: rows,
 			ws_col: cols,
@@ -46,15 +47,43 @@ impl Resizer {
 		}
 		Ok(())
 	}
+
+	pub fn foreground(&self) -> Foreground {
+		let asked = |request| {
+			let mut pid: libc::pid_t = 0;
+			let rc = unsafe { libc::ioctl(self.0.as_raw_fd(), request, &mut pid) };
+			(rc == 0 && pid > 0).then_some(pid)
+		};
+		let pids = [asked(libc::TIOCGPGRP as _), asked(libc::TIOCGSID as _)];
+		let first = |of: fn(i32) -> Option<String>| pids.into_iter().flatten().find_map(of);
+		Foreground {
+			program: first(program),
+			cwd: first(directory).map(Utf8PathBuf::from),
+		}
+	}
 }
 
-pub(super) struct Process {
+fn program(pid: i32) -> Option<String> {
+	let line = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+	let first = line.split(|byte| *byte == 0).next()?;
+	let name = String::from_utf8_lossy(first).into_owned();
+	let name = name.rsplit('/').next()?.trim_start_matches('-');
+	(!name.is_empty()).then(|| name.to_owned())
+}
+
+fn directory(pid: i32) -> Option<String> {
+	let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+	let cwd = cwd.into_os_string().into_string().ok()?;
+	std::path::Path::new(&cwd).is_dir().then_some(cwd)
+}
+
+pub struct Process {
 	guard: Child,
 	control: Option<ChildStdin>,
 }
 
 impl Process {
-	pub(super) async fn end(mut self) -> ExitStatus {
+	pub async fn end(mut self) -> ExitStatus {
 		drop(self.control.take());
 		match self.guard.wait().await {
 			Ok(status) => exit_status(status),
@@ -66,7 +95,7 @@ impl Process {
 	}
 }
 
-pub(super) async fn spawn(spec: ShellSpec) -> Result<Shell, Error> {
+pub async fn spawn(spec: ShellSpec) -> Result<Shell, Error> {
 	let ws = Winsize {
 		ws_row: spec.rows,
 		ws_col: spec.cols,
@@ -166,7 +195,7 @@ fn fail(process: Process, e: io::Error) -> Error {
 	e.into()
 }
 
-pub(super) struct AsyncPty {
+pub struct AsyncPty {
 	fd: AsyncFd<OwnedFd>,
 }
 
